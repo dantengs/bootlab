@@ -63,6 +63,23 @@ Apptainer 自己可能打印几行 `INFO:`，无关紧要。`apptainer` 不在 `
 
 此后一律用 `bin/bootlab <命令>`；在任何目录下都能用，从别处建符号链接指向它也行。
 
+### 为 EFM 更新已安装的 Python
+
+切换到自带 mpmath 的镜像时，先等使用这份安装的作业结束。在安装根目录把 `new_image` 设为新 SIF 的路径，`new_sha256` 设为它的
+SHA-256。备份旧的 Python，再用新镜像运行安装脚本。
+
+```bash
+backup=$(mktemp -d "$PWD/python-backup.XXXXXX") &&
+mv -T python "$backup/python" &&
+./install.sh --image "$new_image" --sha256 "$new_sha256" &&
+python/bin/python3 -I -c 'import mpmath; print(mpmath.__version__, mpmath.__file__)'
+```
+
+导入结果应指向新的 `python/` 目录。需要回退时，若已生成新的 `python/`，先把它挪开，再把 `$backup/python` 移回原处。安装脚本沿用已有的
+`bootlab.toml` 和 `bin/bootlab`。若作业也要换用新镜像，站点的 `site.toml` 中已有 `sif` 时就更新它，否则更新
+`bootlab.toml` 中的 `image`。如果安装或站点指定了自定义 Python 路径，要使用镜像自带的 mpmath，就把该路径指向新的
+解释器。EFM 优先搜索 `pylib/`，切换时把里面旧的 mpmath 副本移到备份目录。
+
 ## 2. 探测集群
 
 bootlab 对你的集群不做任何假设：先由探测实测，再根据实测结果生成站点配置。
@@ -280,7 +297,7 @@ infinitesimal   = "1e-20"
 bin/bootlab submit --dry examples/ising/run.toml
 ```
 
-它读入并检查输入、选节点，打印 `sbatch` 命令但不执行。
+它读入并检查输入、选节点，打印 `sbatch` 命令但不执行（命令已按 shell 规则加引号，可以直接复制执行）。
 
 ## 6. 运行
 
@@ -297,8 +314,35 @@ bin/bootlab submit examples/ising/run.toml
 tail -f runs/ising-l11-skydive-*/driver.log
 ```
 
-`driver.log` 开头写站点、scratch、镜像（及其 sha256）、每台节点的 MPI 设备和到共享盘的路由、这次的 `run.toml`、谱的警告；之后每一步
-一段：生成器、`pmp2sdp` 的各波、求解器，以及各自的用时。
+作业输出（`runs/slurm-<作业号>.out`）只放要紧的：开头一个摘要块（第一行有完整日期），然后每步一行的表，关键事件单独一行以 `>>`
+开头（精度切换、确认重做、大步冷却或回退、第一次 findMinimumQ 为 false），警告和异常以 `!!` 开头，最后是结尾汇总。下面是 Λ = 11 的
+三步（回归作业的真实输出，主机名和路径换成了中性写法）：
+
+```
+11-16 13:52:19 == run ising-l11-skydive-20261116-135219, 2026-11-16 13:52:19 +0800, Slurm job 1234 ==
+11-16 13:52:19   node        node-1 (amd, 256 physical cores, 376000 MB)
+11-16 13:52:19   scratch     /scratch/bootlab/ising-l11-skydive-20261116-135219
+11-16 13:52:20   image       bootlab-exec.sif (sha256 c391928e18be)
+11-16 13:52:20   run.toml    sha256 394e09222812, in driver.log
+11-16 13:52:20   problem     model.json, Lambda 11; 3 coordinates: deltaSig deltaEps theta
+11-16 13:52:20   x           step 1 at 0.519 1.4 0.956
+11-16 13:52:20   skydive     max 3 steps; boundary direction none; 785 bits; threshold tightened with |N|
+11-16 13:52:20   gap         first call's limit 0.1, then the same at every call
+11-16 13:52:20   details     driver.log: each step's x to 12 digits, the programs' lines, the decisions; every digit in solves.jsonl; rows: deltaSig, deltaEps, theta
+11-16 13:52:20  step bits verdict           N        gap threshold   it  m  max|dx|        deltaSig        deltaEps           theta   gen   sdp  solve
+11-16 13:54:15     1  785 step      +6.095e-2   7.845e-2   1.00e-6  144      5.6e-7           0.519             1.4           0.956    30     2     83
+11-16 13:54:51     2  785 step      +3.210e-2   4.158e-2   1.00e-6    3      1.1e-6  0.519000006463   1.39999976582  0.956000559952    30     1      5
+11-16 13:55:28     3  785 step      +1.740e-2   2.271e-2   1.00e-6    3      7.3e-7  0.519000020872   1.39999921967  0.956001704235    30     1      5
+11-16 13:55:28 == end: unfinished: max steps, after 3 steps ==
+                 end point   deltaSig 0.519000010976 deltaEps 1.39999971624 theta 0.9560009729 (every digit: result.json, summary.md)
+                 records     3: 3 stepped
+                 time        this job 3 min 8 s; the run's steps 3 min 7 s: solver 50%, generator 48%, pmp2sdp 2%
+```
+
+`driver.log` 是详细版：作业输出的全部，再加上缩进 4 格的细节，包括每步的 x（12 位）、间隙上限和阈值、生成器和 `pmp2sdp` 的常规行
+（内容变了才写）、站点、scratch 的依据、每台节点的 MPI 设备和到共享盘的路由、镜像完整的 sha256、这次的 `run.toml`（续算时只在
+内容变了才再写）。行里显示哪些坐标：有找边界方向时，只显示方向里非零的坐标；没有方向时，坐标不超过 3 个就全显示，否则只显示
+`max|dx|`。数字都截短了，全部位数在 `solves.jsonl` 里。
 
 这个例子用的是参考程序自己的设置（`gap_upper_limit_track = "off"`），几步之后就会走出盒子，以 `stopped: left box` 结束。真正做搜索时，
 用第 7 节的默认设置（间隙上限随 N 变化）。
@@ -322,16 +366,16 @@ tail -f runs/ising-l11-skydive-*/driver.log
 
 ```
 run.toml、model.json、spectrum.toml、objective.toml   输入的副本（续算读的是这些）
-driver.log      每条命令行、每个程序 stderr 的末尾、每项决定及其依据
+driver.log      作业输出的全部，加上细节：每步的 x、每条命令行、每个程序 stderr 的末尾、每项决定及其依据
 solves.jsonl    每次求解一行：step、x、N、primal、dual、gap、Δx、梯度、Hessian、迭代数……
 result.json     结局、终点、输入和镜像的 sha256、scratch、开始和结束时间
-summary.md      设置摘要、逐步表格（数截到 8 位）、结局
+summary.md      设置摘要、结局、终点（全部位数）、逐步表格（坐标取到能分辨相邻两步的位数）、事件、用时
 steps/<n>/      求解器的小输出文件，以及每个程序的 .cmd/.out/.err
 checkpoint/     求解器的检查点和 kept/<k>/（converged 时删除）
 endpoint/       converged 时：pmp/（终点的 PMP 部件、labels.json、precision）和 out/
 ```
 
-`summary.md` 在结束时写出；`bin/bootlab summary <运行目录>` 随时可以从 `solves.jsonl` 重新生成它（例如运行还没结束时）。
+`summary.md` 在结束时写出；`bin/bootlab summary <运行目录>` 随时可以从 `solves.jsonl` 重新生成它（例如运行还没结束时），并在终端打印结尾汇总。
 `solves.jsonl` 和 `result.json` 里的所有数值都是全精度的十进制字符串。
 
 做真实搜索时最要紧的几项设置（括号里是默认值；细节见[接口文档](interfaces.md#skydive-loop)）：
@@ -341,7 +385,7 @@ endpoint/       converged 时：pmp/（终点的 PMP 部件、labels.json、prec
 - `gap_upper_limit_track`（`"1"`）：从第 2 步起上限取 `min(gap_upper_limit, max(c·|N_prev|, κ·|N_1|, 1000·floor))`，κ =
   `gap_upper_limit_track_floor`（`"0.1"`）；写 `"off"` 就是固定上限。
 - `gap_threshold_tighten`（`true`）：求解器的停止阈值变为 `max(1e-30, min(设定值, 1e-3·|N_prev|))`；找边界的运行要写 `false`。
-- `infinitesimal`（`"1e-20"`）：邻点的有限差分步长；小于 `1e-25` 会被拒绝（生成器给 block 表的键只用 Δ12 的约 31 位）。
+- `infinitesimal`（`"1e-20"`）：邻点的有限差分步长。标量运行在 `1e-40` ≤ 步长 < `1e-25` 时，镜像须提供 wide 标量生成器。
 - `find_boundary_direction`：N < 0 之后沿这个方向推（空 = 极小化 N）。
 
 ## 8. 续算，以及多节点

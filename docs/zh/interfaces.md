@@ -186,7 +186,7 @@ gap_upper_limit = "1e-12"                  # 必须写
 # gap_upper_limit_track_floor = "0.1"      # κ
 # gap_upper_limit_first_only = true        # 只在 track 为 "off" 时起作用：true = 第一次之后传 0（不限）
 # gap_threshold_tighten = true
-# infinitesimal = "1e-20"                  # >= 1e-25
+# infinitesimal = "1e-20"                  # 标量运行 1e-40 ≤ h < 1e-25 时需要 wide 生成器
 # block_timings = "/绝对路径/checkpoint/block_timings"   # 新运行：用另一次运行的块耗时，不做 timing run
 # mixed_precision = false                  # true：见 10.1 节
 # precision_return_after = 3               # 10.1：降回前要连续几次健康的全精度调用（未测的初值）
@@ -210,7 +210,10 @@ gap_upper_limit = "1e-12"                  # 必须写
 
 求解器的默认值就是参考程序在这个 nmax 下传的那一份（SDPB 按 nmax 分档的选项，加上 dynamical_sdp 的默认值），`tests/test_skydive.py`
 逐项固定。`--maxRuntime` 是作业剩余时间减 15 分钟。`load` 拒绝：`gap_upper_limit` ≤ 求解器的 `dualityGapThreshold`（第一次求解会直接以
-`optimal` 结束），`infinitesimal` < 1e-25，`gap_upper_limit_track` 不在 (0, 3] 内，`[resources]` 里的未知键。
+`optimal` 结束），`infinitesimal` 低于下限（标量 1e-40，内置模型 1e-25），`gap_upper_limit_track` 不在 (0, 3] 内，`[resources]` 里的未知键。
+
+`[numerics] solver_precision` 设定求解的全精度，已有卡片也可以继续用 `[solver] precision`。两者同时给出时必须相等。
+每次调用选定的位数用于 `pmp2sdp`、SDPB、求解记录和检查点布局。标量生成器可以用更高精度的块表。
 
 ## 5. 转换层：各模块
 
@@ -256,7 +259,8 @@ scalar_blocks 脚本）。
 - 生成器把每个坐标读成 512 位浮点数，为每个点建 bound，计算 block 表（各点相同的表只算一次），用上游的数值代码（Hyperion 的
   `makeSDPBInput` 那一路）写出部件。调度是它自己的：在本节点起 worker 进程（CPU 池为 `cores` 个），每个点的计划在 worker 上只算一次，
   归一化部件拆成约 max(512, 核数) 块、按上游原来的顺序相加，所以部件与上游代码写出的逐字节相同。
-- block 表的键只用 Δ12 的约 31 位小数，所以 `infinitesimal` 必须 ≥ 1e-25（1e-40 会让邻点和中心点共用一张表，丢掉对 Δ12 的导数）。
+- 普通标量生成器的 block 表键只用 Δ12 的约 31 位小数。1e-40 ≤ `infinitesimal` < 1e-25 时，所有点走 wide 生成器
+  `/opt/bootlab/bin/generator-wide`（可在 `site.toml` 设置 `generator_wide`）和独立的 `wide/` 工作目录。镜像缺少该入口时生成失败，不回退。
 
 ## 7. 接口二：PMP
 
@@ -346,9 +350,20 @@ class Dive:
 语义跟参考程序的 Skydive 循环（也就是 simpleboot 的驱动），区别见下。每一步：
 
 1. **定选项**。间隙上限：第 1 步（以及冷续算的第一步）用 `gap_upper_limit`；之后跟踪时（默认 c = 1）取
-   `min(gap_upper_limit, max(c·|N_prev|, κ·|N_1|, 1000·floor))`，κ = `gap_upper_limit_track_floor`（0.1），floor = 1e-30，N_1 是这次运行
-   第一步的 N；写 `"off"` 时，`first_only` 从第 2 步起传 0（不限），否则每步传设定值。停止阈值：`gap_threshold_tighten`（默认）时取
-   `max(1e-30, min(设定值, 1e-3·|N_prev|))`，否则取设定值。找边界方向一旦打开就一直开着。
+   `min(gap_upper_limit, max(c·|N_prev|, κ·|N_ref|, 1000·floor))`，κ = `gap_upper_limit_track_floor`（0.1），floor = 1e-30。
+   N_ref 在这次运行第一条 `findMinimumQ` 为假的记录 b（求解器开始找边界）之前取 N_1（第一步的 N）。从 b 起没有 κ 项：
+   `min(gap_upper_limit, max(c·|N_prev|, 1000·floor))`；手设了 `gap_upper_limit_track_floor` 时用 κ·|N_b|。找边界阶段没有 κ 保护：
+   冷启动的 N_1 在冷启动的间隙量级，远高于边界的尺度，κ·|N_1| 会把间隙钉在那里、N 一直未定；
+   挂在任何一个固定的 N 上的下限，都会在 |N| 继续变小时被追上；收住了的那条运行（手设 κ 5e-11）实际上没有下限；
+   κ 要防的那种"从上方慢慢逼近"只在找最小值阶段出现过。续算从记录里重新找出 b。
+   写 `"off"` 时，`first_only` 从第 2 步起传 0（不限），否则每步传设定值。停止阈值：`gap_threshold_tighten`（默认）时取
+   `max(1e-30, min(设定值, 1e-3·|N_prev|))`，否则取设定值。阶段（每条记录的 `gap_phase`）：b 之前是 `finding_minimum`；从 b 起是
+   `travel`，间隙跟着 |N| 降，阈值照旧收紧，不会提前 optimal（不收紧时，从路径中途出发的运行在 b 之后几步就 optimal 收尾）；
+   从 b 起且 `gap_threshold_tighten = false` 时是 `finish`。收尾由人决定：续算时设 `gap_threshold_tighten = false`，下一次间隙低于阈值的
+   调用就 optimal（那时 N 趋于 0，1e-3·|N| 一直比间隙小三个数量级）。还没有自动判据：在已有记录上试过的两种都会过早触发。
+   只有小间隙下的行进才可信：一条运行在间隙 1e-15 下走到的两个 N<0 的点，压到间隙 6e-29 后都被排除；而在 7e-23 下每步
+   仍能走 2e-7。每条记录写 `gap_limit_reference`（`N_1`、`none from step b (boundary)` 或 `N_b (step b)`）、
+   `gap_threshold_tightened` 和 `gap_phase`，`driver.log` 里也写。找边界方向一旦打开就一直开着。
 2. 生成 x 及其邻点的 PMP，然后 dive。
 3. 往 `solves.jsonl` 写一行。
 4. 依次判断：
@@ -384,7 +399,7 @@ Ising Λ ≤ 19（全精度 785 位，每步 3 次迭代）只占约五分之一
   反过来由真变假是从区外开始的运行进入允许区，属正常路径）；既没爬升、不是冷启动、
   也不是大步之后（10.2）的调用，迭代数超过 max(4, 最近 5 次这类调用迭代数中位数的 2 倍)。不查 N 的符号。
 - **状态**（`precision.decide`）：每条记录的 `precision_state` 是下一次调用所处的状态，`precision_next` 是那次的精度；
-  状态或精度变了，`precision_note` 写原因；`summary.md` 在"Precision"下列出每次变化。状态全由记录推出，续算不需要别的信息；
+  状态或精度变了，`precision_note` 写原因；`summary.md` 在"Events"下列出每次变化，运行时作业输出里以 `>>` 开头的一行写出。状态全由记录推出，续算不需要别的信息；
   没有这些状态之前的记录，`precision_next` 低于全精度算 low，否则算 high。
   - **low**：调用没通过健康检查，进入 **confirm**；如果离上次降回不到 5 次调用，直接 **locked**。
     当前间隙下全精度以下没有一档能留住 30 位时，**locked**。
@@ -402,7 +417,7 @@ Ising Λ ≤ 19（全精度 785 位，每步 3 次迭代）只占约五分之一
   每次低于全精度的调用都把 X、Y 写成文本）。调用的精度与它所用的那一代（`layout.json` 的 `precision`；没有就是问题的精度）不同时，
   驱动先把这一代按调用的精度改写成下一代（`precision.convert_checkpoint`）：升高时 limb 补零，数值不变；降低时每个数只留最高的那些 limb，
   与 GMP 浮点数自身的截断方式相同（512 位时相对误差 2^-576，远小于调用能留住的位数）。检查点已是全精度的运行再打开混合精度，
-  从梯级的选择开始。续算从最后一条记录的 `precision_next` 接着；最后一条记录处于 confirm 时，从它前一代检查点重做那次调用。
+  从梯级的选择开始。续算沿用最近一次生效的 `precision_next`。待确认的调用从原来的检查点重做。跳步回退见 10.2。
 - 生成器也用这次调用的精度（请求里的 `blockPrecision`，见 `pmp.model_section`：块表和它的算术都用；问题设了 `block_precision` 时不超过它）；
   全精度时请求与不开混合精度时相同，PMP 是同一个文件。各精度的块表放在各自的目录 `blocks/p<位数>` 下：块表文件名里没有精度，而生成器只在文件不存在时才建表
   （修正之前，同一点先 512 位、再全精度时，全精度那次读的是 512 位的表）。精度升高时重新测一次 `pmp2sdp`
@@ -410,17 +425,22 @@ Ising Λ ≤ 19（全精度 785 位，每步 3 次迭代）只占约五分之一
 
 ### 10.2 动态大步（`large_steps = true`）
 
-默认关。下一点取 x + m·Δx 而不是 x + Δx，m 在每次走步的调用之后，由这条记录和上一条走步记录决定（`jump.py`；规则沿用此前研究中实测过的做法，未改动）。外部步的长度由间隙决定，与离边界多远无关；在路径的直段上，
+默认关。下一点取 x + m·Δx，m 由当前调用和上一次接受的走步记录决定（`jump.py`，规则沿用此前研究中实测过的做法，未改动）。外部步的长度由间隙决定，与离边界多远无关；在路径的直段上，
 多走 m 步每步只多花约 1.2 次迭代，而一次调用的固定开销是整次调用。
 
 - c = cos(Δx/α, 上一次的 Δx/α)，α = `alpha_d`。冷却中、c ≤ 0.99 或这次爬升了，m = 1；c ≤ 0.999 时 m = 2；否则 m = ⌊0.5/α⌋，
   限在 [1, 8]；x + m·Δx 出了盒子就取 1。
-- 一次 m > 1 的大步之后的那次调用：`findMinimumQ` 由假变真（路径离开了允许区）→ `stopped: findMinimumQ changed to true after a step m
-  times ahead (left the allowed region)`；由真变假（进入允许区，是从区外开始的运行的正常路径；N 同时变号）→ 接下来 2 次调用 m = 1；
-  除此之外 N 变号 → 这次
-  运行不再走大步（设了 `large_steps_sign_cooldown = k` 时只让接下来 k 次调用 m = 1）；迭代超过 3 + 1.5(m − 1)，或 c < 0.98 → 接下来 2 次调用 m = 1。
-- 传给 BFGS 的步长是 m·Δx；记录里 `ext_step` 仍是求解器给的 Δx，另记 `jump` = m；续算从 x + m·Δx 接着。
-- 与混合精度同时开：大步之后的那次调用按大步自己的迭代预算，不进健康检查。
+- 一次 m > 1 的大步之后的那次调用：`findMinimumQ` 由假变真（路径离开了允许区）→ 不停，退回跳步之前的那个点、把 m 减半向下取整
+  （⌊m/2⌋）再走一次；再出区就再减半，直到 m = 1；m = 1 的那次出区是正常迭代（路径本来就可能出区再回来），照旧继续。记录写
+  `jump_retry = {m, step, record}`。其中 `m` 是重试的倍数，`step` 是跳步来源的步号，`record` 是来源在 `solves.jsonl` 中从 1
+  开始计数的记录序号。每次重试都用这条记录的 Δx、梯度、Hessian 和 N，并恢复 `checkpoint/kept/<record>`。精度确认可能让步号重复。
+  旧 `jump_retry` 缺少 `record` 时，取回退前最后接受的走步记录。
+  每次回退最多增加 ⌊log₂(M)⌋ 次调用（M = 8 时 3 次）。由真变假（进入允许区，是从区外开始的运行的正常路径；N 同时变号）→
+  接下来 2 次调用 m = 1；N 变号 → 这次运行不再走大步（设了 `large_steps_sign_cooldown = k` 时只让接下来 k 次调用 m = 1）；
+  迭代超过 3 + 1.5(m − 1)，或 c < 0.98 → 接下来 2 次调用 m = 1。
+- 传给 BFGS 的步长是 m·Δx。接受的走步记录保留求解器给的 `ext_step` 和 `jump` = m。重试中止或驱动报错后，
+  续算仍用跳步来源的 BFGS 和边界状态，从同一倍数接着算。即使 `keep_checkpoints = 1`，也会保留来源检查点直至接受结果写入记录。
+- 跳步回退优先于混合精度确认。被拒绝的调用不参与精度或方向决策。m = 1 时按普通混合精度规则处理。大步后的调用按大步自己的迭代预算。
 - 实测（一个较大的问题，N ≈ 3000、约 270 块；同一起点，各 13 h）：1024 位时推进是不跳的 1.84 倍。每个点仍是求解器收敛到的点：大步走坏了只费
   时间，不影响结果。
 - 在 bootlab 上，10.1 里那个较大的问题（N ≈ 2300；512 位、5 步）：大步对不跳每小时推进 3.45 倍，对全精度不跳 4.3 倍；m 依次为 1、3、6、4、3，
@@ -438,8 +458,10 @@ Ising Λ ≤ 19（全精度 785 位，每步 3 次迭代）只占约五分之一
   k ≤ 记录数的 kept 只留最新的 `[skydive] keep_checkpoints` 个（不写是 2，至少 1），更早的删掉；续算用最新的一个，其余是留着手动回退用的。
   所以任何时刻至多 keep + 2 代（另加求解器自己的当前代和备份代），每条记录写完后 min(记录数, keep) + 1 代。混合精度只用到最新的一个：
   optimal 之后的全精度重解和升精度，都是把最后一条记录留下的那一代转换成新文件（10.1）。
-- **续算**：取 k ≤ 记录数的最大 `kept/<k>`；更新的和没建完的删掉；`checkpoint/` 里只删别的代的 rank 文件；把留下的文件链回来。布局
-  （节点数、型号、每节点进程数）变了就冷启动。运行目录所在的文件系统必须能建硬链接：每次 run、resume 开始时试建一个，不行就停。
+- **续算**通常取 k ≤ 记录数的最大 `kept/<k>`。精度确认用原调用之前的检查点。待重试的跳步只选择来源对应的 `kept/<record>`。
+  待重试时，如果找不到来源记录、该代的 rank 文件，或节点数、型号、每节点进程数不匹配，驱动停止并保留检查点和求解记录，供按原条件续算。
+  其他续算在检查点缺失或布局变更时仍可冷启动。热启动时，驱动删掉更新的和没建完的 kept 目录，并把所选的一代 rank 文件链回来。
+  运行目录所在的文件系统必须支持硬链接，驱动会在启动时检查。
 
 ## 12. 记录
 
@@ -452,25 +474,41 @@ Ising Λ ≤ 19（全精度 785 位，每步 3 次迭代）只占约五分之一
 | `step`、`x` | 步号和点（按 `[coords].names` 的顺序） |
 | `verdict`、`reason` | 第 8 节 |
 | `navigator`、`primal`、`dual`、`gap` | N 和目标值 |
-| `ext_step`、`gradient`、`hessian`、`iterations` | 传给下一步的 BFGS 状态 |
+| `ext_step`、`gradient`、`hessian`、`iterations` | BFGS 输出和累计迭代数 |
 | `alpha_p`、`alpha_d`、`beta`、`climbed`、`find_minimum` | 求解器的诊断量 |
 | `gap_upper_limit`、`gap_threshold`、`boundary_on` | 本步的选项 |
 | `procs`、`node`、`nodes` | 每节点进程数；节点 0；全部节点（多节点时） |
 | `pmp2sdp` | P、k、测量的那一步、memory.peak、节点内存的增量 |
 | `seconds` | `pmp`、`sdp`、`dive`；多节点时还有 `copy`；`checkpoint` |
 | `precision` | 这次调用 `pmp2sdp` 和求解器的位数 |
-| `precision_next`、`precision_note`、`call_iterations`、`first_call` | 只在混合精度时有（10.1）：下一次的位数、变化的原因、这次的迭代数、冷启动 |
-| `jump`、`jump_cooldown`、`jump_note`、`jump_stop` | 只在动态大步时有（10.2）：m、还要冷却的调用数、原因、运行停下的原因；也有 `call_iterations`、`first_call` |
+| `precision_state`、`precision_next`、`precision_note` | 混合精度决策（10.1）。下一次调用的状态、位数和变化原因。 |
+| `call_iterations`、`first_call` | 启用混合精度或动态大步时，记录本次调用的迭代数和冷启动标志。 |
+| `jump`、`jump_cooldown`、`jump_note`、`jump_retry` | 动态大步决策（10.2）。`jump_retry = {m, step, record}` 标记被拒绝的尝试，并以记录序号指向跳步来源。 |
 
-`solves.jsonl` 不记时刻，所以同一布局、同一份块耗时的两次运行可以逐字节比较。
+`solves.jsonl` 保留每次尝试和可获得的耗时、迭代数。接受的走步记录须满足 `verdict = "stepped"`、无 `jump_retry`，
+且 `precision_state` 缺省或不是 `confirm`。旧的拒绝记录可能同时带有两种标记。`summary.md` 的步表呈现接受的轨迹及最终的
+`optimal` 调用，事件和总耗时涵盖所有尝试。原始记录不记时刻，便于比较同一布局和块耗时的两次运行。
 
 **`result.json`**：`status`、`reason`、`x`、`coords`、`navigator`（`max steps` 和 `optimal` 时为 null；在边界上为 "0" 并带 `n_bound`）、
 `primal`、`dual`、`gap`、`steps`、`inputs`（`model.json`、`spectrum.toml`、`objective.toml` 以及 `[numerics]` 的 sha256）、`versions`
 （镜像路径和 sha256，镜像里的生成器、`pmp2sdp`、`dynamical_sdp`）、`scratch`（`dir`、`shared`、`transfer`）、`start`、`end`（ISO 8601，
 带写入时那台机器的 UTC 偏移）。
 
-**`summary.md`**（由 `solves.jsonl` 和 `result.json` 生成；`bootlab summary`），**`driver.log`**（带时刻的行：每项决定及其依据、每条命令行、
+**`summary.md`**（由 `solves.jsonl` 和 `result.json` 生成；`bootlab summary`），**`driver.log`**（带时刻 `月-日 时:分:秒` 的行：作业输出的全部，加上缩进 4 格的细节，见下面的“输出”；每项决定及其依据、每条命令行、
 每个程序 stderr 的末尾），**`steps/<n>/`**（求解器的小输出；每个程序的 `.cmd`、`.out`、`.err`），**`endpoint/`**（第 7 节）。
+
+**输出**（`report.py`；只是给人看的文字，记录不受影响）：
+
+| 去处 | 内容 |
+|---|---|
+| 作业输出（Slurm 的 `.out`；单机模式为 `local-*.log`） | 开头摘要块：第一行 `== run 或 resume <运行名>, <年-月-日 时:分:秒 时区>[, Slurm job <号>] ==`，其后 node、scratch、checkpoint（续算）、image、run.toml、problem、x、skydive、gap、details 各一行；步表表头；每步一行；事件（`>>`）；警告和异常（`!!`）；结尾汇总块（end point、last solve、records、large steps、time） |
+| `driver.log` | 上面全部，加上缩进 4 格的细节：每步的 x（12 位）、间隙上限和阈值、生成器、块表、`pmp2sdp` 的常规行（内容变了才写）、站点、探测依据、网络、镜像完整 sha256；`run.toml` 在运行开头写一次，续算时只在内容变了才再写 |
+
+每步一行的列：`step`、`bits`（这次的精度）、`verdict`（`step`、`OPT`、`ABORT`）、`N`、`gap`、`threshold`（这次的间隙阈值）、
+`it`（这次调用的迭代数）、`m`（大步）、`max|dx|`（max_i |m Δx_i|）、找边界方向里非零的坐标（没有方向时，坐标不超过 3 个就全显示，
+否则只显示 `max|dx|`）、`gen`、`sdp`、`solve`（秒）。N、间隙 4 位有效数字，坐标 12 位，事件文字里的长数字 6 位；全部位数在
+`solves.jsonl` 和 `result.json`。事件：精度变化（`precision a -> b bits (状态): 原因`）、确认重做（`again at full precision ...`）、
+大步冷却或回退、`findMinimumQ` 第一次为 false、一步失败。scan 每点一行：point、verdict、primal、dual、gap、x、各段秒数。
 
 ## 13. 安装、`bootlab.toml` 与站点
 
@@ -642,11 +680,11 @@ DSD 处理带自旋外部算符的 Haskell 代码（stress-tensors-3d，`jt-z2-c
 hyp-1.3.36）作为第二个 PMP 生成器接进来。物理（三点结构、守恒、Ward 恒等式、交叉方程）原样留在上游的 Haskell 里；可替换的部分仍是数据。
 
 **内置模型。** 这类模型用模型卡 `bootlab-builtin/1`（JSON）代替 `bt-model/2`：`generator`（站点 `[generators.<名>]` 下的名字）、
-`bound`（生成器登记的 Bound，例如 `JJJJ3d`）、`coordinates`（Bound 自带的坐标，⟨JJJJ⟩ 没有）、`channels`（谱可以用的 channel 及其自旋规则）、
+`bound`（生成器登记的 Bound）、`coordinates`（Bound 自带的坐标；若坐标全来自谱或目标参数则为空）、`channels`（谱可以用的 channel 及其自旋规则）、
 `objectives`（允许的目标种类）、`lambda`（外部 OPE 方向的维数）。加一个上游 Bound = 在生成器的登记表
-（生成器源码的 `StressTensors3d.Bootlab.Pmp` 模块）里加一行，再写一张卡。例子：`examples/jjjj/`。
+（生成器源码的 `StressTensors3d.Bootlab.Pmp` 模块）里加一行，再写一张卡（夹具示例见 `tests/fixtures/runs/builtin-demo/`）。
 
-- 谱：与 3.2 节相同的 `bootlab-spectrum/1`。⟨JJJJ⟩ 的 channel 是宇称扇区 `P+`、`P-`；`delta` 对应上游的 `Fixed`，`above_unitarity` 对应
+- 谱：与 3.2 节相同的 `bootlab-spectrum/1`（例如宇称扇区 `P+`、`P-`）；`delta` 对应上游的 `Fixed`，`above_unitarity` 对应
   `RelativeUnitarity`。
 - 目标函数：`kind = "feasibility"`（`lambda` 可选）或 `"ope_bound"`（`lambda` 和 `direction = "upper" | "lower"`）。`lambda` 可以引用点参数，
   例如 `["1", "x"]`；引用到的参数成为坐标。
@@ -655,7 +693,7 @@ hyp-1.3.36）作为第二个 PMP 生成器接进来。物理（三点结构、�
   求解器参数（给值就替换，`true` 加开关，`false` 去掉）。内置模型有 `[scan]` 或 `[skydive]`，二者取一；`bt-model/2` 模型带 `[scan]` 是错误。
 
 **接口一′：生成器输入。** `stress-tensors-3d-exec pmp <request.json>`：Bound 名、截断参数、每个点的谱（自旋已展开）和目标函数（精确的 JSON
-数字）、输出目录、block 目录、核数。每个点的 Bound 由上游程序自己的构造函数建（⟨JJJJ⟩ 是 `JJJJ2025.jjjj3dBound`），所以键、精度、求解器参数都与
+数字）、输出目录、block 目录、核数。每个点的 Bound 由上游程序自己的构造函数建（调用上游各自的构造函数），所以键、精度、求解器参数都与
 上游相同。所有点一次交给上游的 `buildBounds`，任务图停在 PMP 部件。每个点写 `pmp.nsv`、`sdpb.args.json`（上游会传给 sdpb 的参数）和
 `bound.json`（键）。生成器在宿主机上运行，环境取 `[generators.<名>.env]`；bootlab 把它调度器的内存设为本步的 `--mem`，并声明没有节点本地路径
 （上游会删掉节点本地路径上的所有输出，最终的部件也在内）。
@@ -664,31 +702,96 @@ hyp-1.3.36）作为第二个 PMP 生成器接进来。物理（三点结构、�
 改写成 3.0 就是另一个 SDP）。所以不做转换：站点的 `[generators.<名>]` 写明它用的 `pmp2sdp` 和 `sdpb`（3.1.0），这两个程序必须在站点的
 镜像里（bootlab-exec 从 r6 起同时带 3.0sky 和 3.1.0）。标量链不变（3.0sky）。
 
-**逐点扫描（scan）。** 每个点求解一次：生成器 → pmp2sdp → sdpb → `solves.jsonl` 一行（点、primal、dual、gap、N、块数、进程数、用时）。
-block 目录在整个运行内共用。求解器参数取生成器写的 `sdpb.args.json`，`maxRuntime` 改为作业剩余时间减 15 分钟，再叠 `[solver]`。失败直接结束；
-`resume` 从第一个没有记录的点接着算。命令不变（`run`、`resume`、`summary`）；scan 只在一个节点上跑，scratch 的选法与 Skydive 相同；求解器进程数
-按第 9 节从 bench 选（没有实测就用全部物理核）。
+**逐点扫描（scan）。** 每次尝试运行生成器、pmp2sdp 和 sdpb，写入 `solves.jsonl`。block 目录在整个运行内共用。求解器参数取生成器写的
+`sdpb.args.json`，`maxRuntime` 改为作业剩余时间减 15 分钟，再叠 `[solver]`。生成器用 `block_precision`。`pmp2sdp`、`sdpb` 和记录的位数取
+`[solver] precision`，省略时取 `block_precision`。失败结束本次运行。`resume` 按点号和精确坐标从第一个未完成的点继续，
+保留后面已经完成的点。OPE 界要求原始和对偶最优，单侧可行解可完成可行性扫描。日志中断时，`resume` 先按计划与求解设置检查上次的 `out.txt`。
+每次尝试的小文件保存在 `points/attempts/`。scan 只在一个节点上跑，scratch 的选法与 Skydive 相同。求解器进程数按第 9 节从 bench 选，
+没有实测就用全部物理核。
+
+新扫描在 SDPB 启动前把 `solve_key` 和求解位数写到 `points/<i>/solve.json`，落账时原样写入日志。键包含模型、能谱、目标、
+数值设置、坐标名、求解选项、生成器配置，以及程序文件的路径、大小和修改时间；不逐点重算镜像哈希。点号和精确坐标单独核对，
+追加扫描点不影响已有点。`summary` 用当前输入副本和上次运行的程序标识，在没有站点镜像的机器上也能生成。
+
+旧日志没有完整的逐次求解身份。首次续算时，有什么证据就核对什么：旧结果的输入和程序哈希、日志内的运行卡、点目录的求解记录与实际命令选项。
+`scan-setup.json` 只记哪些旧行可在本次核对的设置下沿用，不改写旧行，也不反推当时的输入。如果核对前已改过输入，而旧快照没有记录差异，
+则无法识别。原有的结束报告保存在 `result.legacy.json`。
 
 **Skydive。** 用的是第 10–12 节的同一个循环（记录、检查点、续算、结局都不变；代码是 `builtin.Skydive`，继承 `skydive.Run` 并覆盖几个钩子），只换四处。
-- PMP：中心点和邻点由 `builtin.write_request`、`builtin.generate` 一次建好，SDP 用生成器指定的 `pmp2sdp`。生成器的输出放在运行级目录 `<scratch>/pmp`，步与步之间（scan 是点与点之间）保留，调度器跳过已有的部件，每一步只建与点有关的部件；换节点或换作业续算时从头建。
+- PMP：中心点和邻点由 `builtin.write_request`、`builtin.generate` 一次建好，SDP 用生成器指定的 `pmp2sdp`。Skydive 按生成位数缓存 PMP 部件和块表。调度器跳过已有部件，同一精度的下一步只建与点有关的部件。换节点或换作业续算时从头建。
 - 求解器：站点的 `dynamical_sdp`；`[generators.<名>]` 可写 `dynamical_sdp` 换掉。3.0sky 能读 pmp2sdp 3.1.0 建的 SDP。
-- 求解器参数：以 Bound 自己的（中心点的 `sdpb.args.json`）为底，之上是 `maxRuntime`、`[solver]`、本步的停止阈值。阈值的设定值是 Bound 的，只有生成器给得出，所以下一步的 PMP 先建好、读出参数，再定选项。精度是 Bound 的，即 `block_precision`；每一步都核对生成器写的精度等于调用的精度、其余参数与第一步相同，不一致就以失败结束。
+- 求解器参数：以 Bound 自己的（中心点的 `sdpb.args.json`）为底，之上是 `maxRuntime`、`[solver]`、本步的停止阈值。阈值的设定值是 Bound 的，只有生成器给得出，所以下一步的 PMP 先建好、读出参数，再定选项。全精度取 `[solver] precision`，省略时取 `block_precision`。每一步都核对生成器给出的精度等于请求的 PMP 位数、其余参数与第一步相同。驱动把选定的求解位数传给 SDPB。
 - 目标函数：dynamical_sdp 在坐标上把 SDP 的目标值 N 取到极小，所以只收 `ope_bound`。上界方向时 dual 等于界取负，Skydive 走到界最大的点。N 的符号不表示允许或排除：`find_boundary_direction`、`stop_on_negative` 是错误，以 optimal 结束记为 `converged: optimum`。
 
-`large_steps` 照用；`mixed_precision` 时生成器也在调用精度上建 Bound（请求的 `precision` 同时决定 block 与求解精度）。坐标是模型卡的 `coordinates`（写进请求的 `coords`），再加谱和目标函数用到的点参数；⟨JJJJ⟩ 只有点参数，例子 `examples/jjjj/skydive.toml` 走 x = 12γ。以后有带外部维数的 Bound，坐标写进卡里，接口不变。
+`large_steps` 照用。Bound 和块表按 `block_precision` 生成，低于全精度的调用取它和本次求解位数的较小值。坐标是模型卡的 `coordinates`（写进请求的 `coords`），再加谱和目标函数用到的点参数；没有外部维数的 Bound 只有点参数（如沿单参数 `x` 搜索；夹具示例见 `tests/fixtures/runs/builtin-demo/skydive.toml`）。以后有带外部维数的 Bound，坐标写进卡里，接口不变。
 
-**已验证**（与上游自己对同一 Bound、同样几个点的运行对照）：d = 3 的 ⟨JJJJ⟩，Λ = 11（nmax 6、order 60、20 个极点、自旋 0–40、768 位），
-`ope_bound` 上界、`lambda = ["1", "x"]`，一个 `P+` 自旋 2 的 gap 3.5，12γ = 0、−1、+1 三个点，单节点。63 个 PMP 部件与上游逐字节相同；
+**已验证**（与上游自己对某三维自旋 Bound 的运行对照）：d = 3、Λ = 11（nmax 6、order 60、20 个极点、自旋 0–40、768 位），
+`ope_bound` 上界、`lambda = ["1", "x"]`，一个 `P+` 自旋 2 的 gap 3.5，三个扫描点，单节点。63 个 PMP 部件与上游逐字节相同；
 pmp2sdp 3.1.0 建的 SDP 126 个文件里 124 个逐字节相同，另两个（`control.json`、`pmp_info.json`）只差路径；三个点的 dual 一致至少 172.9 位、
 primal 至少 186.6 位（间隙约 9e-31），N = 116、61 个块两边相同（每次验收都如此，最近一次在 bootlab-exec r6 上）。
 
-**已验证（Skydive，r7）**：⟨JJJJ⟩ Λ = 11，坐标 x = 12γ，上界。dynamical_sdp 3.0sky 读 pmp2sdp 3.1.0 的 SDP，解到最优时与 sdpb 3.1.0 一致 31–32 位（两边间隙约 3e-31）；Skydive 的 dN/dx 与 sdpb 3.1.0 在 x ± 1e-10 的中心差分一致 19.5–19.6 位、符号一致；从 x = −0.11 起 60 步以 `converged: optimum` 结束（中间续算一次），终点两侧 ± 1e-6、± 1e-10 的 B 都更小，差分斜率约为 0，差分曲率与 BFGS 的 Hessian 一致 6 位；按上游源码独立复现的循环前 5 步与 bootlab 一致 ≥ 134 位；`large_steps` 从 x = 0.5 起 30 步到达极大点附近（不开大步 30 步只到 0.34）；`mixed_precision` 12 步 512 位，与全精度一致 78–86 位，高于 10.1 节公式的 55–57 位。
+**已验证（Skydive，r7）**：单参数自旋 Bound，Λ = 11，上界。dynamical_sdp 3.0sky 读 pmp2sdp 3.1.0 的 SDP，解到最优时与 sdpb 3.1.0 一致 31–32 位（两边间隙约 3e-31）；Skydive 的 dN/dx 与 sdpb 3.1.0 在 x ± 1e-10 的中心差分一致 19.5–19.6 位、符号一致；从 x = −0.11 起 60 步以 `converged: optimum` 结束（中间续算一次），终点两侧 ± 1e-6、± 1e-10 的 B 都更小，差分斜率约为 0，差分曲率与 BFGS 的 Hessian 一致 6 位；按上游源码独立复现的循环前 5 步与 bootlab 一致 ≥ 134 位；`large_steps` 从 x = 0.5 起 30 步到达极大点附近（不开大步 30 步只到 0.34）；`mixed_precision` 12 步 512 位，与全精度一致 78–86 位，高于 10.1 节公式的 55–57 位。
 
-**已知行为**：离极大点远、N 是凹的一段，BFGS 不更新 Hessian，外部步只有 Newton 步的 0.5–0.8%，间隙每步只降约 1.5%：⟨JJJJ⟩ 从 x = 0.5 起不开大步，60 步只走到 0.22。开 `large_steps` 能绕过去，30 步就到了极大点附近，所以从远处起跑建议打开（全局默认仍是关，`examples/jjjj/skydive.toml` 打开了）。到了极大点附近，α ≈ 0.78，间隙每步降到约 0.3 倍，几十步就收敛。
+**已知行为**：离极大点远、N 是凹的一段，BFGS 不更新 Hessian，外部步只有 Newton 步的 0.5–0.8%，间隙每步只降约 1.5%：从 x = 0.5 起不开大步，60 步只走到 0.22。开 `large_steps` 能绕过去，30 步就到了极大点附近，所以从远处起跑建议打开（全局默认仍是关）。到了极大点附近，α ≈ 0.78，间隙每步降到约 0.3 倍，几十步就收敛。
 
 **未验证**：`feasibility` 目标；孤立算符；`P-` 扇区的 gap；其他 Λ；其他上游 Bound（都还没登记：TTTT3d 要先给 `[numerics]` 加半整数自旋表）；
 生成器的单机模式（目前只用 srun 启动）；带外部维数的 Bound 的 Skydive（还没有登记这样的 Bound）；内置模型的 Navigator；内置模型 Skydive 的
 多节点。
 
 **求解器进程数**（在 12γ = 0 实测，取物理核的 1/4、1/2 和全部，各解一次；见站点的 bench 文件）：scan 选最快的。在开发用的集群上，
-最大的节点（256 物理核）是用一半的核最快，较小的节点（96、128 核）是用全部核最快。只测了 Λ = 11 的 ⟨JJJJ⟩；bench 先在求解程序同一 SDPB 版本（3.0sky、3.1.0）的记录里按 N 和块数选最接近的已测问题，该版本没有记录才看全部。
+最大的节点（256 物理核）是用一半的核最快，较小的节点（96、128 核）是用全部核最快。只测了 Λ = 11 的自旋基准问题；bench 先在求解程序同一 SDPB 版本（3.0sky、3.1.0）的记录里按 N 和块数选最接近的已测问题，该版本没有记录才看全部。
+
+## 20. 极值泛函谱（EFM）
+
+EFM 用极值泛函定位各通道、自旋的算符，再用原始解拟合 OPE 系数。`src/bootlab/efm.py` 从这次求解的 PMP 和求解器输出计算，可以手动调用，也可以在 Skydive 收尾时自动做。求解器必须在 `out.txt` 中报告 `found primal-dual optimal solution`。
+
+**需要的文件**：这次求解的 PMP 部件、`pmp.nsv`、`labels.json`（可由部件名重算），以及求解器的 `out.txt`、`y.txt`、`x_*.txt`。块表和 SDP 二进制都用不上：样本点（rescaled Laguerre）、缩放（前因子在样本点上的值）、归一化重排都按 `pmp2sdp` 的默认值从 PMP 算出，再用原始约束 Σx·s·P = −b′ 的残差核对（`primal check`）。所以 EFM 从不重新生成块或 PMP。
+
+**算法**：
+- 候选零点：镜像里的 `spectrum_3.0sky` 关掉自己的判据（阈值取 1e300），求出 det(α·P) 的全部正极小点。
+- 连续块的极小点用 d/d'' < z 筛选。边界 x = 0 在非恒定行列式恰好为零时保留，也可通过 d' > 0 且 |d/d'| < z 的判据。
+- 每块的零点一起对缩放后的原始解做 Lagrange 插值最小二乘，保留完整对称矩阵和拟合残差。谱只收录有正振幅分量的根。固定维数在 x = 0 拟合，保留的分量与对偶松弛矩阵的内积须在目标值间隙 |P − D| 内。
+- 行列式恒等为零的连续块在 `unlocalized` 列为未定位候选。`blocks[].fits` 保留 x = 0 的试拟合矩阵和残差，并标记 `x: null`、`trial_x: "0.0"`。
+- 换算：Δ = x + 平移量（来自 labels）。将每个保留向量除以 √(4^x χ(x))（连续块写入 PMP 时底数已除以 4），固定块则除以 √χ(0)。`M = Σλλᵀ`，`eigenvalues` 是这个 `M` 的特征值。`M_c1 = M / |c1(ℓ)|` 是 `lambda_c1` 的外积和，Ward 检验用它；3 维时 |c1(ℓ)| = ℓ!/(2ℓ−1)!!。固定外部块的 `fixed[].roots[].matrix` 同样是 `components` 在该块归一化下的外积和，不是未经筛选的拟合矩阵。
+- 复盘用 `blocks[].fits[z].roots[].fit_matrix` 和 `fit_eigenvalues`：它们是筛选前的完整拟合，单位是缩放后的原始解。`component_status`、`significance` 和固定块的 `dual_pairings` 按正特征值降序逐项对应。`err_full` 是完整拟合对缩放原始解的残差范数，`err_spectrum` 则只用该门限下正式收录的分量。未定位的试拟合不计入正式贡献。
+- 旧文件没有 `fit_matrix` 时，`blocks[].fits[z].roots[].matrix` 是完整拟合，不能当作保留分量的外积和。
+
+**门限与可靠性**：默认三档 z = 1e-12、1e-10、1e-8，第一档为主。每个根按它自己的 d/d'' 分别标维数和 OPE 的可靠性：维数在 d/d'' < 1e-7 时可靠；OPE 在 d/d'' < 1e-12 时可靠，[1e-12, 1e-11) 存疑，≥ 1e-11 不可用。这些阈值来自一个三维混合关联函数终点上与另一种归一化下同一点独立求解的逐根对照（bootlab 间隙 2.3e-31，对方 3.4e-31）。注意不同归一化下的名义对偶间隙不等价：那次 bootlab 解的真零点 d/d'' 一直到 1e-8，对方 ≤ 1e-13，所以判据看 d/d''，不看间隙。每个根记下 d/d''、出现在哪几档、标注（`x=0` 为连续谱起点的端点根，`rank>1` 为振幅矩阵秩大于 1）。输出还给出全部极小点 d/d'' 按数量级的分布：真零点与伪零点之间有没有一段空白，比单看间隙更可靠。按间隙分档：间隙 ≤ 1e-30 且三档一致为正式谱；三档不一致，或间隙在 1e-30 到 1e-21 之间，为暂定谱；间隙 > 1e-21 只出候选表。自旋 2、Δ = d、基矢都是 (a a) 形式的根，做 Ward 检验：M_aa/Δ_a² 应相等。
+
+**手动模式**：
+```
+bin/bootlab efm submit <运行目录> [--node H] [--time T] [选项]   # 登录节点：交一个单节点作业
+bin/bootlab efm run <运行目录> [选项]                            # 作业里，或加 --workers 在本机
+```
+- `--solution <out 目录> --pmp <含 pmp.nsv 的目录>`：指定哪一次求解；默认是运行目录的 `endpoint/`（收敛的运行才有）。
+- `--z 1e-12,1e-10,1e-8`：门限，主档在前；默认取 `[efm] z`。
+- `--out <目录>`：输出目录；默认新建 `<运行目录>/efm/manual-<时间>`。运行目录里已有的文件都不改，包括 summary.md。
+- `--minima <minima.json>`：沿用同一次求解先前算出的极小点，这时不再运行 spectrum 程序。
+- `--workers N`：不在作业里，直接在本机用 N 个进程算；必须同时给 `--minima`，因为 spectrum 程序是镜像里的 MPI 程序，只在作业里启动。
+
+`spectrum.json` 记录每档谱的 Δ、矩阵、两种约定下的 λ、d/d'' 和标注，也在 `blocks` 保留未进入谱的拟合诊断。`meta.seconds` 记录分段用时。另写 `spectrum.md`、`minima.json` 和 `log.txt`。
+
+**Skydive 收尾时自动做**（`run.toml` 的 `[efm]` 节）：
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `low` | true | 对全精度认证终点按运行自身的间隙做 EFM。混合精度的候选解也在清理其临时文件前单独做 EFM |
+| `high` | false | 再做一档更严的 |
+| `gap` | "1e-30" | 更严一档的对偶间隙 |
+| `precision` | 全精度 | 更严一档的位数，不超过块表的精度 |
+| `z`、`rank_factor` | 见上 | 门限；附加特征分量的显著性倍数 |
+
+`high` 的规则：
+- 位数等于全精度时，只有 `gap` 严格小于运行自己的停止阈值（收紧后的值）才做，否则跳过，并在 driver.log、`efm/high-skipped.txt` 和 summary 各写一行。
+  - 在终点原有的 SDP 和检查点上，以相同坐标和位数续算。
+- 位数与全精度不同时，按指定的求解位数准备 PMP 和 SDP，另做一次求解。
+- 加严求解达到目标间隙、位数不低于全精度、实际间隙不大于认证解时，摘要优先显示它的终点谱。其次使用认证解的谱。全部求解和 EFM 完成后清理临时文件。
+
+低精度 optimal 后从同一候选坐标开始全精度搜索。若全精度复算走外参步，搜索按运行原有的间隙设置继续。
+终点谱取实际收敛时的全精度解，求解须报告 `found primal-dual optimal solution`，且实际间隙低于运行阈值。
+
+每份自动谱的 `meta.solve` 保存 Skydive 求解记录号、有序坐标名和原始十进制字符串、中心 PMP 清单和有序部件、求解输出文件、位数和实际间隙。
+`result.json` 保存认证终点的谱引用，摘要按引用取谱。历史格式的谱在源文件路径、位数和间隙能与保留的终点求解对应时也可以关联。
+
+重复收尾时，新终点全部复制到 `endpoint.new/` 后才替换 `endpoint/`。若作业恰在两次改名之间被终止，旧终点仍在 `endpoint.previous/`，下次复制时先恢复它。
+同一记录重做 EFM 时使用新目录。两份谱表都写完后，摘要才看得到本次的 `spectrum.json`。

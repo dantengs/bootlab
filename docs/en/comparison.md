@@ -87,7 +87,7 @@ changed where measurements showed waiting, with parts byte-for-byte unchanged ea
 **Portable by probing.** `bootlab probe` measures node types, InfiniBand ports, scratch disks and the
 network; `bootlab site gen` writes the site from it, with the basis of each choice. The host needs only Slurm
 and Apptainer. A Hyperion program is configured and compiled per machine; simpleboot ships Docker and
-Apptainer workspaces.
+Apptainer environments.
 
 ## What bootlab does not have (yet)
 

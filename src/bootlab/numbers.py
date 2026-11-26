@@ -7,6 +7,7 @@ Python float: `dumps` writes a `Num` as a bare JSON number.
 import json
 import re
 from fractions import Fraction
+from operator import add, mul, sub, truediv
 
 
 def frac(text) -> Fraction:
@@ -62,6 +63,7 @@ def dumps(obj, indent=1) -> str:
 # ---------------------------------------------------------------- expressions
 
 _TOKEN = re.compile(r"\s*(?:(?P<num>(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)|(?P<op>[-+*/()]))")
+_BINARY = {"+": add, "-": sub, "*": mul, "/": truediv}
 
 
 class Expr:
@@ -142,6 +144,5 @@ class Expr:
                 return env[n[1]]
             if tag == "neg":
                 return -ev(n[1])
-            a, b = ev(n[1]), ev(n[2])
-            return {"+": a + b, "-": a - b, "*": a * b, "/": a / b}[tag]
+            return _BINARY[tag](ev(n[1]), ev(n[2]))
         return ev(self._tree)

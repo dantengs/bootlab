@@ -69,6 +69,26 @@ full tests the last `OK`. Run them again any time with `bin/bootlab selftest`.
 
 From here on use `bin/bootlab <command>`; it works from any directory, also through a symbolic link.
 
+### Refresh the installed Python for EFM
+
+When switching to an image that bundles mpmath, wait for jobs using this installation to finish. From the
+install root, set `new_image` to the new SIF path and `new_sha256` to its checksum. Keep the old Python in a
+backup directory, then run the installer with the new image.
+
+```bash
+backup=$(mktemp -d "$PWD/python-backup.XXXXXX") &&
+mv -T python "$backup/python" &&
+./install.sh --image "$new_image" --sha256 "$new_sha256" &&
+python/bin/python3 -I -c 'import mpmath; print(mpmath.__version__, mpmath.__file__)'
+```
+
+The import should report the new `python/` tree. To roll back, set the new `python/` aside if it exists and move
+`$backup/python` back. The installer keeps the existing `bootlab.toml` and `bin/bootlab`. To switch the job
+image too, update the `sif` path in the site's `site.toml` or, if that key is absent, the `image` path in
+`bootlab.toml`. If either the installation or the site selects a custom Python, point it at the new interpreter
+to use the bundled copy.
+EFM searches `pylib/` first, so move any legacy mpmath copy there aside when switching to the bundled version.
+
 ## 2. Probe the cluster
 
 bootlab does not assume anything about your cluster. A probe measures it, and a site configuration is
@@ -307,7 +327,8 @@ To check the inputs without submitting anything:
 bin/bootlab submit --dry examples/ising/run.toml
 ```
 
-It loads and checks the inputs, chooses the nodes and prints the `sbatch` command without running it.
+It loads and checks the inputs, chooses the nodes and prints the `sbatch` command without running it (quoted
+for the shell, so it can be copied and run as it is).
 
 ## 6. Run
 
@@ -325,9 +346,38 @@ While it runs:
 tail -f runs/ising-l11-skydive-*/driver.log
 ```
 
-`driver.log` starts with the site, scratch, image (and its sha256), each node's MPI device and route to the
-shared disk, the run's `run.toml` and the spectrum's warnings; then one block per step: the generator, the
-`pmp2sdp` waves and the solver, with times.
+The job's output (`runs/slurm-<job>.out`) has what matters: a start block (its first line has the full date),
+then a row a step, the events on lines of their own starting `>>` (a precision change, a confirming call, large
+steps cooling down or stopping, findMinimumQ false the first time), warnings and failures starting `!!`, and the
+end block. Three steps at Lambda = 11 (a regression job's real output, host names and paths made neutral):
+
+```
+11-16 13:52:19 == run ising-l11-skydive-20261116-135219, 2026-11-16 13:52:19 +0800, Slurm job 1234 ==
+11-16 13:52:19   node        node-1 (amd, 256 physical cores, 376000 MB)
+11-16 13:52:19   scratch     /scratch/bootlab/ising-l11-skydive-20261116-135219
+11-16 13:52:20   image       bootlab-exec.sif (sha256 c391928e18be)
+11-16 13:52:20   run.toml    sha256 394e09222812, in driver.log
+11-16 13:52:20   problem     model.json, Lambda 11; 3 coordinates: deltaSig deltaEps theta
+11-16 13:52:20   x           step 1 at 0.519 1.4 0.956
+11-16 13:52:20   skydive     max 3 steps; boundary direction none; 785 bits; threshold tightened with |N|
+11-16 13:52:20   gap         first call's limit 0.1, then the same at every call
+11-16 13:52:20   details     driver.log: each step's x to 12 digits, the programs' lines, the decisions; every digit in solves.jsonl; rows: deltaSig, deltaEps, theta
+11-16 13:52:20  step bits verdict           N        gap threshold   it  m  max|dx|        deltaSig        deltaEps           theta   gen   sdp  solve
+11-16 13:54:15     1  785 step      +6.095e-2   7.845e-2   1.00e-6  144      5.6e-7           0.519             1.4           0.956    30     2     83
+11-16 13:54:51     2  785 step      +3.210e-2   4.158e-2   1.00e-6    3      1.1e-6  0.519000006463   1.39999976582  0.956000559952    30     1      5
+11-16 13:55:28     3  785 step      +1.740e-2   2.271e-2   1.00e-6    3      7.3e-7  0.519000020872   1.39999921967  0.956001704235    30     1      5
+11-16 13:55:28 == end: unfinished: max steps, after 3 steps ==
+                 end point   deltaSig 0.519000010976 deltaEps 1.39999971624 theta 0.9560009729 (every digit: result.json, summary.md)
+                 records     3: 3 stepped
+                 time        this job 3 min 8 s; the run's steps 3 min 7 s: solver 50%, generator 48%, pmp2sdp 2%
+```
+
+`driver.log` is the detailed version: all of the job's output and the details indented 4 spaces: each step's x
+(12 digits), the gap upper limit and threshold, the generator's and `pmp2sdp`'s routine lines (when they change),
+the site, the scratch's basis, each node's MPI device and route to the shared disk, the image's full sha256 and
+the run's `run.toml` (at a resume only when it changed). The coordinates a row shows: those the boundary direction
+moves; with no direction, all of at most three, else `max|dx|` alone. Numbers are cut for reading; every digit is
+in `solves.jsonl`.
 
 This example (the reference program's own settings, `gap_upper_limit_track = "off"`) leaves its box after a few
 steps and ends with `stopped: left box`. For a real search, keep the defaults of section 7 instead (the gap
@@ -352,17 +402,19 @@ The run directory:
 
 ```
 run.toml, model.json, spectrum.toml, objective.toml   copies of the inputs (a resume reads these)
-driver.log      every command line, the tail of each program's stderr, the decisions and their basis
+driver.log      all of the job's output, and the details: each step's x, every command line, the tail of each
+                program's stderr, the decisions and their basis
 solves.jsonl    one line per solve: step, x, N, primal, dual, gap, Δx, gradient, Hessian, iterations, ...
 result.json     the outcome, end point, inputs' and image's sha256, scratch, start and end time
-summary.md      settings, a table of the steps (numbers cut to 8 digits), the outcome
+summary.md      settings, the outcome, the end point (every digit), a table of the steps (each coordinate to
+                the digits that tell neighbouring steps apart), the events, the time
 steps/<n>/      the solver's small output files and every program's .cmd/.out/.err
 checkpoint/     the solver's checkpoint and kept/<k>/ (deleted when converged)
 endpoint/       when converged: pmp/ (the end point's PMP parts, labels.json, precision) and out/
 ```
 
 `summary.md` is written at the end; `bin/bootlab summary <run dir>` rewrites it at any time from
-`solves.jsonl` (for example while the run is still going). All numbers in `solves.jsonl` and `result.json` are
+`solves.jsonl` (for example while the run is still going) and prints the end block. All numbers in `solves.jsonl` and `result.json` are
 full-precision decimal strings.
 
 The settings that matter most for a real search (defaults in brackets; details in
@@ -375,8 +427,8 @@ The settings that matter most for a real search (defaults in brackets; details i
   κ·|N_1|, 1000·floor))` with κ = `gap_upper_limit_track_floor` (`"0.1"`); `"off"` keeps the fixed limit.
 - `gap_threshold_tighten` (`true`): the solver's stopping threshold becomes `max(1e-30, min(setting,
   1e-3·|N_prev|))`; set `false` for boundary-finding runs.
-- `infinitesimal` (`"1e-20"`): the finite-difference step for the neighbour points; below `1e-25` is refused
-  (the generator keys block tables by about 31 digits of Δ12).
+- `infinitesimal` (`"1e-20"`): the finite-difference step for the neighbour points. Scalar runs with steps from
+  `1e-40` up to (but not including) `1e-25` require an image with the wide scalar generator.
 - `find_boundary_direction`: a direction to push along once N < 0 (empty: minimize N).
 
 ## 8. Resume, and several nodes

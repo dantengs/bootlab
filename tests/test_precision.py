@@ -129,6 +129,14 @@ class Decide(unittest.TestCase):
         self.assertEqual((d["precision_state"], d["precision_next"]), ("high", 1024))
         self.assertIn("healthy at full precision where 512 bits were not", d["precision_note"])
 
+    def test_rejection_discards_precision_decisions_for_its_attempt(self):
+        source = {**self.LOW[-1], "step": 3, "jump": 8}
+        low_abort = call(512, 3, "confirm", verdict="aborted", gap=None)
+        rejected = {**call(1024, 3, "locked", find_minimum=True), "jump_retry": {"m": 4, "step": 3, "record": 3}}
+        retry_abort = call(512, 3, "confirm", verdict="aborted", gap=None)
+        hist = self.LOW[:-1] + [source, low_abort, rejected, retry_abort]
+        self.assertEqual(precision.decide(call(512, 3), hist, 1024), {"precision_state": "low", "precision_next": 512})
+
     def test_aborted_confirmed(self):
         """Aborted at 512 and again at full (no gap): locked (the run ends there)."""
         hist = self.LOW + [call(512, 7, "confirm", verdict="aborted", gap=None)]

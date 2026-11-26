@@ -225,7 +225,8 @@ class ProbeAndSite(unittest.TestCase):
                "memory_guard": {"available": False, "why": "no systemd-run"}}
         p = {"plan": {"what": "local", "apptainer_setup": ""}, "nodes": {"ws1": [rec]}, "pairs": [],
              "types": {"local": {"hosts": ["ws1"], "physical_cores": 4, "mem_mb": 64000}}}
-        site, notes, report = sitegen.generate_local(p, {})
+        site, notes, report = sitegen.generate_local(p, {"generator_wide": "/g/scalar-wide"})
+        self.assertEqual(site["generator_wide"], "/g/scalar-wide")
         self.assertEqual((site["launcher"], site["memory_guard"], site["scratch"]), ("local", "rss", "/scratch/$USER-bootlab"))
         self.assertEqual(site["env"]["UCX_TLS"], "self,sm")
         self.assertEqual(site["mpi"], {"transport": "local"})

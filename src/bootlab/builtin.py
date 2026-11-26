@@ -1,7 +1,7 @@
 """Built-in models: bounds whose physics is Haskell code in a generator, named by a model card (docs/en/interfaces.md, section 19).
 
 The first such generator is the current bootstrap's: DSD's stress-tensors-3d with bootlab's `pmp` entry
-(gen/current). A card names the generator and its bound ("JJJJ3d"), the bound's channels and objectives;
+(gen/current). A card names the generator and its bound, the bound's channels and objectives;
 the spectrum is a bootlab-spectrum/1 file as for bt-model/2 models, the objective a bootlab-objective/1 file
 with the card's objective kinds. Spectrum and objective values may refer to point parameters, worked out
 exactly at each point. Everything is checked here, once.
@@ -9,6 +9,7 @@ exactly at each point. Everything is checked here, once.
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -70,9 +71,8 @@ def check_points(run, coords) -> list:
 def check_skydive(run, objective) -> list:
     """[skydive] of a built-in model: the solver minimizes the SDP's objective over the coordinates, so the
     objective must have one (ope_bound; a feasibility SDP has none). That N is the bound itself, not a navigator
-    whose sign says allowed or excluded: no find_boundary_direction, no stop_on_negative. The solver's precision
-    and options are the bound's (the generator's sdpb.args.json); with mixed_precision the bound is built at the
-    call's precision."""
+    whose sign says allowed or excluded: no find_boundary_direction, no stop_on_negative. The bound gives
+    the solver's default options (the generator's sdpb.args.json)."""
     o = run["skydive"]
     errors = []
     if objective.get("kind") != "ope_bound":
@@ -90,11 +90,15 @@ def check_skydive(run, objective) -> list:
     return errors
 
 
-def solver_options(args_file: Path) -> dict:
+def solver_options(args_file: Path, bits: int = None) -> dict:
     """The bound's sdpb options (the generator's sdpb.args.json, sdpb's command line) by flag name: a value, or
     True for a switch. A Skydive passes them to dynamical_sdp, as upstream's runSkydive passes the bound's
-    solverParams (SDPB.getParamArgs)."""
-    return solver_options_from(json.loads(args_file.read_text()))
+    solverParams (SDPB.getParamArgs). When given, bits is the precision requested from the generator."""
+    opts = solver_options_from(json.loads(args_file.read_text()))
+    if bits is not None and int(opts["precision"]) != bits:
+        raise execute.StepFailed(f"generator: the bound's solver precision {opts['precision']} is not "
+                                 f"{bits}, requested for the PMP")
+    return opts
 
 
 def solver_options_from(argv: list) -> dict:
@@ -162,16 +166,19 @@ def objective_at(problem, point: dict) -> dict:
     return out
 
 
+def pmp_precision(problem, bits: int = None) -> int:
+    """The bound and its block tables use block_precision, capped at the call's bits below full precision."""
+    block_bits = problem.numerics["block_precision"]
+    return min(bits, block_bits) if bits is not None and bits < problem.solver_precision() else block_bits
+
+
 def write_request(problem, points: dict, out: Path, blocks: Path, cores: int, bits: int = None) -> Path:
-    """points: name -> {coordinate: decimal string}, in problem.coords. bits: a mixed precision call's precision,
-    below block_precision: the bound is built at it (SimpleBoundParams' precision is both the blocks' and the
-    solver's), so the generator works at the call's precision too."""
+    """points: name -> {coordinate: decimal string}, in problem.coords. bits: the solve this PMP is for."""
     n = problem.numerics
-    prec = min(bits, n["block_precision"]) if bits else n["block_precision"]
     req = {
         "bound": problem.model["bound"],
         "numerics": {"nmax": (n["lambda"] + 1) // 2, "order": n["order"], "numPoles": n["num_poles"],
-                     "maxSpin": n["max_spin"], "precision": prec},
+                     "maxSpin": n["max_spin"], "precision": pmp_precision(problem, bits)},
         "points": [{"name": name,
                     "coords": [Num(p[c]) for c in problem.model_coords],
                     "spectrum": spectrum_at(problem, p),
@@ -208,11 +215,187 @@ def generate(site, gen: dict, node, request: Path, local_dir: Path, log: Path, s
     cmd = execute.srun_argv(site, [gen["program"], "pmp", request], 1, node.cores, mem, mpi=False,
                             container=gen.get("container", False), hosts=node.solo())
     proc = execute.start(cmd, log, env=generator_env(gen, mem, local_dir))
-    code = proc.wait() if stall_s is None else \
-        execute.wait_watched(proc, pmp.watched(request, log), stall_s, "generator", log)
-    if code != 0:
-        raise execute.StepFailed(f"generator exit {code}")
-    return time.time() - t
+    return pmp.wait_generator(proc, request, log, stall_s, t)
+
+
+_SCRIPT_DIR_EXPR = re.compile(
+    r"^(?:"
+    r"\$\(\s*cd\s+(?:-[LP]\s+)?(?:--\s+)?['\"]?\$\(\s*dirname\s+(?:--\s+)?['\"]?(?:\$0|\$\{0\}|\$\{?BASH_SOURCE(?:\[0\])?\}?)['\"]?\s*\)['\"]?\s*(?:&&|;)\s*pwd(?:\s+-[LP])?\s*\)"
+    r"|\$\(\s*dirname\s+(?:--\s+)?['\"]?(?:\$0|\$\{0\}|\$\{?BASH_SOURCE(?:\[0\])?\}?)['\"]?\s*\)"
+    r"|`\s*cd\s+[^`]*dirname[^`]*pwd\s*`"
+    r"|`\s*dirname\s+[^`]*`"
+    r")$"
+)
+_CD_PWD_EXPR = re.compile(r"^\$\(\s*cd\s+(?:-[LP]\s+)?(?:--\s+)?(.+?)\s*(?:&&|;)\s*pwd(?:\s+-[LP])?\s*\)$")
+_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+_SCRIPT_ASSIGN = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
+_SHELL_TOKEN = re.compile(r'"([^"]*)"|\'([^\']*)\'|([^\s"\']+)')
+_EXEC_LINE = re.compile(r"^exec\s+(.+)$")
+
+
+def file_sha256(path) -> str:
+    """Return the hex SHA-256 digest of a file."""
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _strip_outer_quotes(text: str) -> tuple[str, str | None]:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1], text[0]
+    return text, None
+
+
+def _strip_inline_comment(text: str) -> str:
+    quote = None
+    for i, ch in enumerate(text):
+        if quote is None and ch in ("'", '"'):
+            quote = ch
+        elif quote == ch:
+            quote = None
+        elif quote is None and ch == "#" and (i == 0 or text[i - 1].isspace()):
+            return text[:i].rstrip()
+    return text.rstrip()
+
+
+def _expand_script_vars(text: str, env: dict) -> str | None:
+    missing = False
+
+    def replace(match):
+        nonlocal missing
+        name = match.group(1) or match.group(2)
+        if name not in env:
+            missing = True
+            return match.group(0)
+        return env[name]
+
+    out = _VAR_REF.sub(replace, text)
+    if missing or "$" in out or "`" in out:
+        return None
+    return out
+
+
+def _eval_script_rhs(rhs: str, script_dir: str, env: dict) -> str | None:
+    rhs = _strip_inline_comment(rhs.strip())
+    if not rhs:
+        return None
+    inner, quote = _strip_outer_quotes(rhs)
+    if quote == "'":
+        return None if "'" in inner else inner
+    candidate = inner if quote == '"' else rhs
+    if _SCRIPT_DIR_EXPR.match(candidate):
+        return script_dir
+    if m := _CD_PWD_EXPR.match(candidate):
+        target_raw, target_quote = _strip_outer_quotes(m.group(1).strip())
+        expanded = target_raw if target_quote == "'" else _expand_script_vars(target_raw, env)
+        if not expanded:
+            return None
+        return os.path.normpath(expanded)
+    if quote is None and any(ch in rhs for ch in (" ", "\t", ";", "|", "&", "`", "$(")):
+        return None
+    if "$(" in candidate or "`" in candidate:
+        return None
+    return _expand_script_vars(candidate, env)
+
+
+def _split_exec_tokens(rest: str) -> list[tuple[str, bool]]:
+    tokens = []
+    pos = 0
+    while pos < len(rest):
+        while pos < len(rest) and rest[pos].isspace():
+            pos += 1
+        if pos >= len(rest) or rest[pos] == "#":
+            break
+        parts = []
+        single_only = False
+        while pos < len(rest) and not rest[pos].isspace():
+            m = _SHELL_TOKEN.match(rest, pos)
+            if not m:
+                return []
+            if m.group(1) is not None:
+                parts.append(m.group(1))
+            elif m.group(2) is not None:
+                parts.append(m.group(2))
+                single_only = True
+            else:
+                parts.append(m.group(3))
+            pos = m.end()
+        tokens.append(("".join(parts), single_only))
+    return tokens
+
+
+def _resolve_script_binary(program: Path, raw: bytes) -> str | None:
+    """Inspect a #! wrapper script for a literal or trivially variable-resolved `exec <path>` without running it."""
+    text = raw.decode("utf-8", errors="replace")
+    script_dir = str(program.absolute().parent)
+    env: dict[str, str] = {}
+    depth = 0
+    exec_targets: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        opens = len(re.findall(r"(?:^|[;\s])(if|case|for|while|until)(?=\s|$)", line))
+        closes = len(re.findall(r"(?:^|[;\s])(fi|esac|done)(?=\s|$)", line))
+        if depth == 0 and opens == 0:
+            if m := _EXEC_LINE.match(line):
+                tokens = _split_exec_tokens(m.group(1))
+                if not tokens or tokens[0][0].startswith("-"):
+                    return None
+                target_raw, single_only = tokens[0]
+                target = target_raw if single_only else _expand_script_vars(target_raw, env)
+                if not target:
+                    return None
+                exec_targets.append(target)
+            elif m := _SCRIPT_ASSIGN.match(line):
+                val = _eval_script_rhs(m.group(2), script_dir, env)
+                if val is not None:
+                    env[m.group(1)] = val
+        depth = max(0, depth + opens - closes)
+
+    if len(exec_targets) != 1:
+        return None
+    target_path = Path(exec_targets[0])
+    if not target_path.is_absolute():
+        return None
+    norm = Path(os.path.normpath(str(target_path)))
+    if norm.is_file():
+        return str(norm)
+    resolved = target_path.resolve()
+    if resolved.is_file():
+        return str(resolved)
+    return None
+
+
+def generator_versions(gen: dict) -> dict:
+    """Version metadata for a generator entry: image marker if containerized, else host script/binary sha256."""
+    program = gen["program"]
+    v = {"generator": program}
+    if gen.get("container"):
+        v["generator_in"] = "image"
+        return v
+    v["generator_sha256"] = file_sha256(program)
+    binary = gen.get("binary")
+    if binary:
+        bp = Path(binary)
+        if not bp.is_file() and not bp.is_absolute():
+            rel = Path(program).parent / bp
+            if rel.is_file():
+                bp = rel
+        v["generator_binary"] = str(binary)
+        if bp.is_file():
+            v["generator_binary_sha256"] = file_sha256(bp)
+    else:
+        with open(program, "rb") as f:
+            head = f.read(2)
+            raw = head + f.read() if head == b"#!" else b""
+        if head == b"#!":
+            v["generator_is_script"] = True
+            resolved = _resolve_script_binary(Path(program), raw)
+            if resolved:
+                v["generator_binary"] = resolved
+                v["generator_binary_sha256"] = file_sha256(resolved)
+    return v
 
 
 class Skydive(skydive.Run):
@@ -222,9 +405,9 @@ class Skydive(skydive.Run):
     solverParams to dynamical_sdp, Skydive/Bound.hs runSkydiveBound), and an ope_bound's ending at optimal: the
     bound's optimum over the coordinates (check_skydive).
 
-    The generator writes every step into one directory of the run, pmp_dir, as upstream's Skydive keeps its json
-    directory from step to step (runSkydiveBound deletes only the SDPs): the scheduler skips the parts that exist,
-    so a step builds only the parts that depend on x (<JJJJ>: 2 of 64, 1.4 s instead of 20.5 s, the parts byte for
+    One directory per generator precision under pmp_dir keeps the parts between steps. Upstream's Skydive also
+    keeps its json directory from step to step (runSkydiveBound deletes only the SDPs). The scheduler skips parts that exist,
+    so a step builds only the parts that depend on x (for a 1-parameter bound: 2 of 64, 1.4 s instead of 20.5 s, the parts byte for
     byte the same). Each step takes its points' pmp.nsv from there. pmp_dir is in the scratch: a resume
     on another node or in another job starts without it and the generator builds everything once more."""
 
@@ -246,16 +429,15 @@ class Skydive(skydive.Run):
         sdir = self.scratch / f"step_{n}"
         logs = self.dir / "steps" / str(n)
         pts = self.points(x)
-        req = write_request(self.p, pts, self.pmp_dir, self.blocks, self.node.cores, bits)
+        pmp_bits = pmp_precision(self.p, bits)
+        pmp_dir = self.pmp_dir / f"p{pmp_bits}"
+        req = write_request(self.p, pts, pmp_dir, self.blocks / f"p{pmp_bits}", self.node.cores, bits)
         self.timed_generator(n, lambda stall: generate(self.site, self.gen, self.node, req, self.scratch / "local",
                                                        logs / "generator", stall_s=stall))
-        lists = pmp.pmp_lists(self.pmp_dir, pts)
-        args = self.pmp_dir / "c" / "sdpb.args.json"
+        lists = pmp.pmp_lists(pmp_dir, pts)
+        args = pmp_dir / "c" / "sdpb.args.json"
         shutil.copy(args, logs / "sdpb.args.json")
-        opts = solver_options(args)
-        if int(opts["precision"]) != bits:
-            raise execute.StepFailed(f"generator: the bound's solver precision {opts['precision']} is not "
-                                     f"{bits}, the call's")
+        opts = solver_options(args, pmp_bits)
         same = {**opts, "precision": None} == {**(self.bound_solver or opts), "precision": None}
         if not same:            # the bound's options but the precision are the same at every point and step
             raise execute.StepFailed(f"generator: the bound's solver options at step {n} are not those of the "
@@ -286,10 +468,4 @@ class Skydive(skydive.Run):
 
     def versions(self) -> dict:
         """The image's sha256, and the generator's: in the image (container = true), or its own sha256 on the host."""
-        v = {**super().versions(), "generator": self.gen["program"]}
-        if self.gen.get("container"):
-            v["generator_in"] = "image"
-        else:
-            with open(self.gen["program"], "rb") as f:
-                v["generator_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
-        return v
+        return {**super().versions(), **generator_versions(self.gen)}

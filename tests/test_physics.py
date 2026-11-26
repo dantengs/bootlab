@@ -290,23 +290,24 @@ class RunNumbers(unittest.TestCase):
         self.assertIn("infinitesimal: 'tiny' is not a number", e)
 
     def test_infinitesimal(self):
-        """docs/en/interfaces.md section 6: 1e-20 when left out; 1e-25 the smallest load takes (the generator's block keys keep
-        about 31 digits of Delta12); simpleboot's 1e-40 rejected, with the reason."""
+        """The default and 1e-25 use the ordinary scalar generator; wide goes down to 1e-40 (docs/en/interfaces.md section 6)."""
         from bootlab import skydive
         line = 'infinitesimal  = "1e-20"'
         p = inputs.load(self._run(lambda t: t.replace(line, "")))
         self.assertNotIn("infinitesimal", p.run["skydive"])
+        self.assertFalse(p.wide_scalar)
         r = skydive.Run.__new__(skydive.Run)
         r.p, r.opts = p, p.run["skydive"]
         x = skydive.start_state(p)["x"]
         self.assertEqual(frac(r.points(x)["plus_1"]["deltaEps"]) - frac(x["deltaEps"]), frac("1e-20"))
-        p = inputs.load(self._run(lambda t: t.replace(line, 'infinitesimal = "1e-25"')))
-        self.assertEqual(p.run["skydive"]["infinitesimal"], "1e-25")
-        for small in ("1e-40", "9.99e-26"):
+        for step, wide in (("1e-25", False), ("9.99e-26", True), ("1e-40", True)):
+            with self.subTest(step=step):
+                p = inputs.load(self._run(lambda t: t.replace(line, f'infinitesimal = "{step}"')))
+                self.assertEqual(p.run["skydive"]["infinitesimal"], step)
+                self.assertEqual(p.wide_scalar, wide)
+        for small in ("9.99e-41", "0", "-1e-40"):
             e = self._errors(lambda t: t.replace(line, f'infinitesimal = "{small}"'))
-            self.assertIn(f"infinitesimal {small} is below 1e-25", e)
-            self.assertIn("about 31 digits of Delta12", e)
-            self.assertIn("docs/en/interfaces.md 6", e)
+            self.assertIn(f"infinitesimal {small} is below 1e-40", e)
 
     def test_gap_upper_limit_track(self):
         """docs/en/interfaces.md section 10: 0 < c <= 3 or "off"; a c not with gap_upper_limit_first_only = true; the floor kappa

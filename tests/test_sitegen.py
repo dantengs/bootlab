@@ -167,11 +167,13 @@ class Decisions(unittest.TestCase):
         """write_toml writes tables at any depth and reads back as it was; the hand file's [generators.*] (with
         its .env) goes into the generated site as it is."""
         import tomllib
-        hand = {"generators": {"current": {"program": "/g/exec", "pmp2sdp": "pmp2sdp_3.1.0", "sdpb": "sdpb_3.1.0",
+        hand = {"generator_wide": "/g/scalar-wide",
+                "generators": {"current": {"program": "/g/exec", "pmp2sdp": "pmp2sdp_3.1.0", "sdpb": "sdpb_3.1.0",
                                            "env": {"CUR_ROOT": "/c", "HYP_SITE_DIR": "{root}/gen/current/site"}}}}
         recs = [node("a-1", [0.1] * 3, [5.0] * 3), node("a-2", [0.1] * 3, [5.0] * 3)]
         site, notes, _ = sitegen.generate(self.probe(recs), hand, set())
         self.assertEqual(site["generators"], hand["generators"])
+        self.assertEqual(site["generator_wide"], hand["generator_wide"])
         text = sitegen.write_toml(site, notes)
         self.assertIn("\n[generators.current]\n", text)
         self.assertIn("\n[generators.current.env]\n", text)
@@ -191,6 +193,45 @@ class Decisions(unittest.TestCase):
         site, _, report = sitegen.generate(self.probe(recs), {}, set())
         self.assertNotIn("shared_network", site)
         self.assertTrue(any("differs between the probed nodes" in line for line in report))
+
+    def test_distributed_cli_and_defaults(self):
+        import tempfile
+        import tomllib
+        recs = [node("a-1", [0.1] * 3, [5.0] * 3), node("a-2", [0.1] * 3, [5.0] * 3)]
+        probe = self.probe(recs)
+        base_site, _, _ = sitegen.generate(probe, {}, set())
+        dist_site, _, _ = sitegen.generate(probe, {}, set(), distributed_cores=64,
+                                           known_hosts="{site}/../lab/known_hosts")
+        self.assertEqual(dist_site["scratch"], "shared")
+        self.assertEqual(dist_site["generator_distribution"], {
+            "program": "/opt/bootlab/bin/generator-distributed",
+            "cores_per_node": 64,
+            "known_hosts": "{site}/../lab/known_hosts",
+        })
+        self.assertEqual({k: v for k, v in dist_site.items() if k not in ("scratch", "generator_distribution")},
+                         {k: v for k, v in base_site.items() if k != "scratch"})
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            probe_path = p / "probe.json"
+            hand_path = p / "site.hand.toml"
+            out_plain = p / "plain"
+            out_dist = p / "dist64"
+            probe_path.write_text(json.dumps(probe))
+            hand_path.write_text("")
+            sitegen.main(["gen", "--probe", str(probe_path), "--hand", str(hand_path), "--out", str(out_plain)])
+            sitegen.main(["gen", "--probe", str(probe_path), "--hand", str(hand_path), "--out", str(out_dist),
+                          "--distributed", "64", "--known-hosts", "{site}/../lab/known_hosts"])
+            plain = tomllib.loads((out_plain / "site.toml").read_text())
+            dist = tomllib.loads((out_dist / "site.toml").read_text())
+            self.assertEqual(plain["scratch"], "/scratch/$USER-bootlab")
+            self.assertNotIn("generator_distribution", plain)
+            self.assertEqual(dist["scratch"], "shared")
+            self.assertEqual(dist["generator_distribution"], {
+                "program": "/opt/bootlab/bin/generator-distributed",
+                "cores_per_node": 64,
+                "known_hosts": "{site}/../lab/known_hosts",
+            })
 
 
 if __name__ == "__main__":

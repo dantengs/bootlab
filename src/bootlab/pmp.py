@@ -9,6 +9,9 @@ all the points into one shared directory, and one NUL-separated list of parts pe
 import json
 import re
 import time
+import os
+import shutil
+from contextlib import suppress
 from pathlib import Path
 
 from . import execute
@@ -16,6 +19,10 @@ from .inputs import Problem, resolve_spectrum
 from .numbers import Num, dumps
 
 _LABEL = re.compile(r"^(continuum|isolated)_(.+)_l(\d+)_([ud])(.+?)_mat_")
+_WORKER_PROGRESS = re.compile(
+    rb'\[[A-Z][a-z]{2} \d\d/\d\d/\d\d \d\d:\d\d:\d\d\] (?:'
+    rb'(?:Deployed worker|Worker finished): \( ServiceId "[^"\r\n]+" , JobName "[^"\r\n]+" \)|'
+    rb'Acquired worker: \(ServiceId "[^"\r\n]+",JobName "[^"\r\n]+",pid://[^\s(),]+\))')
 
 
 def model_section(problem: Problem, model_file: Path, bits=None) -> dict:
@@ -41,7 +48,7 @@ def write_request(problem: Problem, model_file: Path, points: dict, out: Path, b
         "model": model_section(problem, model_file, bits),
         "objective": problem.objective["kind"],
         "points": [{"name": name,
-                    "coords": [Num(p[c]) for c in problem.model_coords],
+                    "coords": [Num(problem.fixed_coords[c] if c in problem.fixed_coords else p[c]) for c in problem.model_coords],
                     "spectrum": resolve_spectrum(problem, p)}
                    for name, p in points.items()],
         "out": str(out),
@@ -60,19 +67,98 @@ def watched(request: Path, log: Path) -> list:
             Path(json.loads(request.read_text())["blocks"])]
 
 
-def generate(site, node, request: Path, log: Path, stall_s: float = None) -> float:
-    """Run the generator on the whole node (node 0 in a job of several nodes), in the image: site.generator is
-    its path there, a script that sets the generator's libraries and its scalar_blocks script and starts it;
-    its workers are processes of the same container. stall_s: the call ends as failed when none of its logs,
-    output and block directories changes for that long (execute.wait_watched). Returns its wall time."""
-    t = time.time()
-    proc = execute.launch(site, node, [site.generator, "pmp", request], 1, node.cores,
-                          node.mem_mb - site.driver_reserve_mb, False, log, hosts=node.solo())
+def compact_generator_stderr(err: Path):
+    """Replace only the routine worker lifecycle lines of a successful call with a count."""
+    lines = err.read_bytes().splitlines(keepends=True)
+    kept = [line for line in lines if not _WORKER_PROGRESS.fullmatch(line.rstrip(b"\r\n"))]
+    omitted = len(lines) - len(kept)
+    if omitted:
+        pending = err.with_suffix(".err.new")
+        pending.write_bytes(f"pmp: {omitted} routine worker messages omitted\n".encode() + b"".join(kept))
+        pending.replace(err)
+
+
+def wait_generator(proc, request: Path, log: Path, stall_s: float, started: float, *, label="generator") -> float:
+    """Wait with stderr intact, including for the watchdog. Keep every line if generation fails."""
     code = proc.wait() if stall_s is None else \
-        execute.wait_watched(proc, watched(request, log), stall_s, "generator", log)
+        execute.wait_watched(proc, watched(request, log), stall_s, label, log)
+    seconds = time.time() - started
+    err = log.with_suffix(".err")
     if code != 0:
-        raise execute.StepFailed(f"generator exit {code}")
-    return time.time() - t
+        raise execute.StepFailed(f"{label} exit {code}; see {err}")
+    with suppress(OSError):
+        compact_generator_stderr(err)
+    return seconds
+
+
+def work_dir(scratch: Path, wide: bool) -> Path:
+    """Wide tables and generated PMPs/SDPs do not share the ordinary scalar generator's directories."""
+    return scratch / "wide" if wide else scratch
+
+
+def distribution_config(site) -> dict:
+    """Older site objects omit the optional distribution setting entirely."""
+    return getattr(site, "generator_distribution", None) or {}
+
+
+def generator_program(site, wide: bool) -> str:
+    if distribution_config(site) and not wide:
+        return distribution_config(site)["program"]
+    return site.generator_wide if wide else site.generator
+
+
+def generate(site, node, request: Path, log: Path, stall_s: float = None, *, wide: bool = False) -> float:
+    """Run the chosen scalar generator in the image on the whole node (node 0 in a job of several nodes).
+    Its workers share the container. stall_s: the call ends as failed when none of its logs, output and block
+    directories changes for that long (execute.wait_watched). Returns its wall time."""
+    if distribution_config(site):
+        return generate_distributed(site, node, request, log, stall_s, wide=wide)
+    program = generator_program(site, wide)
+    if wide and program == site.generator:
+        raise execute.StepFailed("site.toml generator_wide must name a wide scalar generator, not generator")
+    label = f"wide scalar generator {program}" if wide else "generator"
+    t = time.time()
+    proc = execute.launch(site, node, [program, "pmp", request], 1, node.cores,
+                          node.mem_mb - site.driver_reserve_mb, False, log, hosts=node.solo())
+    return wait_generator(proc, request, log, stall_s, t, label=label)
+
+
+def generate_distributed(site, node, request, log, stall_s, *, wide=False):
+    """One global gen5 plan, with required worker nodes and shared published tables."""
+    cfg = distribution_config(site)
+    if wide:
+        raise execute.StepFailed("distributed gen5 currently requires the ordinary precision path")
+    if node.launcher == "local" or len(node.all_hosts) < 2 or not node.shared:
+        raise execute.StepFailed("distributed gen5 requires a multi-node Slurm allocation and shared scratch")
+    cores = cfg.get("cores_per_node", node.cores)
+    if not isinstance(cores, int) or not 1 <= cores <= node.cores:
+        raise execute.StepFailed("generator_distribution.cores_per_node exceeds allocated physical cores")
+    program = cfg["program"]
+    transport = Path(__file__).with_name("pmp_transport.py").resolve()
+    context = request.with_name("distributed-context.json")
+    # Do not round physical JSON numbers through Python float while changing
+    # the resource count. The request writer emits exactly one cores field.
+    raw, count = re.subn(r'("cores"\s*:\s*)\d+', lambda m: m[1] + str(cores), request.read_text())
+    if count != 1:
+        raise execute.StepFailed("distributed request must contain exactly one cores field")
+    request.write_text(raw)
+    env = {"SLURM_JOB_ID": os.environ["SLURM_JOB_ID"],
+           "SLURM_JOB_NUM_NODES": str(len(node.all_hosts))}
+    env.update(BOOTLAB_PMP_DISTRIBUTED="1", BOOTLAB_PMP_TRANSPORT=str(transport),
+               BOOTLAB_PMP_CONTEXT=str(context), SLURM_NTASKS_PER_NODE=str(cores),
+               SLURM_JOB_NODELIST=",".join(node.all_hosts), SLURMD_NODENAME=node.host)
+    context.write_text(json.dumps(dict(hosts=node.all_hosts, cores=cores, env=env,
+        sif=site.sif, binds=site.binds, python=site.python or os.sys.executable,
+        apptainer=shutil.which("apptainer"), transport=str(transport),
+        known_hosts=cfg.get("known_hosts", os.path.expanduser("~/.ssh/known_hosts")),
+        mem_mb=node.mem_mb-site.driver_reserve_mb), indent=2) + "\n")
+    context.chmod(0o600)
+    argv = ["env", *[f"{k}={v}" for k, v in env.items()], '/usr/bin/python3', transport,
+            '--inside', str(cores), context, program, "pmp", request]
+    t = time.time()
+    proc = execute.launch(site, node, argv, 1, cores,
+                          node.mem_mb-site.driver_reserve_mb, False, log, hosts=node.solo())
+    return wait_generator(proc, request, log, stall_s, t, label="distributed gen5")
 
 
 def pmp_lists(out: Path, names) -> dict:

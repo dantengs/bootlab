@@ -31,6 +31,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from . import jump
+from .execute import SolverFormatError, rank_files
 
 LADDER = (384, 512, 768, 1024)
 MARGIN = 30
@@ -65,13 +66,21 @@ def health(line: dict, history: list):
     boundary), climbing calls are not, nor the recovery after a large step (its own budget)."""
     if line["verdict"] == "aborted":
         return f"aborted at {line['precision']} bits"
-    stepped = [l for l in history if l["verdict"] == "stepped"]
-    if stepped and not stepped[-1].get("find_minimum") and line["find_minimum"]:
+    source, _ = jump.origin(history)
+    if source and not history[source - 1].get("find_minimum") and line["find_minimum"]:
         return "findMinimumQ changed to True (left the allowed region)"
-    usual = [l["call_iterations"] for k, l in enumerate(history) if l["verdict"] == "stepped" and not l.get("climbed")
-             and not l.get("first_call") and not jump.after_jump(history, k) and l.get("call_iterations") is not None][-5:]
     it = line.get("call_iterations")
-    if usual and it is not None and not line["climbed"] and not line.get("first_call")             and not jump.after_jump(history, len(history)):
+    if it is None or line["climbed"] or line.get("first_call") or jump.after_jump(history, len(history)):
+        return None
+    usual = []
+    for k in range(len(history) - 1, -1, -1):
+        rec = history[k]
+        if (jump.accepted_step(rec) and not rec.get("climbed") and not rec.get("first_call")
+                and rec.get("call_iterations") is not None and not jump.after_jump(history, k)):
+            usual.append(rec["call_iterations"])
+            if len(usual) == 5:
+                break
+    if usual:
         limit = max(4, 2 * statistics.median(usual))
         if it > limit:
             return f"{it} iterations, more than {limit:g} (2 x the median of the last {len(usual)} such calls)"
@@ -93,9 +102,25 @@ def state_of(rec: dict, full: int) -> str:
     return "low" if rec.get("precision_next", full) < full else "high"
 
 
-def live(history: list) -> list:
-    """The records the path is made of: a record in state confirm is done again by the next."""
-    return [l for l in history if l.get("precision_state") != "confirm"]
+def state_records(history: list) -> list:
+    """(Raw index, record) for calls that can change precision, including ordinary confirmations.
+
+    A rejected jump and an abort during its retry leave precision alone, including in old histories that
+    gave those records a precision decision. A driver error before a solve has no precision decision either.
+    """
+    calls = []
+    settled = 0
+    retry = False
+    for k, rec in enumerate(history):
+        if "jump_retry" in rec:
+            del calls[settled:]    # a provisional solve of the rejected point, for example a low precision abort
+            retry = True
+        elif rec.get("verdict") != "aborted" or (not retry and "precision_next" in rec):
+            calls.append((k, rec))
+            if jump.accepted_step(rec):
+                settled = len(calls)
+                retry = False
+    return calls
 
 
 def returns(history: list, full: int) -> list:
@@ -104,15 +129,17 @@ def returns(history: list, full: int) -> list:
             if state_of(history[k], full) == "low" and state_of(history[k - 1], full) == "high"]
 
 
-def healthy_in_a_row(calls: list, full: int) -> int:
-    """How many calls made at full precision in states confirm or high, ending with the last of `calls`, passed
-    the health check in a row; climbing calls neither count nor break the run."""
+def healthy_in_a_row(history: list, calls: list, full: int) -> int:
+    """The healthy streak ending with the last call in `calls` (state_records). Use the raw history for the
+    incoming jump's multiplier. Climbing calls neither count nor break the streak."""
     count = 0
-    for j, rec in enumerate(calls):
-        if not j or state_of(calls[j - 1], full) not in ("confirm", "high"):
+    prev = None
+    for k, rec in calls:
+        if prev is None or state_of(prev, full) not in ("confirm", "high"):
             count = 0
         elif not rec.get("climbed"):
-            count = count + 1 if health(rec, live(calls[:j])) is None else 0
+            count = count + 1 if health(rec, history[:k]) is None else 0
+        prev = rec
     return count
 
 
@@ -133,22 +160,23 @@ def decide(line: dict, history: list, full: int, opts: dict = None) -> dict:
     limit = o.get("precision_return_limit", RETURN_LIMIT)
     extra = o.get("precision_return_margin", RETURN_MARGIN)
     bits, gap = line["precision"], line.get("gap")
-    state = state_of(history[-1], full) if history else ("low" if bits < full else "high")
+    calls = state_records(history)
+    decisions = [rec for _, rec in calls]
+    state = state_of(decisions[-1], full) if decisions else ("low" if bits < full else "high")
 
     def out(s, p, note=None):
         return {"precision_state": s, "precision_next": p, **({"precision_note": note} if note else {})}
 
     if state == "locked":
         return out("locked", full)
-    path = live(history)
     if state == "low":
         if line["verdict"] == "optimal" and bits < full:
             return out("locked", full, f"optimal at {bits} bits: solved again at full precision, full to the end")
-        why = health(line, path)
+        why = health(line, history)
         if why:
-            back = returns(history, full)
-            if back and len(history) - back[-1] <= RECENT:
-                return out("locked", full, f"{why}, {len(history) - back[-1]} calls after going back down to {bits} "
+            back = returns(decisions, full)
+            if back and len(decisions) - back[-1] <= RECENT:
+                return out("locked", full, f"{why}, {len(decisions) - back[-1]} calls after going back down to {bits} "
                                            f"bits: locked at full precision")
             return out("confirm", full, f"{why}: the same call again at full precision, from the generation before it")
         want = choose(full, gap)
@@ -159,8 +187,8 @@ def decide(line: dict, history: list, full: int, opts: dict = None) -> dict:
             return out("low", want, f"gap {gap}: {bits} bits keep {digits_kept(bits, gap):.0f} digits, below {MARGIN}")
         return out("low", bits)
     if state == "confirm":
-        low = history[-1]
-        why = health(line, path)
+        low = decisions[-1]
+        why = health(line, history)
         if not why:
             return out("high", full, f"healthy at full precision where {low['precision']} bits were not: the "
                                      f"precision's; full until {after} healthy calls in a row")
@@ -173,7 +201,7 @@ def decide(line: dict, history: list, full: int, opts: dict = None) -> dict:
         return out("low", want, f"confirmed at full precision ({why}): the path's own, not the precision's: {want} bits "
                                 f"again")
     # high
-    back = returns(history, full)
+    back = returns(decisions, full)
     if len(back) >= limit:
         return out("locked", full, f"gone back down {len(back)} times, the limit ({limit}): locked at full precision")
     if gap is None:
@@ -182,7 +210,7 @@ def decide(line: dict, history: list, full: int, opts: dict = None) -> dict:
     if to >= full:
         return out("locked", full, f"gap {gap}: no lower precision keeps {MARGIN} + {extra} digits: locked at full "
                                    f"precision")
-    count = healthy_in_a_row(history + [line], full)
+    count = healthy_in_a_row(history, calls + [(len(history), line)], full)
     if count >= after:
         return out("low", to, f"{count} healthy calls at full precision in a row; gap {gap}: {to} bits keep "
                               f"{digits_kept(to, gap):.0f} digits, at least {MARGIN} + {extra}: back to {to} bits "
@@ -209,18 +237,20 @@ def convert_rank_file(src: Path, dst: Path, n_from: int, n_to: int):
     zeros = bytes(8 * n_to)
     i = 0
     while i < len(b):
+        if len(b) - i < 16:
+            raise SolverFormatError(f"{src}: incomplete block header at byte {i}")
         h, w = struct.unpack_from("<qq", b, i)
         out += b[i:i + 16]
         i += 16
         end = i + h * w * rec
         if end > len(b):
-            raise SystemExit(f"{src}: a block of {h} x {w} numbers runs past the file's end at {n_from} limbs a "
-                             f"number: not a checkpoint of that precision")
+            raise SolverFormatError(f"{src}: a block of {h} x {w} numbers runs past the file's end at {n_from} limbs a "
+                                    f"number: not a checkpoint of that precision")
         while i < end:
             s = struct.unpack_from("<i", b, i)[0]
             a = abs(s)
             if a > n_from:
-                raise SystemExit(f"{src}: a number with {a} limbs in a checkpoint of {n_from}")
+                raise SolverFormatError(f"{src}: a number with {a} limbs in a checkpoint of {n_from}")
             if a > n_to:
                 out += struct.pack("<i", n_to if s > 0 else -n_to) + b[i + 4:i + 12] \
                     + b[i + 12 + 8 * (a - n_to):i + 12 + 8 * a]
@@ -240,7 +270,6 @@ def convert_checkpoint(ck: Path, lay: dict, bits_from: int, bits_to: int) -> int
     generation g + 1
     (one file a rank, lay's nodes x ppn ranks), and checkpoint.json set to it with backup g (the solver removes g's
     names at its first save; kept/ keeps g's data). Returns g + 1."""
-    from .execute import rank_files
     meta = json.loads((ck / "checkpoint.json").read_text())
     g = meta["current"]
     jobs = [(ck / a, ck / b, limbs(bits_from), limbs(bits_to)) for a, b in zip(rank_files(lay, g), rank_files(lay, g + 1))]

@@ -1,0 +1,22 @@
+{
+ "format": "bootlab-builtin/1",
+ "about": "Test fixture for bootlab-builtin/1: neutral two-channel parity model card with feasibility and ope_bound objectives and external OPE vector dimension 2.",
+ "generator": "current",
+ "bound": "DemoBound",
+ "coordinates": [],
+ "channels": [
+  {
+   "name": "P+",
+   "spins": "all"
+  },
+  {
+   "name": "P-",
+   "spins": "all"
+  }
+ ],
+ "objectives": [
+  "feasibility",
+  "ope_bound"
+ ],
+ "lambda": 2
+}

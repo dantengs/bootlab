@@ -20,6 +20,7 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .layout import node_type_of
@@ -75,6 +76,11 @@ class Site:
     # Generators of built-in models by name (site.toml [generators.<name>]): program, the pmp2sdp and sdpb of
     # the PMP format it writes, and its environment (docs/en/interfaces.md, section 19).
     generators: dict = field(default_factory=dict)
+    spectrum: str = "spectrum_3.0sky"                # the image's spectrum program (the EFM's candidate zeros)
+    sdpb: str = "sdpb_3.0sky"                        # plain sdpb of dynamical_sdp's SDPB (bootlab efm --continue-to)
+    generator_wide: str = "/opt/bootlab/bin/generator-wide"
+    # Explicit opt-in. Requires shared scratch and a distributed gen5 executable.
+    generator_distribution: dict = field(default_factory=dict)
 
     @property
     def transfer(self) -> str:
@@ -150,6 +156,9 @@ def load_site(name: str, root: Path = None) -> Site:
     if m:   # {site}: this site's directory
         m["ssh"] = [a.replace("{site}", str(d)) for a in m.get("ssh", [])]
         m["remote_setup"] = m.get("remote_setup", "").replace("{site}", str(d))
+    gd = s.get("generator_distribution")
+    if isinstance(gd, dict) and isinstance(gd.get("known_hosts"), str):
+        gd["known_hosts"] = gd["known_hosts"].replace("{site}", str(d))
     return Site(name=name, bench_dir=bench.resolve(), site_dir=d, **s)
 
 
@@ -494,6 +503,10 @@ def read_matrix(path: Path):
     return rows, cols, tokens[2:2 + rows * cols]
 
 
+class SolverFormatError(SystemExit):
+    """A solver file the driver cannot interpret. An optional EFM solve can stop here on its own."""
+
+
 def classify(reason: str) -> tuple:
     """(verdict, category) of a solver's terminateReason (docs/en/interfaces.md section 8)."""
     if reason in STEPPED:
@@ -504,7 +517,7 @@ def classify(reason: str) -> tuple:
         return "aborted", "unfinished"
     if reason in STALLED:
         return "aborted", "stalled"
-    raise SystemExit(f"unknown terminateReason {reason!r}; add it to execute.py")
+    raise SolverFormatError(f"unknown terminateReason {reason!r}; add it to execute.py")
 
 
 @dataclass
@@ -526,10 +539,12 @@ class Dive:
     find_minimum: bool = None
     seconds: dict = field(default_factory=dict)
     call_iterations: int = None       # aborted: the iterations this call made (call_iterations), None unknown
+    ext_step_plus: list[str] | None = None
 
 
 # a row of dynamical_sdp's iteration table: the call's iteration number, the seconds, mu, P-obj (signed), ...
 _ITERATION_ROW = re.compile(r"^\s*(\d+)\s+(\d+)\s+\S+\s+[+-]\S+\s", re.M)
+_EXTERNAL_STEP = re.compile(r"^\s*(ext-step(?!-size\s*=)(?:[_-][\w-]+)?)\s*=(.*)$")
 
 
 def call_iterations(stdout: Path):
@@ -542,22 +557,117 @@ def call_iterations(stdout: Path):
     return max(int(r[0]) for r in rows) if rows else None
 
 
-def read_dive(out_dir: Path, exit_code: int, stdout: Path = None) -> Dive:
+def step_stdout_fields(record: dict) -> dict:
+    """The precision and final solve numbers printed in stdout as well as saved in the journal."""
+    return {"Elemental precision": str(record.get("precision")), "totalIteration so far": str(record.get("iterations")),
+            "primalObjective": record.get("primal"), "dualObjective": record.get("dual"), "dualityGap": record.get("gap")}
+
+
+def read_ext_step_plus(stdout: Path, dimension: int, *, expected=None) -> list[str] | None:
+    """The last undamped vector of a stepped call, only if the solver labeled it ext-step_plus.
+
+    The BFGS solver may re-aim before hopping. A later ext-step_zero or ext-step replaces an earlier
+    ext-step_plus. For an old stdout require one matching, completed solve. Keep the printed digits.
+    """
+    marker = None
+    missing = dict(expected or {})
+    ended = False
+    try:
+        with stdout.open(errors="replace") as stream:
+            for line in stream:
+                if expected is not None:
+                    key, sep, value = line.partition("=")
+                    key = key.strip()
+                    if sep and key in expected and missing.pop(key, None) != value.strip():
+                        return None
+                    if line.strip() == "-----met criteria to update sdp input files-----":
+                        if ended:
+                            return None
+                        ended = True
+                match = _EXTERNAL_STEP.match(line)
+                if match:
+                    if ended or "Elemental precision" in missing:
+                        return None
+                    marker = match
+    except OSError:
+        return None
+    if expected is not None and (not ended or missing):
+        return None
+    if marker is None or marker[1] != "ext-step_plus":
+        return None
+    values = marker[2].split()
+    try:
+        if len(values) == dimension and all(Decimal(value).is_finite() for value in values):
+            return values
+    except InvalidOperation:
+        pass
+    return None
+
+
+_STDERR_PRIMARY = re.compile(r"Error when computing|Cholesky|not numerically HPD|Segmentation fault")
+_STDERR_ERROR = re.compile(r"Error when computing|Cholesky|not numerically HPD|MPI_ABORT|Segmentation fault|ERROR|error:")
+_STDERR_FATAL = re.compile(r"MPI_ABORT|not numerically HPD|Cholesky|Segmentation fault")
+
+
+def _stderr_text(stderr: Path | None) -> str:
+    if stderr is None:
+        return ""
+    try:
+        return stderr.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _summarize_stderr(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    chosen = next((line for line in lines if _STDERR_PRIMARY.search(line)), None)
+    if chosen is None:
+        chosen = next((line for line in lines if _STDERR_ERROR.search(line)), lines[-1])
+    return chosen[:240]
+
+
+def _stderr_summary(stderr: Path | None) -> str:
+    """Best diagnostic line from a solver stderr file, stripped and capped at 240 chars."""
+    return _summarize_stderr(_stderr_text(stderr))
+
+
+def read_dive(out_dir: Path, exit_code: int, stdout: Path = None, stderr: Path = None) -> Dive:
     """The solver's results; for an aborted call also the iterations it made (call_iterations of its stdout)."""
-    d = _read_dive(out_dir, exit_code)
+    try:
+        d = _read_dive(out_dir, exit_code, stderr)
+    except (KeyError, IndexError, ValueError) as err:   # missing fields or malformed numbers in the solver files
+        raise SolverFormatError(f"{out_dir}: invalid solver output: {err}") from err
     if d.verdict == "aborted" and stdout is not None:
         d.call_iterations = call_iterations(stdout)
+    if d.verdict == "stepped" and exit_code == 0 and stdout is not None and d.find_minimum is False:
+        d.ext_step_plus = read_ext_step_plus(stdout, len(d.ext_step))
     return d
 
 
-def _read_dive(out_dir: Path, exit_code: int) -> Dive:
+def _read_dive(out_dir: Path, exit_code: int, stderr: Path = None) -> Dive:
     out_txt = out_dir / "out.txt"
+    if exit_code != 0:
+        err_text = _stderr_text(stderr)
+        sigterm_ok = False
+        if out_txt.exists() and not _STDERR_FATAL.search(err_text):
+            try:
+                sigterm_ok = read_kv(out_txt).get("terminateReason") == "SIGTERM signal received"
+            except (OSError, UnicodeDecodeError):
+                sigterm_ok = False
+        if not sigterm_ok:
+            detail = _summarize_stderr(err_text)
+            suffix = ", no out.txt" if not out_txt.exists() else ""
+            return Dive("aborted", f"failed: dynamical_sdp exit {exit_code}{suffix}" + (f": {detail}" if detail else ""))
     if not out_txt.exists():
-        return Dive("aborted", f"failed: dynamical_sdp exit {exit_code}, no out.txt")
+        detail = _stderr_summary(stderr)
+        return Dive("aborted", f"failed: dynamical_sdp exit {exit_code}, no out.txt" + (f": {detail}" if detail else ""))
     o = read_kv(out_txt)
     reason = o["terminateReason"]
     verdict, category = classify(reason)
-    s = read_kv(out_dir / "skydiving_out.txt")
+    sky_txt = out_dir / "skydiving_out.txt"
+    s = read_kv(sky_txt) if (exit_code == 0 or sky_txt.exists()) else {}
     # At optimal the solver does not compute N: skydiving_out.txt's NavigatorValue 0 is not N (docs/en/interfaces.md section 8).
     d = Dive(verdict, f"{category}: {reason}" if category else reason,
              primal=o.get("primalObjective"), dual=o.get("dualObjective"), gap=o.get("dualityGap"),
@@ -775,10 +885,10 @@ def run_dynamical_sdp(site: Site, node: Node, procs: int, center: Path, neighbor
         argv += ["--findBoundaryDirection", *state["boundary_direction"]]
     argv += ["--useExactHessian", "False"]
     if state.get("prev_step"):
-        argv += ["--prevExternalStep", *state["prev_step"], "--prevGradientBFGS", *state["prev_gradient"],
-                 "--prevHessianBFGS", *state["prev_hessian"]]
-    elif state.get("hessian_guess"):
-        argv += ["--prevHessianBFGS", *state["hessian_guess"]]
+        argv += ["--prevExternalStep", *state["prev_step"], "--prevGradientBFGS", *state["prev_gradient"]]
+    hessian = state.get("prev_hessian") or state.get("hessian_guess")
+    if hessian:
+        argv += ["--prevHessianBFGS", *hessian]
     mem = node.mem_mb - site.driver_reserve_mb
     if node.others:
         # Every node needs the neighbour list and the out directory in the scratch (the checkpoint directory
@@ -1454,12 +1564,40 @@ def keep_generation(ck: Path, k: int, lay: dict):
     return {"generation": g, "files": len(names) + 3, "seconds": round(time.time() - t, 1)}
 
 
-def kept_for(ck: Path, records: int):
-    """The newest kept/<k> with k <= records (a record without one, a failed step's, keeps the one before);
-    None if there is none."""
+def kept_for(ck: Path, records: int, *, exact: bool = False):
+    """The newest kept/<k> with k <= records, or only kept/<records> when exact. None if absent."""
     d = ck / "kept"
+    if exact:
+        kept = d / str(records)
+        return kept if kept.is_dir() else None
     ks = [int(p.name) for p in d.iterdir() if p.name.isdigit() and int(p.name) <= records] if d.exists() else []
     return d / str(max(ks)) if ks else None
+
+
+def kept_layout(kept: Path, node=None, ppn=None) -> dict:
+    lay = json.loads((kept / "layout.json").read_text())
+    g = generation(kept)
+    if g != lay["generation"]:
+        raise ValueError(f"checkpoint.json names generation {g}, layout.json names {lay['generation']}")
+    for name in ["block_timings", *rank_files(lay, g)]:
+        if not (kept / name).is_file():
+            raise ValueError(f"missing {name}")
+    if ppn is not None and ppn != lay["ppn"]:
+        raise ValueError(f"layout needs {lay['ppn']} processes per node, requested {ppn}")
+    if node is not None:
+        if (len(node.all_hosts), node.node_type) != (len(lay["nodes"]), lay["node_type"]) or node.cores < lay["ppn"]:
+            raise ValueError(f"layout needs {len(lay['nodes'])} x {lay['node_type']} x {lay['ppn']} processes, "
+                             f"allocation has {len(node.all_hosts)} x {node.node_type} x {node.cores} cores")
+    return lay
+
+
+def jump_layout(ck: Path, record: int, node=None, ppn=None) -> dict:
+    """Check the saved generation and MPI layout before a jump retry changes the run."""
+    kept = ck / "kept" / str(record)
+    try:
+        return kept_layout(kept, node, ppn)
+    except (OSError, KeyError, TypeError, ValueError) as err:
+        raise SystemExit(f"jump retry needs the checkpoint for record {record} ({kept}): {err}") from err
 
 
 def prune_kept(ck: Path, records: int, keep: int):

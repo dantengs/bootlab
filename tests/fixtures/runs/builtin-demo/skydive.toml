@@ -1,0 +1,28 @@
+# Test fixture: a built-in Skydive at nmax = 6 (lambda = 11), matching run.toml's model, spectrum and objective.
+format = "bootlab-run/1"
+name   = "builtin-demo-skydive"
+
+[inputs]
+model     = "model.json"
+spectrum  = "spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda          = 11
+order           = 60
+num_poles       = 20
+max_spin        = 40
+block_precision = 768
+
+[coords]
+names = ["x"]
+
+[skydive]
+start           = ["0.5"]
+box_min         = ["-2"]
+box_max         = ["2"]
+max_steps       = 60
+gap_upper_limit = "0.1"
+large_steps     = true
+
+[solver]

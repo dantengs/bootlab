@@ -1,0 +1,7 @@
+format = "bootlab-spectrum/1"
+default_above_unitarity = "0"
+
+[[gap]]
+channel = "P+"
+spins   = [2]
+delta   = "3.5"

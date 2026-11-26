@@ -190,7 +190,7 @@ def choose_nodes(resources: dict, node_types: dict, mn: Multinode, benches: dict
                 reasons + [f"none has enough idle nodes: wait for {k} of {t}"])
 
 
-def resume_plan(then: dict, node_types: dict, mn: Multinode, sinfo: list, resources: dict = None) -> Plan:
+def resume_plan(then: dict, node_types: dict, mn: Multinode, sinfo: list, resources: dict = None, *, exact=False) -> Plan:
     """The nodes for a resume of a checkpoint of layout then (nodes, node_type, ppn): the same layout, so the
     binary checkpoint loads (cli.place_checkpoint). Its own nodes when all are idle; else as many idle nodes of
     its type (peers when more than one); else wait."""
@@ -200,13 +200,27 @@ def resume_plan(then: dict, node_types: dict, mn: Multinode, sinfo: list, resour
         if not ok:
             raise SystemExit(f"resume on the checkpoint's {k} nodes: {why}")
     states = dict(sinfo)
-    ppn = node_types[t]["physical_cores"]
+    if exact:
+        wanted = (resources or {}).get("nodes")
+        hosts = wanted if isinstance(wanted, list) else then["nodes"]
+        check_allocation(hosts, resources or {}, node_types, mn)
+        if len(hosts) != k or any(node_type_of(h, node_types) != t for h in hosts):
+            raise SystemExit(f"jump retry needs {k} x {t}, requested {hosts}")
+        ppn = node_types.get(t, {}).get("physical_cores", then["ppn"])
+        if ppn < then["ppn"]:
+            raise SystemExit(f"jump retry needs {then['ppn']} processes per node, {t} has {ppn} cores")
+        if isinstance(wanted, list):
+            return Plan(t, k, sorted(wanted), [], ppn, ["the requested nodes match the jump checkpoint"])
+    else:
+        ppn = node_types[t]["physical_cores"]
     if all(states.get(h) == "idle" for h in then["nodes"]):
         return Plan(t, k, sorted(then["nodes"]), [], ppn, [f"the checkpoint's own nodes, idle"])
     pool = sorted(h for h in states if node_type_of(h, node_types) == t and (h in mn.peers or k == 1))
     idle = [h for h in pool if states[h] == "idle"]
     if len(idle) >= k:
         return Plan(t, k, idle[:k], [], ppn, [f"the checkpoint's nodes are busy: {k} other idle {t}"])
+    if exact and k == 1:    # sbatch with no named host on one node can land on another type
+        return Plan(t, k, then["nodes"], [], ppn, ["wait for the jump checkpoint's node"])
     others = sorted(h for h in states if node_type_of(h, node_types) == t and h not in pool)
     return Plan(t, k, [], others, ppn, [f"wait for {k} of {t}"])
 

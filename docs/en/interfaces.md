@@ -208,7 +208,7 @@ gap_upper_limit = "1e-12"                  # required
 # gap_upper_limit_track_floor = "0.1"      # kappa
 # gap_upper_limit_first_only = true        # only with track "off": true = 0 (no limit) after the first solve
 # gap_threshold_tighten = true
-# infinitesimal = "1e-20"                  # >= 1e-25
+# infinitesimal = "1e-20"                  # for scalar runs, 1e-40 <= h < 1e-25 requires the wide generator
 # block_timings = "/abs/path/checkpoint/block_timings"   # a new run: another run's block costs, no timing run
 # mixed_precision = false                  # true: section 10.1
 # precision_return_after = 3               # 10.1: healthy calls at full before going back down (untested)
@@ -233,8 +233,13 @@ gap_upper_limit = "1e-12"                  # required
 The solver defaults are those the reference program passes at this nmax (SDPB's options by nmax, plus
 dynamical_sdp's defaults); `tests/test_skydive.py` pins them. `--maxRuntime` is the job's remaining time minus
 15 minutes. `load` refuses `gap_upper_limit` ≤ the solver's `dualityGapThreshold` (the first solve would end
-`optimal` at once), `infinitesimal` < 1e-25, `gap_upper_limit_track` outside (0, 3], and unknown keys in
+`optimal` at once), `infinitesimal` below 1e-40 for scalar runs or 1e-25 for built-in models,
+`gap_upper_limit_track` outside (0, 3], and unknown keys in
 `[resources]`.
+
+`[numerics] solver_precision` sets the run's full solver precision. `[solver] precision` also sets it, including
+on existing cards. If both are present they must agree. Each call uses its selected bits for `pmp2sdp`, SDPB,
+the solve record and the checkpoint layout. The scalar generator can use higher-precision block tables.
 
 ## 5. Translation layer: modules
 
@@ -285,8 +290,9 @@ One call per step handles all `k+1` points: `<generator> pmp <request.json>` (in
   (Hyperion's `makeSDPBInput` path). Its own scheduling: worker processes on the node (a CPU pool of `cores`),
   each point's plan computed once on a worker, normalization parts split into about max(512, cores) pieces
   and summed in upstream's order, so the parts are byte-for-byte those of the upstream code.
-- Block tables are keyed by about 31 decimal digits of Δ12, so `infinitesimal` must be ≥ 1e-25 (1e-40 would put
-  the neighbour on the centre's table and lose the Δ12 derivative).
+- The ordinary scalar generator keys block tables by about 31 decimal digits of Δ12. For 1e-40 ≤ `infinitesimal`
+  < 1e-25, all points use the wide generator at `/opt/bootlab/bin/generator-wide` (override `generator_wide`
+  in `site.toml`) and a separate `wide/` build directory. If the image lacks that program, generation fails without a fallback.
 
 ## 7. Interface 2: the PMP
 
@@ -387,10 +393,26 @@ Semantics follow the reference program's Skydive loop (and simpleboot's driver),
 Each step:
 
 1. **Options.** Gap upper limit: step 1 (and a cold resume's first) `gap_upper_limit`; then with tracking
-   (default c = 1) `min(gap_upper_limit, max(c·|N_prev|, κ·|N_1|, 1000·floor))`, κ =
-   `gap_upper_limit_track_floor` (0.1), floor = 1e-30, N_1 = the run's first N; with `"off"`, `first_only`
-   passes 0 (no limit) from step 2, else the setting. Stopping threshold: with `gap_threshold_tighten` (default)
-   `max(1e-30, min(setting, 1e-3·|N_prev|))`, else the setting. The boundary direction, once on, stays on.
+   (default c = 1) `min(gap_upper_limit, max(c·|N_prev|, κ·|N_ref|, 1000·floor))`, κ =
+   `gap_upper_limit_track_floor` (0.1), floor = 1e-30, N_ref = N_1, the run's first N, until the run's first record
+   with `findMinimumQ` false (b, the solver looking for the boundary). From b on there is no κ term:
+   `min(gap_upper_limit, max(c·|N_prev|, 1000·floor))`; with `gap_upper_limit_track_floor` set by hand, κ·|N_b|.
+   There is no κ protection while the run looks for the boundary: a cold start's N_1 is at its gap, far above the
+   boundary's scale, and κ·|N_1| held the gap there with N undecided; a floor tied to
+   any one N is overtaken as |N| goes on falling; a finished boundary run (κ 5e-11 by hand) had none in effect, and
+   the slow approach from above that κ is for has been seen only while the solver minimizes N. A resume
+   finds b in the records. With `"off"`, `first_only` passes 0 (no limit) from step 2, else the setting. Stopping
+   threshold: with `gap_threshold_tighten` (default) `max(1e-30, min(setting, 1e-3·|N_prev|))`, else the
+   setting. Phases (`gap_phase` in each record): `finding_minimum` before b; `travel` from b, the gap following |N|
+   and the threshold tightened, so that no call ends optimal early (without tightening, a run started on its
+   way ended optimal a few steps after b); `finish` from b with `gap_threshold_tighten = false`. The
+   finish is decided by hand: resume with `gap_threshold_tighten = false`, and the next call whose gap is below
+   the threshold ends optimal (there N goes to 0 and 1e-3·|N| would stay 1000 times below the gap). No
+   automatic criterion yet: candidates tried on saved records fired too early. Travel is to be trusted at a small
+   gap only: two points a run reached at a gap of 1e-15 with N < 0 were excluded once solved to a gap of 6e-29,
+   while at 7e-23 a run moved 2e-7 a step. Each record has `gap_limit_reference` (`N_1`,
+   `none from step b (boundary)` or `N_b (step b)`), `gap_threshold_tightened` and `gap_phase`, and `driver.log`
+   says them. The boundary direction, once on, stays on.
 2. Generate the PMP of x and its neighbours, then dive.
 3. Write one line to `solves.jsonl`.
 4. Decide, in this order:
@@ -438,7 +460,7 @@ generator and `pmp2sdp` took about 220 s a step at either precision. So a whole 
   median of the last 5 such calls) iterations. N's sign is not checked.
 - **States** (`precision.decide`; each record's `precision_state` is the state of the next call, its
   `precision_next` that call's precision, `precision_note` why when either changes; `summary.md` lists the changes
-  under "Precision"). Everything follows from the records, so a resume needs nothing else; a record from before
+  under "Events", and the job's output has a line starting `>>` for each). Everything follows from the records, so a resume needs nothing else; a record from before
   these states counts as low when its `precision_next` is below full, else high.
   - **low**: a call that fails the health check goes to **confirm**, or to **locked** when it comes within 5 calls
     of going back down. When no rung below full keeps 30 digits at the gap: **locked**.
@@ -453,9 +475,9 @@ generator and `pmp2sdp` took about 220 s a step at either precision. So a whole 
     keeps them after `precision_return_after` (3) calls at full in a row that pass the check (the confirming call
     counts; climbing calls neither count nor break the run). The three defaults are starting values, not measured.
   - **locked**: full precision to the end.
-- **End**: an `optimal` call below full precision decides nothing; the same point with the same BFGS state is
-  solved again at full precision (its logs go to `steps/<n>-<P>bits/`), and that call decides (**locked**). The
-  endpoint and the EFM are at full precision.
+- **End**: an `optimal` call below full precision starts the full-precision search from the candidate
+  coordinates. Its logs go to `steps/<n>-<P>bits/`. The full-precision call can take another external step
+  using the run's own gap settings. The endpoint spectrum uses the solve where the search actually converges.
 - **Checkpoint**: the binary checkpoint stores each number in a size set by the precision and does not store
   the precision, and `dynamical_sdp` cannot read one of another precision (its text checkpoint would mean writing
   X and Y as text at every call below full precision). Before a call at another precision than its generation's
@@ -463,8 +485,8 @@ generator and `pmp2sdp` took about 220 s a step at either precision. So a whole 
   the next generation (`precision.convert_checkpoint`): up, the limbs padded with zeros (the same numbers); down,
   each number cut to its most significant limbs, as GMP's own floats truncate (2^-576 relative at 512 bits, far
   below the digits a call keeps). Mixed precision turned on for a run whose checkpoint is at full precision starts
-  at the ladder's choice. A resume continues at the last record's `precision_next`; after a record in state
-  confirm, with its call again from the generation before it.
+  at the ladder's choice. A resume continues with the latest applicable `precision_next`. A pending confirmation
+  repeats its call from the same source checkpoint. Section 10.2 describes how jump rejection affects precision.
 - The generator works at the call's precision too (its request's `blockPrecision`, `pmp.model_section`: its
   block tables and its arithmetic; at most `block_precision` when the problem sets one); at full precision the
   request is the one without mixed precision, so the PMP is the same file. The block tables of each precision are
@@ -475,22 +497,32 @@ generator and `pmp2sdp` took about 220 s a step at either precision. So a whole 
 
 ### 10.2 Large steps (`large_steps = true`)
 
-Off by default. The next point is x + m·Δx instead of x + Δx, m chosen after each stepped call from its record
-and the stepped record before it (`jump.py`; rules taken unchanged from earlier research runs). An external step's length is set by the gap, not by how far
+Off by default. The next point is x + m·Δx instead of x + Δx, m chosen from the current call
+and the previous accepted step (`jump.py`; rules taken unchanged from earlier research runs). An external step's length is set by the gap, not by how far
 the boundary is; on a straight stretch of the path a point m steps ahead costs about 1.2 more iterations a step,
 against a whole call's fixed cost.
 
 - c = cos(Δx/α, the previous Δx/α), α = `alpha_d`. m = 1 while cooling down, when c ≤ 0.99 or the call climbed;
   2 when c ≤ 0.999; else ⌊0.5/α⌋ within [1, 8]; 1 when x + m·Δx leaves the box.
 - After a call that started m > 1 steps ahead: `findMinimumQ` from false to true (the path left the allowed
-  region) → `stopped: findMinimumQ changed to true after a step m times ahead (left the allowed region)`; from true
-  to false (entering it, the usual path of a run started outside; N changes sign with it) → m = 1 for the
-  next 2 calls; otherwise N changed sign → no more large steps in this run (with `large_steps_sign_cooldown = k`: m = 1 for the
-  next k calls only); more than 3 + 1.5(m − 1) iterations, or
-  c < 0.98 → m = 1 for the next 2 calls.
-- The BFGS step passed on is m·Δx; the record keeps the solver's Δx (`ext_step`) with `jump` = m; a resume goes
-  on from x + m·Δx.
-- With mixed precision: the call after a large step has its own iteration budget, not the health check's.
+  region) → no stop: back to the point before the jump and m halved, rounded down (⌊m/2⌋), taken again; if that
+  leaves the region too, halved again, down to m = 1; a call at m = 1 that leaves it is a normal iteration (the
+  path may leave the region and come back), which goes on. The rejected call keeps `jump_retry` with `m` for
+  the retry, `step` for the source's step number, and `record` for the source's one-based record number in
+  `solves.jsonl`. Each retry uses that record's Δx, gradient, Hessian and navigator, and restores
+  `checkpoint/kept/<record>`. A step number may repeat after a precision confirmation. Older `jump_retry`
+  entries without `record` use the last accepted step before the rejection.
+  Going back spends at most ⌊log₂(M)⌋ additional calls (3 at M = 8). From true to false (entering it, the usual path of a run started outside; N
+  changes sign with it) → m = 1 for the next 2 calls; otherwise N changed sign → no more large steps in this run
+  (with `large_steps_sign_cooldown = k`: m = 1 for the next k calls only); more than
+  3 + 1.5(m − 1) iterations, or c < 0.98 → m = 1 for the next 2 calls.
+- The BFGS step passed on is m·Δx. An accepted record keeps the solver's Δx (`ext_step`) and `jump` = m.
+  A pending retry survives an aborted solve or a driver error. A resume uses the source's BFGS and boundary
+  state and retries the same multiplier. The checkpoint stays available until an accepted result is recorded,
+  including when `keep_checkpoints = 1`.
+- Jump rejection takes precedence over mixed precision confirmation. Rejected calls leave precision and
+  direction decisions to the accepted steps. A call at m = 1 goes through the ordinary mixed precision rules.
+  The call after a large step uses the jump's iteration budget.
 - Measured (a larger problem, N ≈ 3000 and about 270 blocks; 13 h each from the same start): 1.84 times the
   progress without at 1024 bits.
   Every point is still one the solver converged at: a bad large step costs time, not the result.
@@ -513,14 +545,16 @@ against a whole call's fixed cost.
   keep + 2 generations exist at any time (the solver's current and backup besides) and min(records, keep) + 1
   after each record. Mixed precision needs none but the newest: the full-precision solve after an optimal
   call and a rise in precision convert the generation kept for the last record into new files (10.1).
-- **Resume**: the largest `kept/<k>` with k ≤ the number of records; newer and unfinished ones are removed;
-  in `checkpoint/` only the rank files of other generations are removed; the kept files are linked back. A
-  different layout (nodes, node type, processes per node) means a cold start. The run directory's file
-  system must make hard links: every run and resume tries one at the start and stops otherwise.
+- **Resume** normally loads the largest `kept/<k>` with k ≤ the number of records. A confirmation uses the
+  checkpoint before its provisional call. A pending jump retry requires the exact `kept/<record>` of its source.
+  If the source record, its rank files or its MPI layout are unavailable, the retry stops and preserves the
+  checkpoints and solve records for a later resume. Other resumes can cold-start when the checkpoint is missing
+  or the layout changes. On a hot resume the driver removes newer and unfinished kept directories and relinks
+  the selected rank files. Run directories must support hard links. The driver checks this at startup.
 
 ## 12. Records
 
-All numbers are full-precision decimal strings.
+Solver values and coordinates are kept as decimal strings, without rounding them in the driver.
 
 **`solves.jsonl`**, one line per solve:
 
@@ -529,18 +563,23 @@ All numbers are full-precision decimal strings.
 | `step`, `x` | step number and point (coordinate order of `[coords].names`) |
 | `verdict`, `reason` | section 8 |
 | `navigator`, `primal`, `dual`, `gap` | N and the objectives |
-| `ext_step`, `gradient`, `hessian`, `iterations` | BFGS state passed on |
+| `ext_step`, `gradient`, `hessian`, `iterations` | Damped external step and BFGS output files; cumulative iterations |
+| `ext_step_plus` | If available, the final undamped BFGS boundary proposal printed as `ext-step_plus` in that stepped call's stdout. Kept at the precision printed by the solver. |
 | `alpha_p`, `alpha_d`, `beta`, `climbed`, `find_minimum` | solver diagnostics |
 | `gap_upper_limit`, `gap_threshold`, `boundary_on` | the step's options |
 | `procs`, `node`, `nodes` | processes per node; node 0; all nodes (several nodes) |
 | `pmp2sdp` | P, k, the measuring step, memory.peak, the node's memory rise |
 | `seconds` | `pmp`, `sdp`, `dive`; with several nodes also `copy`; `checkpoint` |
 | `precision` | bits of `pmp2sdp` and the solver in this call |
-| `precision_next`, `precision_note`, `call_iterations`, `first_call` | mixed precision only (10.1): the next call's bits, why they changed, this call's iterations, a cold start |
-| `jump`, `jump_cooldown`, `jump_note`, `jump_stop` | large steps only (10.2): m, the calls left at m = 1, why, why the run stopped; `call_iterations` and `first_call` too |
+| `precision_state`, `precision_next`, `precision_note` | Mixed precision decision (10.1). The next call's state and bits and the reason for a change. |
+| `call_iterations`, `first_call` | Iterations of the call and its cold-start flag when mixed precision or large steps are enabled. |
+| `jump`, `jump_cooldown`, `jump_note`, `jump_retry` | Large step decision (10.2). `jump_retry = {m, step, record}` marks a rejected attempt and identifies its source by record number. |
 
-`solves.jsonl` holds no times of day, so two runs with the same layout and block timings compare byte for
-byte.
+`solves.jsonl` keeps every attempt and its available timing and iteration counts. An accepted stepped record
+has `verdict = "stepped"`, lacks `jump_retry` and has a `precision_state` other than `confirm` (or no state).
+Older rejected records can have both markers. The step table in `summary.md` follows the accepted trajectory
+and includes the final optimal solve. Its events and total time cover all attempts. The raw records omit
+times of day so runs with the same layout and block timings can be compared byte for byte.
 
 **`result.json`**: `status`, `reason`, `x`, `coords`, `navigator` (null at `max steps` and at `optimal`;
 "0" with `n_bound` on a boundary), `primal`, `dual`, `gap`, `steps`, `inputs` (sha256 of `model.json`,
@@ -548,9 +587,37 @@ byte.
 `pmp2sdp` and `dynamical_sdp` in it), `scratch` (`dir`, `shared`, `transfer`), `start`, `end` (ISO 8601 with
 the writing machine's UTC offset).
 
-**`summary.md`** (from `solves.jsonl` and `result.json`; `bootlab summary`), **`driver.log`** (time-stamped
-lines: decisions with their basis, every command line, the tail of each program's stderr), **`steps/<n>/`**
+`position` holds `moves`, the last three moves between accepted solves. Each has `from_record` and `to_record`
+(one-based numbers in `solves.jsonl`), `from_step` and `to_step`, the origin's `ext_step_plus` (or null), and
+the exact decimal `displacement` (`x_to - x_from`, in `coords` order). It also names the last accepted record
+and says whether it is at the reported point (`last_record`, `at_result`). A final optimal solve can be the
+arrival point; it does not take an external step. An unsolved next point after max steps or `stop_on_negative`
+is not counted. A move that would leave the box is not taken either.
+
+**`summary.md`** (from `solves.jsonl` and `result.json`; `bootlab summary`), **`driver.log`** (lines stamped
+`month-day hour:minute:second`: all of the job's output and the details indented 4 spaces, see "Output" below; decisions with their basis, every command line, the tail of each program's stderr), **`steps/<n>/`**
 (the solver's small outputs; `.cmd`, `.out`, `.err` of every program), **`endpoint/`** (section 7).
+
+`summary.md` lists the two position measures coordinate by coordinate. For older records without a raw
+`ext_step_plus` it reads `steps/<n>/dynamical_sdp.out` only for an accepted origin. The last call in that directory
+must be uniquely identifiable by its precision, cumulative iterations and full printed objectives and gap.
+Without a matching final `ext-step_plus` it reports only the displacement; it never rewrites the records. Neither the gap
+nor the finite-difference epsilon is a position error bound, and the two step measures are empirical scales only.
+
+**Output** (`report.py`; text for people only, the records are not affected):
+
+| Where | What |
+|---|---|
+| the job's output (Slurm's `.out`; `local-*.log` in local mode) | the start block: a first line `== run or resume <run name>, <year-month-day hour:minute:second zone>[, Slurm job <id>] ==`, then a line each for node, scratch, checkpoint (a resume), image, run.toml, problem, x, skydive, gap, details; the step table's header; a row a step; events (`>>`); warnings and failures (`!!`); the end block (end point, last solve, records, large steps, time) |
+| `driver.log` | all of that, and the details indented 4 spaces: each step's x (12 digits), the gap upper limit and threshold, the generator's, block tables' and `pmp2sdp`'s routine lines (when they change), the site, the probe's basis, the networks, the image's full sha256; `run.toml` once at a run's start, and at a resume's only when it changed |
+
+A step's row: `step`, `bits` (the call's precision), `verdict` (`step`, `retry`, `OPT`, `ABORT`), `N`, `gap`, `threshold` (the
+call's gap threshold), `it` (the call's iterations), `m` (the large step), `max|dx|` (max_i |m dx_i| of the proposed move), the coordinates
+the boundary direction moves (with no direction: all of at most three, else `max|dx|` alone), `gen`, `sdp`, `solve`
+(seconds). N and the gap to 4 significant digits, coordinates to 12, long numbers in an event's text to 6; every digit
+is in `solves.jsonl` and `result.json`. Events: a precision change (`precision a -> b bits (state): why`), a
+confirming call (`again at full precision ...`), large steps cooling down or going back, `findMinimumQ` false the first
+time, a failed step. A scan has a row a point: point, verdict, primal, dual, gap, x, the seconds of each part.
 
 ## 13. Installation, `bootlab.toml` and sites
 
@@ -761,13 +828,13 @@ DSD's Haskell code for spinning external operators (stress-tensors-3d, branch `j
 Ward identities, crossing) stays in upstream's Haskell, unchanged; what can be swapped stays data.
 
 **Built-in models.** A model card `bootlab-builtin/1` (JSON) replaces `bt-model/2` for these models: `generator`
-(a name under the site's `[generators.<name>]`), `bound` (the Bound the generator registers, e.g. `JJJJ3d`),
-`coordinates` (the bound's own, none for ⟨JJJJ⟩), `channels` (the channels the spectrum may name and their spin
+(a name under the site's `[generators.<name>]`), `bound` (the Bound the generator registers),
+`coordinates` (the bound's own external coordinates, empty when all coordinates come from spectrum or objective parameters), `channels` (the channels the spectrum may name and their spin
 rule), `objectives` (the kinds allowed) and `lambda` (the dimension of the external OPE direction). Adding an
 upstream bound is one line in the generator's registry (module `StressTensors3d.Bootlab.Pmp` of the generator's source) and a
-card. Example: `examples/jjjj/`.
+card. (See `tests/fixtures/runs/builtin-demo/` for a fixture card.)
 
-- Spectrum: `bootlab-spectrum/1` as in section 3.2. For ⟨JJJJ⟩ the channels are the parity sectors `P+`, `P-`;
+- Spectrum: `bootlab-spectrum/1` as in section 3.2 (for example parity sectors `P+`, `P-`);
   `delta` is upstream's `Fixed`, `above_unitarity` its `RelativeUnitarity`.
 - Objective: `kind = "feasibility"` (`lambda` optional) or `"ope_bound"` (`lambda`, `direction = "upper" | "lower"`).
   `lambda` may refer to point parameters, e.g. `["1", "x"]`; the parameters referred to become coordinates.
@@ -779,8 +846,7 @@ card. Example: `examples/jjjj/`.
 
 **Interface 1′: the generator's input.** `stress-tensors-3d-exec pmp <request.json>`: the bound's name, the
 numerics, every point's spectrum (spins resolved) and objective as exact JSON numbers, the output and block
-directories, the cores. Each point's Bound is built by upstream's own constructor (for ⟨JJJJ⟩
-`JJJJ2025.jjjj3dBound`), so keys, precision and solver parameters are upstream's. All points go to upstream's
+directories, the cores. Each point's Bound is built by upstream's own constructor (by its registered constructor), so keys, precision and solver parameters are upstream's. All points go to upstream's
 `buildBounds` at once, which stops at the PMP parts. Per point it writes `pmp.nsv`, `sdpb.args.json` (the solver
 arguments upstream would pass) and `bound.json` (the key). The generator runs on the host with its own
 environment (`[generators.<name>.env]`); bootlab sets its scheduler's memory to the step's `--mem` and declares no
@@ -791,44 +857,60 @@ the bound sets `num_poles`: 3.1's reduced sampling; rewriting it as 3.0 would be
 conversion: the site's `[generators.<name>]` names its `pmp2sdp` and `sdpb` (3.1.0), which must be in the site's
 image (bootlab-exec r6 and later carry both 3.0sky and 3.1.0). The scalar chain is unchanged (3.0sky).
 
-**The scan.** One solve per point: generator, pmp2sdp, sdpb, one line in `solves.jsonl` (point, primal, dual,
-gap, N, blocks, processes, seconds). The block directory is shared within the run. Solver arguments: the
-generator's `sdpb.args.json`, `maxRuntime` set to the job's time left less 15 minutes, then `[solver]`. A failure
-ends the scan; `resume` goes on from the first point without a line. Commands are unchanged (`run`, `resume`,
-`summary`); a scan runs on one node; its scratch is chosen as a Skydive's. Solver processes come from the bench as
-in section 9 (no measurement: all physical cores).
+**The scan.** Each attempt runs the generator, pmp2sdp and sdpb and gets a line in `solves.jsonl`. The block
+directory is shared within the run. The solver takes the generator's `sdpb.args.json`, sets `maxRuntime` to the
+job's time left less 15 minutes, and applies `[solver]` overrides. The generator uses `block_precision`. The
+converter, solver and record use `[solver] precision`, defaulting to `block_precision`. A failure ends the run.
+`resume` matches results by point number and exact coordinates and goes on from the first unfinished point,
+retaining any completed later points. An OPE bound needs a primal-dual optimum. A feasibility scan can finish a
+point with a primal or dual feasible solution. If the journal is interrupted, `resume` checks the previous solve's
+`out.txt` against the plan and solve settings. The small files from each attempt are in `points/attempts/`.
+The scan runs on one node with scratch chosen as for Skydive. Solver processes come from the bench as in section 9,
+or use all physical cores when there is no measurement.
+
+A new scan writes the same `solve_key` and solve precision to `points/<i>/solve.json` before SDPB and to the
+journal afterwards. The key covers the model, spectrum, objective, numerics, coordinate names, solver options
+and generator configuration, plus executable paths, sizes and modification times (not a fresh image hash per
+point). The point number and exact coordinates are checked separately: adding a point does not invalidate its
+neighbours. `summary` uses the current input copies and the last run's program stamp; it needs no site image.
+
+Rows predating the key have no complete per-solve identity. On their first resume the driver checks what was
+saved: input and program hashes in the old result, logged run cards, point receipts and actual program options.
+It keeps compatible rows only under the setup where they were checked (`scan-setup.json`); it does not rewrite
+them or assert which inputs generated them. If the inputs changed before that check and no snapshot captured
+the difference, it cannot be detected. The previous end report, if present, stays in `result.legacy.json`.
 
 **Skydive.** The loop of sections 10–12 (records, checkpoints, resume, endings unchanged; in code `builtin.Skydive`, a
 `skydive.Run` with a few hooks overridden), with four changes.
 - PMP: the centre and its neighbours are built in one `builtin.write_request` / `builtin.generate`; their SDPs
-  by the generator's `pmp2sdp`. The generator writes into the run's one directory `<scratch>/pmp`, kept from step
-  to step (a scan: from point to point); its scheduler skips the parts that exist, so a step builds only the parts
-  that depend on the point. A resume on another node or in another job builds them all again.
+  by the generator's `pmp2sdp`. Skydive keeps parts and block tables in directories for each generation precision.
+  The scheduler skips parts that already exist, so at the same precision a step builds only the parts that
+  depend on the point. A resume on another node or in another job builds them all again.
 - Solver: the site's `dynamical_sdp`, unless `[generators.<name>]` names one. 3.0sky reads the SDPs of pmp2sdp
   3.1.0.
 - Solver options: the bound's own (the centre's `sdpb.args.json`), then `maxRuntime`, `[solver]` and the step's
   stopping threshold. The threshold's setting is the bound's, which only the generator gives, so the next step's PMPs are
-  made first and its options read from them. The precision is the bound's, `block_precision`; every step checks
-  that the generator's is the call's and that the other options are the first step's, and fails if not.
+  made first and its options read from them. Full precision is `[solver] precision` or, when omitted,
+  `block_precision`. Every step checks that the generator reports the requested PMP precision and that its
+  other options agree with the first step's. The driver passes the selected solve precision to SDPB.
 - Objective: dynamical_sdp minimizes the SDP's objective N over the coordinates, so only `ope_bound` is taken.
   For an upper bound the dual is minus the bound, and the run goes to where the bound is largest. N's sign then
   says nothing about allowed or excluded: `find_boundary_direction` and `stop_on_negative` are errors, and an
   optimal ending is `converged: optimum`.
 
-`large_steps` works as it is; with `mixed_precision` the generator builds the bound at the call's precision too
-(the request's `precision` sets both the blocks' and the solver's). The coordinates are the card's `coordinates` (sent as the request's
-`coords`) and then the point parameters of the spectrum and objective; ⟨JJJJ⟩ has only point parameters, and
-`examples/jjjj/skydive.toml` moves x = 12γ. A bound with external dimensions later puts them in its card; the
+`large_steps` works as it is. The generator uses `block_precision` for the bound and its tables. For calls below
+full precision it uses the smaller of those two precisions. The coordinates are the card's `coordinates` (sent as the request's
+`coords`) and then the point parameters of the spectrum and objective; a bound without external dimensions has only point parameters (for example, moving a single parameter `x`; see `tests/fixtures/runs/builtin-demo/skydive.toml`). A bound with external dimensions later puts them in its card; the
 interface stays the same.
 
-**Verified** (against upstream's own run of the same bound and points): ⟨JJJJ⟩ in d = 3 at Λ = 11 (nmax 6, order
-60, 20 poles, spins 0–40, 768 bits), `ope_bound` upper with `lambda = ["1", "x"]`, one `P+` spin-2 gap at 3.5,
-three points 12γ = 0, −1, +1, on one node. The 63 PMP parts are byte-identical to upstream's; pmp2sdp 3.1.0's SDP
+**Verified** (against upstream's own run of a spinning bound in d = 3 at Λ = 11, nmax 6, order
+60, 20 poles, spins 0–40, 768 bits, `ope_bound` upper with `lambda = ["1", "x"]`, one `P+` spin-2 gap at 3.5,
+three scan points on one node). The 63 PMP parts are byte-identical to upstream's; pmp2sdp 3.1.0's SDP
 is byte-identical in 124 of 126 files, the other two (`control.json`, `pmp_info.json`) differ only in paths; the
 three duals agree to 172.9 digits or more and the primals to 186.6 or more (gap about 9e-31), N = 116 and 61
 blocks in both (the same in every acceptance run, the last on bootlab-exec r6).
 
-**Verified (Skydive, r7)**: ⟨JJJJ⟩ at Λ = 11, coordinate x = 12γ, upper bound. dynamical_sdp 3.0sky reads pmp2sdp
+**Verified (Skydive, r7)**: 1-parameter spinning bound at Λ = 11, upper bound. dynamical_sdp 3.0sky reads pmp2sdp
 3.1.0's SDPs and, solving to optimal, agrees with sdpb 3.1.0 to 31–32 digits (gaps about 3e-31 on both sides); the
 Skydive's dN/dx agrees with sdpb 3.1.0's central difference over x ± 1e-10 to 19.5–19.6 digits, with the same sign;
 from x = −0.11 the run ends `converged: optimum` after 60 steps (resumed once on the way); on both sides of the end,
@@ -838,9 +920,9 @@ digits or more; `large_steps` reaches the maximum from x = 0.5 in 30 steps (0.34
 steps at 512 bits, agrees with full precision to 78–86 digits, above section 10.1's floor of 55–57.
 
 **Known behaviour**: far from the maximum, where N is concave, BFGS does not update its Hessian, the external step
-is 0.5–0.8% of a Newton step and the gap shrinks by about 1.5% a step: ⟨JJJJ⟩ from x = 0.5 without large steps gets
+is 0.5–0.8% of a Newton step and the gap shrinks by about 1.5% a step: from x = 0.5 without large steps a test run got
 only to 0.22 in 60 steps. `large_steps` gets round it, reaching the maximum in 30 steps, so turn it on for a start far away (the
-default stays off; `examples/jjjj/skydive.toml` turns it on). Near
+default stays off). Near
 the maximum α is about 0.78 and the gap shrinks to about 0.3 of itself each step, converging within tens of steps.
 
 **Not verified**: the `feasibility` objective; isolated operators; gaps in `P-`; other Λ; other upstream bounds
@@ -850,5 +932,93 @@ built-in models; several nodes in a built-in model's Skydive.
 
 **Solver processes** (measured at 12γ = 0 with a quarter, a half and all physical cores, one solve each; the site's
 bench files): the scan takes the fastest. On the development cluster that was half the cores on its largest nodes
-(256 physical cores) and all of them on the smaller ones (96 and 128). Only ⟨JJJJ⟩ at Λ = 11 is measured; the bench picks the measured problem nearest in N and blocks among
+(256 physical cores) and all of them on the smaller ones (96 and 128). Only the Λ = 11 spinning benchmark problem is measured; the bench picks the measured problem nearest in N and blocks among
 the rows of the solver's SDPB version (3.0sky, 3.1.0), all rows when that version has none.
+
+## 20. The extremal functional spectrum (EFM)
+
+The EFM locates operators using the functional and fits their OPE coefficients to the primal solution.
+`src/bootlab/efm.py` works from the solve's PMP and solver output, by hand or when a Skydive ends.
+The solver must report `found primal-dual optimal solution` in `out.txt`.
+
+**What it needs**: the solve's PMP parts, `pmp.nsv`, `labels.json` (redone from the part names when missing), and
+the solver's `out.txt`, `y.txt`, `x_*.txt`. Neither the block tables nor the SDP binaries: the sample points
+(rescaled Laguerre), the scalings (the prefactor there) and the normalization's reshuffle are worked out from the
+PMP as `pmp2sdp` makes them by default, and checked against the solution's primal equations Σx·s·P = −b′
+(`primal check`). So the EFM never generates blocks or a PMP again.
+
+**How**:
+- Candidate zeros: every positive local minimum of det(α·P), from the image's `spectrum_3.0sky` with its own test
+  switched off (threshold 1e300).
+- A continuum minimum passes when d/d'' < z. The gap boundary x = 0 passes when the nonconstant determinant
+  vanishes there or when d' > 0 and |d/d'| < z.
+- Amplitudes: all of a block's zeros fitted at once to the scaled primal values (least squares over the Lagrange
+  basis). Each fit keeps its full symmetric matrix and residual. A root enters the spectrum if it has a
+  positive retained amplitude. A fixed dimension is fitted at x = 0, and each retained component's
+  pairing with the dual slack must fit within the solver's objective gap |P − D|.
+- A continuum with identically zero determinant is listed under `unlocalized`. Its x = 0 trial fit is
+  recorded in `blocks[].fits` with `x: null` and `trial_x: "0.0"`.
+- Conversion: Δ = x + the shift (labels). Divide each retained vector by √(4^x χ(x)) for a continuum block
+  (its written base is divided by 4), or √χ(0) for a fixed block. `M` is the sum of their outer products;
+  `eigenvalues` belongs to this `M`. `M_c1 = M / |c1(ℓ)|` is the sum for `lambda_c1` and is used for the
+  Ward check. In 3d |c1(ℓ)| = ℓ!/(2ℓ−1)!!. `fixed[].roots[].matrix` likewise sums the outer products of
+  its `components` in the fixed block's own normalization; it is not the unconstrained fit.
+- To inspect that fit, use `blocks[].fits[z].roots[].fit_matrix` and `fit_eigenvalues` (scaled primal units,
+  before cuts). `component_status`, `significance` and, for fixed blocks, `dual_pairings` follow the positive
+  eigenvalues in descending order. `err_full` is the norm of the scaled primal residual using the full fit;
+  `err_spectrum` uses only the entries published at that threshold. An unlocalized trial contributes nothing.
+  In older files without `fit_matrix`, `blocks[].fits[z].roots[].matrix` was the full fit, not the retained weight.
+
+**Thresholds and reliability**: z = 1e-12, 1e-10, 1e-8 by default, the first the main one. Each zero gets two labels from its own d/d'': its dimension is reliable below 1e-7; its OPE coefficients are reliable below 1e-12, doubtful in [1e-12, 1e-11), not usable from 1e-11. These limits come from a 3d mixed-correlator end point compared zero by zero with an independent solve of the same point in another normalization (bootlab gap 2.3e-31, the other 3.4e-31). A nominal duality gap does not carry over between normalizations: bootlab's true zeros there had d/d'' up to 1e-8, the other's at most 1e-13, hence the labels go by d/d'', not by the gap. Each zero has its
+d/d'', the thresholds it appears at and its flags: `x=0` for a zero at the start of a continuum, `rank>1` for an
+amplitude matrix of rank above 1. The output also counts every minimum's d/d'' per decade: an empty stretch
+between true and spurious zeros says more than the gap alone. By the gap: ≤ 1e-30 with the thresholds agreeing,
+final; thresholds disagreeing, or a gap between 1e-30 and 1e-21, provisional; above 1e-21, candidates only. A
+spin-2 zero at Δ = d whose basis is all (a a) pairs gets the Ward check: M_aa/Δ_a² should be equal.
+
+**By hand**:
+```
+bin/bootlab efm submit <run dir> [--node H] [--time T] [options]   # login node: a job of one node
+bin/bootlab efm run <run dir> [options]                            # in a job, or here with --workers
+```
+- `--solution <out dir> --pmp <directory with pmp.nsv>`: which solve; default the run's `endpoint/` (a converged
+  run's).
+- `--z 1e-12,1e-10,1e-8`: the thresholds, the main one first; default `[efm] z`.
+- `--out <dir>`: where it goes; default a new `<run dir>/efm/manual-<time>`. Nothing already in the run directory
+  is changed, summary.md included.
+- `--minima <minima.json>`: an earlier call's minima of the same solve; the spectrum program is then not run.
+- `--workers N`: here, outside a job, with N processes; needs `--minima`, since the spectrum program, an MPI program
+  of the image, is started in jobs only.
+
+It writes `spectrum.json` with operator dimensions, matrices, λ in both normalizations, d/d'' and flags at
+each threshold. The `blocks` entries also keep diagnostic fits with no spectrum entry. The other outputs
+are `spectrum.md` (the table to read), `minima.json` and `log.txt`.
+
+**When a Skydive ends** (`run.toml` `[efm]`):
+
+| key | default | meaning |
+|---|---|---|
+| `low` | true | the EFM of the confirmed endpoint at the run's own gap, plus the low-precision candidate's EFM before its scratch is cleared |
+| `high` | false | one more, stricter |
+| `gap` | "1e-30" | the stricter duality gap |
+| `precision` | full | its bits, at most the block tables' |
+| `z`, `rank_factor` | as above | the thresholds; the significance factor of further eigen-components |
+
+The rules for `high`:
+- At full precision only when `gap` is strictly below the run's own stopping threshold (as tightened); otherwise it
+  is skipped, with a line in driver.log, `efm/high-skipped.txt` and the summary.
+  - The endpoint's full-precision call continues at the same point using its existing SDPs and checkpoint.
+- At a different precision, a solve with its PMP and SDPs made for the requested bits.
+- A successful stricter solve at full precision or higher is preferred in the endpoint table when its actual
+  gap is at most the confirmed gap. The confirmed spectrum is the fallback. The run clears scratch after the
+  solves and analyses.
+
+Each automatic spectrum's `meta.solve` records the source Skydive record number, the ordered coordinate names and
+original decimal strings, the center PMP list and its ordered parts, the solution files, the precision and
+the measured gap. `result.json` carries the confirmed endpoint's spectrum references. The summary uses those
+references even when older spectra or manual analyses have newer file timestamps. A legacy spectrum can be
+linked when its saved paths, precision and gap identify the retained endpoint.
+
+When repeating the finish, `endpoint.new/` receives the whole new copy before `endpoint/` changes. If the job
+dies between the two renames, the old copy is in `endpoint.previous/`; the next copy restores it first.
+Repeated EFM stages use fresh directories. The summary sees a stage's `spectrum.json` only after both tables are written.

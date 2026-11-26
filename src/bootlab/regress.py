@@ -31,6 +31,9 @@ def digits(a: str, b: str):
 
 
 def least(ds):
+    for d in ds:
+        if isinstance(d, str) and d != "all":     # a shape mismatch leaves this comparison without digits
+            return d
     nums = [d for d in ds if d != "all"]
     return min(nums) if nums else "all"
 
@@ -42,6 +45,11 @@ def run_steps(run: Path) -> list:
     return lines
 
 
+def row_lengths(matrix):
+    if isinstance(matrix, list):
+        return [len(row) if isinstance(row, list) else None for row in matrix]
+
+
 def compare(ours: dict, ref: dict) -> dict:
     row = {"step": ours["step"]}
     for key in EXACT:
@@ -51,8 +59,15 @@ def compare(ours: dict, ref: dict) -> dict:
     for key in NUMBERS:
         row[key] = digits(ours[key], ref[key])
     for key in VECTORS:
-        row[key] = least([digits(a, b) for a, b in zip(ours[key], ref[key])])
-    row["hessian"] = least([digits(a, b) for ra, rb in zip(ours["hessian"], ref["hessian"]) for a, b in zip(ra, rb)])
+        a, b = ours.get(key), ref[key]
+        n = len(a) if isinstance(a, list) else None
+        row[key] = least([digits(x, y) for x, y in zip(a, b)]) if n == len(b) else f"length {n} != {len(b)}"
+    a, b = ours.get("hessian"), ref["hessian"]
+    shape, expected = row_lengths(a), row_lengths(b)
+    if shape != expected:
+        row["hessian"] = f"row lengths {shape} != {expected}"
+    else:
+        row["hessian"] = least([digits(x, y) for ra, rb in zip(a, b) for x, y in zip(ra, rb)])
     return row
 
 
@@ -81,7 +96,7 @@ def check(run: Path, reference: Path = REFERENCE, min_digits: float = MIN_DIGITS
               + (f"unknown: {r['iterations_unknown']}" if r.get("iterations_unknown") else f"counted: {r.get('iterations')}")
               for r in stopped]
     bad = [f"step {r['step']} {k}: {v}" for r in rows for k, v in r.items() if k != "step"
-           and (v != "same" if k in EXACT else v != "all" and v < min_digits)]
+           and (v != "same" if k in EXACT else v != "all" and (isinstance(v, str) or v < min_digits))]
     if unknown:
         first = min(r["step"] for r in unknown)
         bad = [b + (f" (step {first} has a call with its iterations unknown: the counts from there leave it out)"

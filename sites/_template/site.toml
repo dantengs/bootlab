@@ -33,6 +33,7 @@ binds = ["/shared"]
 # python = "/shared/python3.12/bin/python3"   # only for a Python outside the installation
 setup = "setup.sh"                       # sourced by the job, and by a remote shell with transfer = "ssh"
 generator = "/opt/bootlab/bin/generator" # in the image
+# generator_wide = "/opt/bootlab/bin/generator-wide"  # default in the image; used only by scalar Skydive below 1e-25
 pmp2sdp = "pmp2sdp_3.0sky"               # in the image
 dynamical_sdp = "dynamical_sdp_RV1B_3.0sky"
 # runs = "/shared/bootlab/runs"          # run directories (with the solver's checkpoint), Slurm's output;

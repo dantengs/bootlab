@@ -4,21 +4,202 @@ Each point: the generator writes its PMP (block tables are kept in the run's blo
 in the run's one PMP directory, so later points reuse what they share with earlier ones: blocks, and the parts
 that do not depend on the point, as upstream's persistent composite blocks and json parts are reused);
 pmp2sdp builds its SDP; one sdpb call with the bound's own solver parameters (the generator's
-sdpb.args.json, upstream's), run.toml [solver] on top; one line in solves.jsonl. A failure ends the scan;
-`bootlab resume` goes on from the first point without a line.
+sdpb.args.json, upstream's), run.toml [solver] on top. solves.jsonl records each attempt. A failure ends the
+scan; `bootlab resume` goes on from the first point without a completed result.
 """
 import hashlib
 import json
+import re
 import shutil
 import time
+import tomllib
+from contextlib import contextmanager, suppress
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import bench, builtin, execute, pmp
+from . import bench, builtin, execute, inputs, pmp, report
+from .numbers import frac
 
 
-def solver_args(args_file: Path, overrides: dict, max_runtime: int) -> list:
+OPTIMUM = "found primal-dual optimal solution"
+FEASIBLE = ("found primal feasible solution", "found dual feasible solution")
+OBJECTIVES = {"primal": "primalObjective", "dual": "dualObjective", "gap": "dualityGap"}
+INPUT_FILES = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
+
+
+def read_records(run_dir: Path, repair_tail: bool = False) -> tuple:
+    return report.read_journal(run_dir, repair_tail, parse_float=Decimal)
+
+
+def matches(line: dict, i: int, x: list) -> bool:
+    """The plan's number and exact coordinates, including when several points share the same x."""
+    got = line.get("x")
+    if type(line.get("point")) is not int or line["point"] != i or not isinstance(got, list) or len(got) != len(x):
+        return False
+    try:
+        return all(frac(a) == frac(b) for a, b in zip(got, x))
+    except (ValueError, ZeroDivisionError):
+        return False
+
+
+def finite(v) -> bool:
+    try:
+        return Decimal(str(v)).is_finite()
+    except InvalidOperation:
+        return False
+
+
+def complete(line: dict, kind: str) -> bool:
+    """A bound needs the optimum. A feasibility scan can also end with an actual feasible solution."""
+    reason = line.get("reason")
+    return (line.get("verdict") == "optimal" and (reason == OPTIMUM or (kind == "feasibility" and reason in FEASIBLE))
+            and all(finite(line.get(k)) for k in OBJECTIVES))
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def solve_inputs(problem) -> list:
+    return [problem.model, problem.spectrum, problem.objective, problem.numerics, problem.coords,
+            problem.run.get("solver", {})]
+
+
+def same_solve(line, key, bits) -> bool:
+    return line.get("solve_key") == key and line.get("precision") == bits
+
+
+def completed_points(lines: list, problem, key, legacy: dict) -> dict:
+    """Point number -> its last completed record's index in the journal."""
+    points = problem.run["scan"]["points"]
+    bits, kind = problem.solver_precision(), problem.objective["kind"]
+    inherited = set(legacy["rows"]) if legacy.get("checked_under") == key else set()
+    done = {}
+    for n, line in enumerate(lines):
+        i = line.get("point")
+        if not (same_solve(line, key, bits) or ("solve_key" not in line and n in inherited)):
+            continue
+        if type(i) is int and 0 <= i < len(points) and matches(line, i, points[i]) and complete(line, kind):
+            done[i] = n
+    return done
+
+
+def logged_settings(run_dir, run):
+    """Old drivers logged the run card at each change and the point they were about to solve."""
+    log = run_dir / "driver.log"
+    history = log.read_text() if log.exists() else ""
+    cards, points = [], {}
+    for item in re.split(r"(?m)^\d\d-\d\d \d\d:\d\d:\d\d ", history):
+        first, _, body = item.partition("\n")
+        if re.fullmatch(r"    run\.toml sha256 [0-9a-f]{12}:", first):
+            try:
+                old = tomllib.loads("\n".join(line[report.CLOCK:] for line in body.splitlines()))
+            except tomllib.TOMLDecodeError:
+                continue
+            if "numerics" in old:
+                cards.append(all(old.get(k, {}) == run.get(k, {}) for k in ("numerics", "coords", "solver")))
+        elif cards and (point := re.match(r"    point (\d+) at ", first)):
+            points.setdefault(int(point[1]), []).append(cards[-1])
+    return cards, points
+
+
+def legacy_rows(run_dir, problem, lines, old_key, versions=None) -> list:
+    """Which unkeyed rows the old run's surviving evidence permits us to keep on first resume."""
+    try:
+        result = json.loads((run_dir / "result.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        result = {}
+    saved = result.get("inputs", {})
+    programs = result.get("versions", {})
+    same_run = True
+    if versions and programs:
+        actual = versions()
+        same_run = all(actual.get(k) == v for k, v in programs.items())
+    for field, name in INPUT_FILES.items():
+        source = run_dir / problem.run["inputs"][field]
+        copy = run_dir / name
+        if name in saved and hashlib.sha256(source.read_bytes()).hexdigest() != saved[name]:
+            same_run = False
+        if source != copy and copy.exists() and source.read_bytes() != copy.read_bytes():
+            same_run = False
+    cards, settings = logged_settings(run_dir, problem.run)
+    rows = []
+    bits = problem.solver_precision()
+    for n, line in enumerate(lines):
+        i = line.get("point")
+        if ("solve_key" in line or type(i) is not int or not isinstance(line.get("x"), list)
+                or line.get("precision", bits) != bits or not complete(line, problem.objective["kind"])):
+            continue
+        logs = run_dir / "points" / str(i)
+        call = logs / "solve.json"
+        if call.exists():
+            try:
+                info = json.loads(call.read_text())
+                output, _ = read_output(logs / "out.txt")
+            except (ValueError, execute.StepFailed):
+                continue
+            if (not isinstance(info, dict) or old_key is None or info.get("solve_key") != old_key
+                    or not matches(info, i, line["x"]) or info.get("precision", bits) != bits
+                    or any(line.get(k) != v for k, v in output.items())):
+                continue
+        elif not same_run or not all(settings.get(i, cards)):
+            continue
+        if legacy_options_match(logs, problem):
+            rows.append(n)
+    return rows
+
+
+def legacy_options_match(logs, problem):
+    args = logs / "sdpb.args.json"
+    defaults = builtin.solver_options(args) if args.exists() else {}
+    if "precision" in defaults and int(defaults["precision"]) != problem.numerics["block_precision"]:
+        return False
+    bits = problem.solver_precision()
+    converter = logs / "pmp2sdp-p.cmd"
+    if converter.exists() and any(int(v) != bits for v in re.findall(r"--precision[ =](\d+)", converter.read_text())):
+        return False
+    solver = logs / "sdpb.cmd"
+    if solver.exists():
+        text = solver.read_text().partition(" --sdpDir ")[0]
+        actual = dict(re.findall(r"(?:^|\s)--([\w-]+)(?:[ =]((?!--)\S+))?", text))
+        defaults.pop("maxRuntime", None)
+        for k, v in {**defaults, **problem.run.get("solver", {}), "precision": bits}.items():
+            if actual.get(k) != (None if v is False else "" if v is True else str(v)):
+                return False
+    return True
+
+
+def legacy_check(run_dir, problem, lines, key, setup, old_key=None, versions=None):
+    if "legacy" in setup or not any("solve_key" not in line for line in lines):
+        return setup.get("legacy", {})
+    return {"checked_under": key, "rows": legacy_rows(run_dir, problem, lines, old_key, versions)}
+
+
+def read_output(path: Path) -> tuple:
+    """SDPB writes Solver runtime after the objectives and errors. Use the solver's own termination test."""
+    try:
+        o = execute.read_kv(path)
+    except FileNotFoundError:
+        raise execute.StepFailed("no out.txt") from None
+    except UnicodeDecodeError:
+        raise execute.StepFailed("unreadable out.txt") from None
+    runtime = o.get("Solver runtime", "")
+    if not runtime.isdecimal():
+        raise execute.StepFailed("incomplete out.txt")
+    reason = o.get("terminateReason")
+    try:
+        verdict, category = execute.classify(reason)
+    except execute.SolverFormatError as e:
+        raise execute.StepFailed(str(e)) from None
+    line = {"verdict": verdict, "reason": f"{category}: {reason}" if category else reason,
+            **{k: o.get(v) for k, v in OBJECTIVES.items()}}
+    return line, int(runtime)
+
+
+def solver_args(args_file: Path, overrides: dict, max_runtime: int, bits: int = None) -> list:
     """sdpb's options: the generator's (flags with their values, switches alone), maxRuntime from the job's
-    time left, then run.toml [solver]: a value replaces the flag's, true adds a switch, false removes it."""
+    time left, then run.toml [solver]: a value replaces the flag's, true adds a switch, false removes it.
+    When given, bits is the precision of pmp2sdp and this call."""
     flags = {k: None if v is True else v for k, v in builtin.solver_options(args_file).items()}
     flags["maxRuntime"] = str(max_runtime)
     for k, v in overrides.items():
@@ -26,10 +207,21 @@ def solver_args(args_file: Path, overrides: dict, max_runtime: int) -> list:
             flags.pop(k, None)
         else:
             flags[k] = None if v is True else str(v)
+    if bits is not None:
+        flags["precision"] = str(bits)
     out = []
     for k, v in flags.items():
         out += [f"--{k}"] + ([v] if v is not None else [])
     return out
+
+
+@contextmanager
+def phase_time(seconds: dict, phase: str):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        seconds[phase] = round(time.monotonic() - start, 1)
 
 
 class Scan:
@@ -38,118 +230,263 @@ class Scan:
         scratch path."""
         self.p, self.site, self.node, self.dir = problem, site, node, run_dir
         self.gen = site.generators[problem.model["generator"]]
+        versions = []
+        for path in [site.sif] + ([] if self.gen.get("container") else [self.gen["program"]]):
+            stat = Path(path).stat()
+            versions.append((str(path), stat.st_size, stat.st_mtime_ns))
+        physical = solve_inputs(problem)
+        self.key = {"inputs": digest(physical), "programs": digest([self.gen, versions])}
+        self.old_key = digest([*physical, self.gen, versions])
+        self.program_versions = None
+        setup = run_dir / "scan-setup.json"
+        self.setup = json.loads(setup.read_text()) if setup.exists() else {}
         self.scratch = scratch or Path(site.scratch) / run_dir.name
-        self.blocks = self.scratch / "blocks"
-        self.pmp_dir = self.scratch / "pmp"       # every point's parts, as builtin.Skydive's
+        generation = self.scratch / digest([*physical[:-1], self.key["programs"]])
+        self.blocks = generation / "blocks"
+        self.pmp_dir = generation / "pmp"
+        self.points = problem.run["scan"]["points"]
+        self.kind = problem.objective["kind"]
         self.started = time.strftime("%F %T")
+        self.t0 = time.monotonic()
 
     def log(self, msg: str):
-        line = f"{time.strftime('%F %T')} {msg}"
-        print(line, flush=True)
-        with open(self.dir / "driver.log", "a") as f:
-            f.write(line + "\n")
+        """To the job's output and driver.log (report: the levels)."""
+        report.emit(self.dir, msg)
+
+    def detail(self, msg: str):
+        report.emit(self.dir, f"    {msg}", echo=False)
+
+    def warn(self, msg: str):
+        self.log(f"!! {msg}")
 
     def record(self, line: dict):
         with open(self.dir / "solves.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
 
-    def done(self) -> int:
-        """Points with a line in solves.jsonl."""
-        path = self.dir / "solves.jsonl"
-        return sum(1 for l in path.read_text().splitlines() if l.strip()) if path.exists() else 0
+    def done(self, lines: list = None) -> int:
+        """Points with a completed result for their place in the plan."""
+        if lines is None:
+            lines, _ = read_records(self.dir)
+        legacy = legacy_check(self.dir, self.p, lines, self.key, self.setup, self.old_key, self.finish_versions)
+        return len(completed_points(lines, self.p, self.key, legacy))
+
+    def recover(self, i: int, x: list):
+        """Check the previous call's small output before generating the point again."""
+        logs = self.dir / "points" / str(i)
+        try:
+            line = json.loads((logs / "solve.json").read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+        if not isinstance(line, dict) or not matches(line, i, x):
+            return None
+        if line.get("solve_key") == self.old_key:
+            line["solve_key"] = self.key
+        if not same_solve(line, self.key, self.p.solver_precision()):
+            return None
+        try:
+            result, runtime = read_output(logs / "out.txt")
+        except execute.StepFailed:
+            return None
+        if not complete(result, self.kind):
+            return None
+        seconds = line.get("seconds")
+        line["seconds"] = seconds if isinstance(seconds, dict) else {}
+        line["seconds"].setdefault("solve", runtime)
+        return {**line, **result, "recovered": True}
+
+    def prepare(self, i: int):
+        """Give every call its own small files; points/<i> names the current attempt as before."""
+        logs = self.dir / "points" / str(i)
+        attempts = logs.parent / "attempts" / str(i)
+        attempts.mkdir(parents=True, exist_ok=True)
+        n = max((int(p.name) for p in attempts.iterdir()), default=0) + 1
+        if logs.exists() and not logs.is_symlink():
+            logs.rename(attempts / str(n))
+            n += 1
+        current = attempts / str(n)
+        current.mkdir()
+        link = logs.with_suffix(".new")
+        link.unlink(missing_ok=True)
+        link.symlink_to(current.relative_to(logs.parent), target_is_directory=True)
+        link.replace(logs)
+        d = self.scratch / f"point_{i}"
+        if d.exists():
+            shutil.rmtree(d)
 
     def run(self):
-        points = self.p.run["scan"]["points"]
+        lines, torn = read_records(self.dir, repair_tail=True)
+        if torn:
+            self.warn("partial last record saved to solves.jsonl.tail")
+        legacy = legacy_check(self.dir, self.p, lines, self.key, self.setup, self.old_key, self.finish_versions)
+        current = {"programs": self.key["programs"], "legacy": legacy}
+        result = self.dir / "result.json"
+        if current != self.setup:
+            path = self.dir / "scan-setup.json"
+            tmp = path.with_suffix(".new")
+            tmp.write_text(json.dumps(current) + "\n")
+            tmp.replace(path)
+            if legacy and "legacy" not in self.setup and result.exists():
+                result.replace(self.dir / "result.legacy.json")
+            self.setup = current
+        result.unlink(missing_ok=True)
+        done = completed_points(lines, self.p, self.key, legacy)
+        self.log(report.item("points", f"{len(done)}/{len(self.points)} complete"))
         procs = None
-        for i in range(self.done(), len(points)):
-            x = dict(zip(self.p.coords, [str(v) for v in points[i]]))
-            self.log(f"point {i} at {points[i]}")
-            try:
-                line, procs = self.point(i, x, procs)
-            except execute.StepFailed as e:
-                self.record({"point": i, "x": [x[c] for c in self.p.coords], "verdict": "aborted",
-                             "reason": f"failed: {e}", "node": self.node.host})
-                return self.finish("failed", f"failed: {e}")
+        self.log(report.scan_header(self.p.coords))
+        for i, point in enumerate(self.points):
+            if i in done:
+                continue
+            x = dict(zip(self.p.coords, map(str, point)))
+            self.detail(f"point {i} at {point}")
+            line = self.recover(i, list(x.values()))
+            status = "unfinished"
+            if line is None:
+                self.prepare(i)
+                seconds = {}
+                try:
+                    line, procs = self.point(i, x, procs, seconds)
+                except execute.StepFailed as e:
+                    status = "failed"
+                    line = {"point": i, "x": list(x.values()), "verdict": "aborted", "reason": f"failed: {e}",
+                            "node": self.node.host, "precision": self.p.solver_precision(), "solve_key": self.key,
+                            "seconds": seconds}
+            if line["verdict"] != "aborted" and not (matches(line, i, point) and complete(line, self.kind)):
+                line.update(verdict="aborted", reason=f"unfinished: no complete {self.kind} result ({line['reason']})")
             self.record(line)
+            self.log(report.scan_row(line))
+            event = report.scan_event(line)
             if line["verdict"] == "aborted":
-                return self.finish("unfinished", line["reason"])
-        return self.finish("done", f"{len(points)} points")
+                self.warn(event)
+                return self.finish(status, line["reason"])
+            if event:
+                self.log(f">> {event}")
+            shutil.rmtree(self.scratch / f"point_{i}", ignore_errors=True)
+        return self.finish("done", f"{len(self.points)} points")
 
-    def point(self, i: int, x: dict, procs):
+    def point(self, i: int, x: dict, procs, seconds: dict):
         d = self.scratch / f"point_{i}"
-        logs = self.dir / "points" / str(i)
-        seconds = {}
-        t = time.time()
-        req = builtin.write_request(self.p, {"p": x}, self.pmp_dir, self.blocks, self.node.cores)
-        builtin.generate(self.site, self.gen, self.node, req, self.scratch / "local", logs / "generator")
-        lists = pmp.pmp_lists(self.pmp_dir, ["p"])
-        for f in ("sdpb.args.json", "bound.json"):
-            shutil.copy(self.pmp_dir / "p" / f, logs / f)
-        seconds["pmp"] = round(time.time() - t, 1)
+        logs = (self.dir / "points" / str(i)).resolve()
+        bits = self.p.solver_precision()
+        with phase_time(seconds, "pmp"):
+            req = builtin.write_request(self.p, {"p": x}, self.pmp_dir, self.blocks, self.node.cores)
+            builtin.generate(self.site, self.gen, self.node, req, self.scratch / "local", logs / "generator")
+            lists = pmp.pmp_lists(self.pmp_dir, ["p"])
+            for f in ("sdpb.args.json", "bound.json"):
+                shutil.copy(self.pmp_dir / "p" / f, logs / f)
 
         args_file = self.pmp_dir / "p" / "sdpb.args.json"
-        argv = json.loads(args_file.read_text())
-        precision = argv[argv.index("--precision") + 1]
-        t = time.time()
-        sdps, _ = execute.build_sdps(self.site, self.node, lists, d / "sdp", precision, logs, 1,
-                                     bench.pmp2sdp_procs(self.node.cores, 1), program=self.gen["pmp2sdp"])
-        seconds["sdp"] = round(time.time() - t, 1)
+        with phase_time(seconds, "sdp"):
+            sdps, _ = execute.build_sdps(self.site, self.node, lists, d / "sdp", bits, logs, 1,
+                                         bench.pmp2sdp_procs(self.node.cores, 1), program=self.gen["pmp2sdp"])
         n_q, blocks = execute.sdp_size(sdps["p"])
         if procs is None:
             procs, why = bench.solver_procs(bench.load_bench(self.site.bench_dir, self.node.node_type),
                                             self.node.cores, n_q, blocks, self.gen["sdpb"])
-            self.log(f"solver processes {procs}: {why}")
+            self.detail(f"solver processes {procs}: {why}")
 
-        t = time.time()
-        args = solver_args(args_file, self.p.run.get("solver", {}), execute.job_seconds_left() - 900)
-        out = d / "out"
-        code = execute.run_sdpb(self.site, self.node, self.gen["sdpb"], procs, sdps["p"], out, d / "ck", args,
-                                logs / "sdpb")
-        seconds["solve"] = round(time.time() - t, 1)
         line = {"point": i, "x": [x[c] for c in self.p.coords], "N": n_q, "blocks": blocks, "procs": procs,
-                "node": self.node.host, "seconds": seconds}
-        if not (out / "out.txt").exists():
-            line.update(verdict="aborted", reason=f"failed: sdpb exit {code}, no out.txt")
-        else:
-            shutil.copy(out / "out.txt", logs / "out.txt")
-            o = execute.read_kv(out / "out.txt")
-            verdict, category = execute.classify(o["terminateReason"])
-            line.update(verdict=verdict, reason=f"{category}: {o['terminateReason']}" if category else o["terminateReason"],
-                        primal=o.get("primalObjective"), dual=o.get("dualObjective"), gap=o.get("dualityGap"))
-        shutil.rmtree(d, ignore_errors=True)
+                "node": self.node.host, "precision": bits, "seconds": seconds, "solve_key": self.key}
+        saved = logs / "solve.json"
+        with phase_time(seconds, "solve"):
+            args = solver_args(args_file, self.p.run.get("solver", {}), execute.job_seconds_left() - 900, bits)
+            out = d / "out"
+            saved.write_text(json.dumps(line) + "\n")
+            # Keep only out.txt on the run's filesystem, even if the driver is killed while SDPB is writing its output.
+            out.mkdir()
+            (out / "out.txt").symlink_to((logs / "out.txt").absolute())
+            code = execute.run_sdpb(self.site, self.node, self.gen["sdpb"], procs, sdps["p"], out, d / "ck", args,
+                                    logs / "sdpb")
+        with suppress(OSError):
+            pending = saved.with_suffix(".new")
+            pending.write_text(json.dumps(line) + "\n")
+            pending.replace(saved)
+        try:
+            result, _ = read_output(logs / "out.txt")
+            line.update(result)
+        except execute.StepFailed as e:
+            line.update(verdict="aborted", reason=f"failed: sdpb exit {code}, {e}")
         return line, procs
 
     def finish(self, status: str, reason: str):
-        result = {"status": status, "reason": reason, "points": self.done(), "inputs": {
-                      name: hashlib.sha256((self.dir / name).read_bytes()).hexdigest()
-                      for name in ("model.json", "spectrum.toml", "objective.toml")},
-                  "versions": {**self.versions(), "pmp2sdp": self.gen["pmp2sdp"], "sdpb": self.gen["sdpb"]},
+        lines, _ = read_records(self.dir)
+        result = {"status": status, "reason": reason, "points": self.done(lines), "attempts": len(lines),
+                  "solve_key": self.key, "inputs": {
+                      name: hashlib.sha256((self.dir / self.p.run["inputs"][field]).read_bytes()).hexdigest()
+                      for field, name in INPUT_FILES.items()},
+                  "versions": self.finish_versions(),
                   "start": self.started, "end": time.strftime("%F %T")}
-        (self.dir / "result.json").write_text(json.dumps(result, indent=1) + "\n")
-        self.log(f"end: {status}: {reason}")
+        tmp = self.dir / "result.json.new"
+        tmp.write_text(json.dumps(result, indent=1) + "\n")
+        tmp.replace(self.dir / "result.json")
+        self.log("\n".join([f"== end: {report.scan_ending(status, reason)} ==",
+                            report.item("points", f"{result['points']}/{len(self.points)} complete "
+                                                  f"({len(lines)} recorded attempts)"),
+                            report.item("time", f"this job {report.duration(time.monotonic() - self.t0)}; "
+                                                f"{report.scan_time(lines)}")]))
         shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def finish_versions(self) -> dict:
+        if self.program_versions is None:
+            self.program_versions = {**self.versions(), "pmp2sdp": self.gen["pmp2sdp"], "sdpb": self.gen["sdpb"]}
+        return self.program_versions
 
     def versions(self) -> dict:
         """What fixes the programs: the image's sha256 (pmp2sdp and sdpb are in it; so is the generator when it
         runs there, container = true, its path then being the image's), and a host generator's own sha256."""
-        def sha(p):
-            with open(p, "rb") as f:
-                return hashlib.file_digest(f, "sha256").hexdigest()
-        v = {"generator": self.gen["program"], "sif": self.site.sif, "sif_sha256": sha(self.site.sif)}
-        if self.gen.get("container"):
-            v["generator_in"] = "image"
-        else:
-            v["generator_sha256"] = sha(self.gen["program"])
-        return v
+        return {"sif": self.site.sif, "sif_sha256": builtin.file_sha256(self.site.sif),
+                **builtin.generator_versions(self.gen)}
 
 
-def summary_lines(run: dict, lines: list) -> list:
+def write_summary(run_dir: Path, run: dict) -> str:
+    lines, torn = read_records(run_dir)
+    problem = inputs.load(run_dir / "run.toml")
+    path = run_dir / "scan-setup.json"
+    setup = json.loads(path.read_text()) if path.exists() else {}
+    programs = setup.get("programs") or next((line["solve_key"]["programs"] for line in reversed(lines)
+                                          if isinstance(line.get("solve_key"), dict)), None)
+    key = {"inputs": digest(solve_inputs(problem)), "programs": programs}
+    legacy = legacy_check(run_dir, problem, lines, key, setup)
+    points = run["scan"]["points"]
+    done = completed_points(lines, problem, key, legacy)
+    try:
+        result = json.loads((run_dir / "result.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        result = {}
+    ending = "not finished"
+    if len(done) == len(points):
+        ending = f"done: {len(points)} points"
+    elif result.get("solve_key", key) == key and result.get("status") in ("failed", "unfinished"):
+        ending = report.scan_ending(result["status"], result["reason"])
+    out = [f"# {run_dir.name}", "", f"- model: {run['inputs']['model']}, Lambda = {run['numerics']['lambda']}",
+           f"- result: {ending}", f"- completed points: {len(done)}/{len(points)} ({len(lines)} recorded attempts)"]
+    if torn:
+        out.append("- solves.jsonl has an incomplete last record")
+    if legacy and legacy.get("checked_under") == key and any("solve_key" not in lines[n] for n in done.values()):
+        out.append("- Legacy results match the available snapshots; their full solve identity was not recorded.")
+    out += [""] + summary_lines(run, lines, done)
+    events = ["- partial journal record saved to solves.jsonl.tail"] if (run_dir / "solves.jsonl.tail").is_file() else []
+    events += [f"- {event}" for line in lines if (event := report.scan_event(line))]
+    if events:
+        out += ["", "Events:", ""] + events
+    if lines:
+        out += ["", f"Time: {report.scan_time(lines)}."]
+    (run_dir / "summary.md").write_text("\n".join(out) + "\n")
+    return f"{ending} ({len(done)}/{len(points)} complete)"
+
+
+def summary_lines(run: dict, lines: list, done: dict) -> list:
     coords = run["coords"]["names"]
-    head = ["point", *coords, "reason", "primal", "dual", "gap", "N", "blocks", "pmp s", "sdp s", "solve s"]
+    head = ["point", *coords, "state", "reason", "primal", "dual", "gap", "N", "blocks", "pmp s", "sdp s", "solve s"]
     out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    for l in lines:
-        sec = l.get("seconds", {})
-        row = [l["point"], *l["x"], l["reason"], l.get("primal", ""), l.get("dual", ""), l.get("gap", ""),
+    for n, l in enumerate(lines):
+        i, x, sec = l.get("point"), l.get("x"), l.get("seconds")
+        state = "complete" if type(i) is int and done.get(i) == n else "attempt"
+        if not isinstance(x, list) or len(x) != len(coords):
+            x = [""] * len(coords)
+        if not isinstance(sec, dict):
+            sec = {}
+        values = [report.num(l[k], 8) if finite(l.get(k)) else "" for k in OBJECTIVES]
+        row = [i, *x, state, l.get("reason", "incomplete record"), *values,
                l.get("N", ""), l.get("blocks", ""), sec.get("pmp", ""), sec.get("sdp", ""), sec.get("solve", "")]
         out.append("| " + " | ".join(str(v) if v is not None else "" for v in row) + " |")
     return out

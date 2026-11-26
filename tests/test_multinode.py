@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -326,9 +327,9 @@ class Submit(unittest.TestCase):
 
     def test_builtin_key(self):
         """A built-in model's bench key is its card's bound and Lambda, as current's bench rows name it."""
-        p = inputs.load(ROOT / "examples" / "jjjj" / "run.toml")
-        self.assertEqual(p.model_name, "JJJJ3d")
-        self.assertEqual(layout.problem_key(p), ("JJJJ3d", p.numerics["lambda"]))
+        p = inputs.load(ROOT / "tests" / "fixtures" / "runs" / "builtin-demo" / "run.toml")
+        self.assertEqual(p.model_name, "DemoBound")
+        self.assertEqual(layout.problem_key(p), ("DemoBound", p.numerics["lambda"]))
         q = inputs.load(ROOT / "examples" / "ising" / "run.toml")
         self.assertEqual(q.model_name, q.model["name"])
 
@@ -358,7 +359,11 @@ class Portable(unittest.TestCase):
         from bootlab import layout
         for d in sorted((ROOT / "sites").iterdir()):
             if (d / "site.toml").exists():
-                s = execute.load_site(d.name)
+                has_sif = "sif" in tomllib.loads((d / "site.toml").read_text())
+                ctx = (contextlib.nullcontext() if has_sif or (ROOT / "bootlab.toml").exists()
+                       else mock.patch.object(execute, "install_config", return_value={"image": "/install/bootlab.sif"}))
+                with ctx:
+                    s = execute.load_site(d.name)
                 if s.multinode:     # as the driver builds it (copy_network was once not a field)
                     layout.multinode_of({"multinode": s.multinode})
         g = execute.load_site("lab-generic", FIXTURES)

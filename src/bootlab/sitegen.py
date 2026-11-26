@@ -14,8 +14,10 @@ changed. diff lists each key: the same, or both values.
 import argparse
 import fnmatch
 import json
+import re
 import statistics
 import tomllib
+from datetime import date, time
 from pathlib import Path
 
 from .probe import MPI_ENV, scratch_options
@@ -144,7 +146,15 @@ def toml_value(v) -> str:
         return str(v)
     if isinstance(v, list):
         return "[" + ", ".join(toml_value(x) for x in v) + "]"
-    return json.dumps(v)
+    if isinstance(v, dict):                 # an inline table in an array
+        return "{" + ", ".join(f"{toml_key(k)} = {toml_value(x)}" for k, x in v.items()) + "}"
+    if isinstance(v, (date, time)):
+        return v.isoformat()
+    return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else toml_value(key)
 
 
 def write_toml(d: dict, notes: dict) -> str:
@@ -153,14 +163,14 @@ def write_toml(d: dict, notes: dict) -> str:
     out = []
     for k, v in d.items():
         if not isinstance(v, dict):
-            out.append(f"{k} = {toml_value(v)}" + (f"   # {notes[k]}" if k in notes else ""))
+            out.append(f"{toml_key(k)} = {toml_value(v)}" + (f"   # {notes[k]}" if k in notes else ""))
 
     def table(path: list, t: dict):
         values = [(k, v) for k, v in t.items() if not isinstance(v, dict)]
         if values or not t:          # an empty table is written too, so it reads back
             note = notes.get(path[0]) if len(path) == 1 else None
-            out.append(f"\n[{'.'.join(path)}]" + (f"   # {note}" if note else ""))
-            out.extend(f"{k} = {toml_value(v)}" for k, v in values)
+            out.append(f"\n[{'.'.join(map(toml_key, path))}]" + (f"   # {note}" if note else ""))
+            out.extend(f"{toml_key(k)} = {toml_value(v)}" for k, v in values)
         for k, v in t.items():
             if isinstance(v, dict):
                 table(path + [k], v)
@@ -171,7 +181,7 @@ def write_toml(d: dict, notes: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-def generate(probe: dict, hand: dict, mask: set) -> tuple:
+def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, known_hosts: str = None) -> tuple:
     """(site dict, notes, report lines)."""
     records = [masked(r, mask) for r in node_records(probe)]
     pairs = probe.get("pairs", [])
@@ -205,7 +215,7 @@ def generate(probe: dict, hand: dict, mask: set) -> tuple:
     prefix = copy_network(pairs, mask)
     eth = next((n for n in records[0]["nics"] if n["type"] == "ethernet" and n["ipv4"]
                 and not n["ipv4"][0].startswith("169.254.")), None)
-    paths = {k: hand[k] for k in ("sif", "python", "runs") if k in hand}   # left out: from bootlab.toml
+    paths = {k: hand[k] for k in ("sif", "python", "runs", "generator_wide") if k in hand}
     # a probe of one partition (probe plan --partition): its jobs go there, and the site has the probed types only
     partition = probe.get("plan", {}).get("partition")
     slurm = {**({"partition": partition} if partition else {}), **hand.get("slurm", {})}
@@ -253,6 +263,15 @@ def generate(probe: dict, hand: dict, mask: set) -> tuple:
             mn["copy_network"] = prefix
         mn.update(hand.get("multinode", {}))
         site["multinode"] = mn
+    if distributed_cores is not None:
+        if distributed_cores <= 0:
+            raise SystemExit("--distributed must be a positive integer")
+        site["scratch"] = "shared"
+        site["generator_distribution"] = {
+            "program": "/opt/bootlab/bin/generator-distributed",
+            "cores_per_node": distributed_cores,
+            **({"known_hosts": known_hosts} if known_hosts else {}),
+        }
     notes = {"scratch": "the fastest measured (scratch_basis)", "binds": "the shared directory's mount point and the local scratch's base",
              "env_unset": "rank_env.sh sets UCX_NET_DEVICES per node",
              "mpi": "rank_env.sh picks each node's IB port at every start; ib_exclude from the hand file",
@@ -291,7 +310,7 @@ def generate_local(probe: dict, hand: dict) -> tuple:
                   + (f", sdpb {sum(x['exit'] == 0 for x in m['sdpb'])} of {len(m['sdpb'])}" if "sdpb" in m else "")
                   + ")")
     report.append(f"memory guard: {'systemd' if g['available'] else 'rss'} ({g['why']})")
-    paths = {k: hand[k] for k in ("sif", "python", "runs") if k in hand}
+    paths = {k: hand[k] for k in ("sif", "python", "runs", "generator_wide") if k in hand}
     site = {**paths, "launcher": "local", "binds": [scratch.split("/$USER")[0]] if scratch != "shared" else [],
             "setup": "setup.sh", **IMAGE_PROGRAMS, "scratch": scratch, "scratch_basis": basis,
             "driver_reserve_mb": DRIVER_RESERVE_MB, "memory_guard": "systemd" if g["available"] else "rss",
@@ -320,9 +339,12 @@ def cmd_gen(args):
     if probe["plan"].get("what") == "local":       # probe local: one machine without Slurm
         if mask:
             raise SystemExit("--mask is for a cluster's probe")
+        if args.distributed is not None:
+            raise SystemExit("--distributed is for a cluster's probe")
         site, notes, report = generate_local(probe, hand)
     else:
-        site, notes, report = generate(probe, hand, mask)
+        site, notes, report = generate(probe, hand, mask, distributed_cores=args.distributed,
+                                       known_hosts=args.known_hosts)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     head = (f"# Generated by bootlab site gen from {args.probe} and {args.hand}"
@@ -370,6 +392,10 @@ def main(argv=None):
     p.add_argument("--hand", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--mask", help="ib, local-scratch (comma separated): as if the cluster had none")
+    p.add_argument("--distributed", type=int, default=None,
+                   help="enable distributed gen5 generation with this many cores per node")
+    p.add_argument("--known-hosts", default=None,
+                   help="known_hosts path (may contain {site}) for distributed gen5 SSH workers")
     p.set_defaults(fn=cmd_gen)
     p = sub.add_parser("diff")
     p.add_argument("generated")

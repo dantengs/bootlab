@@ -1,0 +1,23 @@
+# Test fixture: a three-point built-in scan at nmax = 6 (lambda = 11).
+format = "bootlab-run/1"
+name   = "builtin-demo-nmax6"
+
+[inputs]
+model     = "model.json"
+spectrum  = "spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda          = 11
+order           = 60
+num_poles       = 20
+max_spin        = 40
+block_precision = 768
+
+[coords]
+names = ["x"]
+
+[scan]
+points = [["0"], ["-1"], ["1"]]
+
+[solver]

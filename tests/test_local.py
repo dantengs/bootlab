@@ -31,6 +31,10 @@ class Numbers(unittest.TestCase):
         e = Expr("deltaEps + 2*(1/5) - -deltaSig/2")
         self.assertEqual(e.names, ["deltaEps", "deltaSig"])
         self.assertEqual(e.value({"deltaEps": frac("1.4"), "deltaSig": frac("0.5")}), frac("2.05"))
+        for text, expected in (("1 + x", 1), ("1 - x", 1), ("1 * x", 0)):
+            self.assertEqual(Expr(text).value({"x": frac("0")}), expected)
+        with self.assertRaises(ZeroDivisionError):
+            Expr("1 / x").value({"x": frac("0")})
         with self.assertRaises(ValueError):
             Expr("sqrt(2)")
 
@@ -48,6 +52,23 @@ class Inputs(unittest.TestCase):
         self.assertEqual(p.coords, p.model_coords)
         self.assertEqual(p.spins, list(range(21)) + [49, 52])
         self.assertEqual(p.solver_precision(), 785)
+
+    def test_full_solver_precision(self):
+        path = self._with_spectrum((EXAMPLE.parent / "spectrum.toml").read_text())
+        text = path.read_text()
+        legacy = text.replace("[solver]\n", '[solver]\nprecision = "896"\n')
+        canonical = text.replace("[numerics]\n", "[numerics]\nsolver_precision = 896\n")
+        both = legacy.replace("[numerics]\n", "[numerics]\nsolver_precision = 896\n")
+        for card in (legacy, canonical, both):
+            path.write_text(card)
+            self.assertEqual(inputs.load(path).solver_precision(), 896)
+
+        path.write_text(both.replace('precision = "896"', 'precision = 785'))
+        with self.assertRaisesRegex(SystemExit, r"\[numerics\] solver_precision.*\[solver\] precision.*disagree"):
+            inputs.load(path)
+        path.write_text(legacy.replace("[dynamical]\n", "[dynamical]\nprecision = 896\n"))
+        with self.assertRaisesRegex(SystemExit, r"\[dynamical\] precision belongs in \[solver\]"):
+            inputs.load(path)
 
     def test_spectrum_at_point(self):
         p = inputs.load(EXAMPLE)
@@ -110,12 +131,76 @@ class Inputs(unittest.TestCase):
         """The run directory's run.toml names the run's own copies, whatever paths the original used."""
         from types import SimpleNamespace
         from bootlab import cli
-        p = inputs.load(ROOT / "examples" / "ising-l19" / "run.toml")
-        d = cli._new_run_dir(p, SimpleNamespace(runs=tempfile.mkdtemp()))
-        q = inputs.load(d / "run.toml")
-        self.assertEqual(q.run["inputs"], {"model": "model.json", "spectrum": "spectrum.toml",
-                                           "objective": "objective.toml"})
-        self.assertEqual((q.numerics["lambda"], q.solver_precision()), (19, 785))
+        names = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
+        with tempfile.TemporaryDirectory() as tmp:
+            p = inputs.load(ROOT / "examples" / "ising-l19" / "run.toml")
+            d = cli._new_run_dir(p, SimpleNamespace(runs=tmp))
+            q = inputs.load(d / "run.toml")
+            self.assertEqual(q.run, {**p.run, "inputs": names})
+            self.assertEqual((q.numerics["lambda"], q.solver_precision()), (19, 785))
+            self.assertEqual((q.model, q.spectrum, q.objective), (p.model, p.spectrum, p.objective))
+            self.assertEqual(q.run_toml.read_bytes(), p.run_toml.read_bytes().replace(b'"../ising/', b'"'))
+            args = (d / "model.json", {"c": POINT}, d, d / "blocks", 1)
+            self.assertEqual(pmp.write_request(p, *args).read_bytes(), pmp.write_request(q, *args).read_bytes())
+
+    def test_run_dir_copies_already_local_toml_verbatim(self):
+        from types import SimpleNamespace
+        from bootlab import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "run.toml"
+            for name in ("model.json", "spectrum.toml", "objective.toml"):
+                (source.parent / name).write_bytes((EXAMPLE.parent / name).read_bytes())
+            text = EXAMPLE.read_text().replace("[inputs]", "  ['inputs']  # local files")
+            source.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+            d = cli._new_run_dir(inputs.load(source), SimpleNamespace(runs=source.parent))
+            self.assertEqual((d / "run.toml").read_bytes(), source.read_bytes())
+
+    def test_run_dir_with_quoted_dotted_or_inline_inputs(self):
+        from types import SimpleNamespace
+        from bootlab import cli
+        head, rest = EXAMPLE.read_text().split("[inputs]\n")
+        _, rest = rest.split("[numerics]\n", 1)
+        names = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
+        model, objective = "data # inputs/ising.json", "data # inputs/target.toml"
+        notes = (f'[notes]\nmodel = "{model}"  # résumé\n'
+                 f'description = """\n[inputs]\nobjective = \'{objective}\'\n"""\n'
+                 'measurement = 1.234567890123456789\n'
+                 'samples = [{ "sample.id" = "🌙", date = 2026-11-18 }]\n'
+                 '["notes.other"]\n"model.path" = "unchanged"\n\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            for form in ("table", "dotted", "inline"):
+                with self.subTest(form=form):
+                    parent = Path(tmp) / form
+                    source = parent / "source"
+                    (source / "data # inputs").mkdir(parents=True)
+                    spectrum = source / "custom spectrum.toml"
+                    for key, path in (("model", source / model), ("spectrum", spectrum),
+                                      ("objective", source / objective)):
+                        path.write_bytes((EXAMPLE.parent / names[key]).read_bytes())
+                    spec = json.dumps(str(spectrum), ensure_ascii=False)
+                    if form == "table":
+                        text = head + notes + ('   [ "inputs" ] # sources\n'
+                                               f"    model = '{model}' # model comment\n"
+                                               f'    "spectrum" = {spec}\n'
+                                               f'    objective = """\n{objective}"""\n'
+                                               '    label = "kept"\n\n')
+                    elif form == "dotted":
+                        text = head + (f"inputs.model = '{model}' # model comment\n"
+                                       f'inputs."spectrum" = {spec}\n'
+                                       f"inputs.objective = '{objective}'\ninputs.label = 'kept'\n\n") + notes
+                    else:
+                        text = head + (f"inputs = {{ model = '{model}', spectrum = {spec}, "
+                                       f"objective = '{objective}', label = 'kept' }} # model comment\n\n") + notes
+                    path = source / "run.toml"
+                    path.write_bytes((text + "[numerics]\n" + rest).replace("\n", "\r\n").encode("utf-8"))
+                    original = path.read_bytes()
+                    p = inputs.load(path)
+                    d = cli._new_run_dir(p, SimpleNamespace(runs=parent / "runs"))
+                    self.assertEqual(path.read_bytes(), original)
+                    source.rename(parent / "moved")
+                    q = inputs.load(d / "run.toml")
+                    self.assertEqual(q.run, {**p.run, "inputs": {**p.run["inputs"], **names}})
+                    self.assertEqual((q.model, q.spectrum, q.objective), (p.model, p.spectrum, p.objective))
 
     def test_request(self):
         p = inputs.load(EXAMPLE)
@@ -276,26 +361,50 @@ class Outputs(unittest.TestCase):
         self.assertEqual(v.iterations, 42)
         self.assertTrue(v.find_minimum)
         self.assertFalse(v.climbed)
+        stdout = d / "dynamical_sdp.out"
+        stdout.write_text("ext-step_plus=+1.25e-4 -2.50e-4 3.75e-3 \n")
+        self.assertIsNone(execute.read_dive(d, 0, stdout).ext_step_plus)
+        (d / "skydiving_out.txt").write_text("dualStepSize = 0.8;\nNavigatorValue = -2.5e-6;\nfindMinimumQ = 0;\n")
+        boundary = execute.read_dive(d, 0, stdout)
+        self.assertEqual(boundary.ext_step_plus, ["+1.25e-4", "-2.50e-4", "3.75e-3"])
+        self.assertEqual(boundary.ext_step, v.ext_step)
+        self.assertIsNone(execute.read_dive(d, 1, stdout).ext_step_plus)
         (d / "out.txt").write_text('terminateReason = "found primal-dual optimal solution";\n'
                                    'primalObjective = -1.1154e-11;\ndualObjective   = -1.1155e-11;\n'
                                    'dualityGap      = 8.07e-16;\n')
         (d / "skydiving_out.txt").write_text("NavigatorValue     = 0;\nfindMinimumQ       = 0;\nclimbedQ = 0;\n")
-        v = execute.read_dive(d, 0)
+        v = execute.read_dive(d, 0, stdout)
         self.assertEqual((v.verdict, v.navigator, v.primal, v.dual), ("optimal", None, "-1.1154e-11", "-1.1155e-11"))
+        self.assertIsNone(v.ext_step_plus)
         (d / "out.txt").write_text('terminateReason = "maxIterations exceeded";\n')
         self.assertEqual(execute.read_dive(d, 0).reason, "unfinished: maxIterations exceeded")
         (d / "out.txt").unlink()
         self.assertEqual(execute.read_dive(d, 139).verdict, "aborted")
 
+    def test_only_the_final_finite_boundary_proposal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stdout = Path(folder) / "dynamical_sdp.out"
+            self.assertIsNone(execute.read_ext_step_plus(stdout, 3))
+            candidates = "ext-step-size = 7e-6\next-step_plus=9 8 7 \n"
+            final = "  ext-step_plus= +4.00E-420 -2.75e-19 -0 \n"
+            stdout.write_text(candidates + final + "ext-step-size = 6e-6\n")
+            self.assertEqual(execute.read_ext_step_plus(stdout, 3), ["+4.00E-420", "-2.75e-19", "-0"])
+            for later in ("ext-step_zero=1 2 3", "ext-step=1 2 3", "ext-step_minus=1 2 3", "ext-step_plus=1 2",
+                          "ext-step_plus=1 NaN 3", "ext-step_plus=1 Inf 3", "ext-step_plus=1 ? 3"):
+                with self.subTest(later=later):
+                    stdout.write_text(candidates + final + later + "\n")
+                    self.assertIsNone(execute.read_ext_step_plus(stdout, 3))
+
     def test_resume_state(self):
         p = inputs.load(EXAMPLE)
         d = Path(tempfile.mkdtemp())
         step1 = {"step": 1, "x": ["0.519", "1.4", "0.956"], "verdict": "stepped", "navigator": "1e-3",
+                 "primal": "1", "dual": "-1", "gap": "2", "reason": "met criteria to update sdp input files", "node": "amd1",
                  "ext_step": ["1e-4", "-2e-4", "3e-3"], "gradient": ["1", "2", "3"],
                  "hessian": [["1", "0", "0"], ["0", "2", "0"], ["0", "0", "3"]], "iterations": 80,
                  "boundary_on": False, "procs": 128}
         step2 = {"step": 2, "x": ["0.5191", "1.3998", "0.959"], "verdict": "aborted",
-                 "reason": "unfinished: maxIterations exceeded", "boundary_on": False, "procs": 128}
+                 "reason": "unfinished: maxIterations exceeded", "node": "amd1", "boundary_on": False, "procs": 128}
         (d / "solves.jsonl").write_text(json.dumps(step1) + "\n")
         s = skydive.resume_state(p, d, hot=True)
         self.assertEqual(s["x"], {"deltaSig": "0.5191", "deltaEps": "1.3998", "theta": "0.959"})

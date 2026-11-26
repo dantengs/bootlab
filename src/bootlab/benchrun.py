@@ -85,14 +85,17 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
     per = bench.pmp2sdp_procs(node.cores, len(problem.coords) + 1)
     rows = {"generator": [], "sdp_build": [], "solver": []}
     full = problem.solver_precision()
+    wide = problem.wide_scalar
+    scratch = pmp.work_dir(scratch, wide)
+    program = f"{pmp.generator_program(site, wide)} pmp" if wide else "scalars-3d-exec pmp"
     for bits in precisions(problem):
         out = scratch / f"pmp-{bits}"
         req = pmp.write_request(problem, model_file, {"c": x}, out, scratch / f"blocks-{bits}", node.cores, bits)
         with NodeRise() as rise:
-            t = pmp.generate(site, node, req, work / f"generator-{bits}")
+            t = pmp.generate(site, node, req, work / f"generator-{bits}", wide=wide)
         lists = pmp.pmp_lists(out, ["c"])
         rows["generator"].append({**what, "precision": bits, "points": 1, "cores": node.cores,
-                                  "program": "scalars-3d-exec pmp", "wall": round(t, 1),
+                                  "program": program, "wall": round(t, 1),
                                   "node_gb": round(rise.mb / 1024, 1), "source": source})
         t = time.time()
         sdps, (w,) = execute.build_sdps(site, node, lists, scratch / f"sdp-{bits}", bits, work / f"sdp-{bits}", 1, per)

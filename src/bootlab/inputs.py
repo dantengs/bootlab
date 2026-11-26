@@ -188,11 +188,9 @@ def track_c(o: dict):
     if c is None:
         return None if o.get("gap_upper_limit_first_only") is True else TRACK_C
     return c
-# docs/en/interfaces.md section 6: the generator keys and computes its block tables with about 31 digits of Delta12, so a
-# neighbour x + eps e_i with eps below that shares the centre's table and the gradient loses d/dDelta12.
-# The floor keeps 5 digits of margin.
 INFINITESIMAL = "1e-20"            # bt's and upstream's
 INFINITESIMAL_MIN = "1e-25"
+WIDE_INFINITESIMAL_MIN = "1e-40"
 
 
 def _exact(v) -> bool:
@@ -208,12 +206,12 @@ def _exact(v) -> bool:
         return False
 
 
-def check_run_numbers(run, coords) -> list:
+def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN) -> list:
     """Every number of run.toml that reaches a program keeps the digits written: [skydive]'s numbers are
     strings frac reads or integers, its vectors have one entry per coordinate (hessian_guess and
     find_boundary_direction when given), and [skydive], [solver] and [dynamical] have no TOML float, which
     has already lost the digits written. Booleans and other strings (writeSolution = "x,y") are left as they are."""
-    errors = []
+    errors = check_solver_precision(run)
     for sec in ("skydive", "solver", "dynamical"):
         for k, v in run.get(sec, {}).items():
             if any(isinstance(x, float) for x in (v if isinstance(v, list) else [v])):
@@ -275,11 +273,66 @@ def check_run_numbers(run, coords) -> list:
         errors.append(f"run.toml [skydive] large_steps_sign_cooldown = {k!r} is not a whole number from 1: the calls "
                       "at one step after N changed sign following a large step; left out, no more large steps (jump.py)")
     eps = o.get("infinitesimal")
-    if isinstance(eps, (int, str)) and _exact(eps) and frac(eps) < frac(INFINITESIMAL_MIN):
-        errors.append(f"run.toml [skydive] infinitesimal {eps} is below {INFINITESIMAL_MIN}: the generator keys and "
-                      f"computes its block tables with about 31 digits of Delta12, so the neighbour points would share "
-                      f"the centre's tables and the gradient would be wrong (docs/en/interfaces.md 6); use {INFINITESIMAL} "
-                      f"(the default) or leave it out")
+    if isinstance(eps, (int, str)) and _exact(eps) and frac(eps) < frac(infinitesimal_min):
+        errors.append(f"run.toml [skydive] infinitesimal {eps} is below {infinitesimal_min}, the supported "
+                      f"minimum for this generator (docs/en/interfaces.md section 6); use {INFINITESIMAL} (the default) or leave it out")
+    return errors
+
+
+def check_solver_precision(run) -> list:
+    """The two settings of the run's full solver precision must agree when both are given."""
+    errors, bits = [], {}
+    for sec, key in (("numerics", "solver_precision"), ("solver", "precision")):
+        if key not in run.get(sec, {}):
+            continue
+        v = run[sec][key]
+        if not str(v).removeprefix("+").isdecimal() or int(v) < 1:
+            errors.append(f"run.toml [{sec}] {key} = {v!r} needs a positive whole number of bits")
+        else:
+            bits[key] = int(v)
+    if len(set(bits.values())) > 1:
+        errors.append(f"run.toml [numerics] solver_precision = {bits['solver_precision']} and [solver] precision = "
+                      f"{bits['precision']} disagree. Give one full solver precision or the same value in both.")
+    if "precision" in run.get("dynamical", {}):
+        errors.append("run.toml [dynamical] precision belongs in [solver], where it sets the run's full precision")
+    return errors
+
+
+# [efm] (docs/en/interfaces.md section 20): the EFM of the confirmed endpoint and any low-precision candidate (low, default on),
+# and optionally of one more solve at the endpoint at a given precision and duality gap (high).
+EFM_DEFAULTS = {"low": True, "high": False, "precision": None, "gap": "1e-30",
+                "z": ["1e-12", "1e-10", "1e-8"], "rank_factor": "1e6"}
+
+
+def block_precision(numerics: dict) -> int:
+    """The precision of the block tables: numerics.block_precision, else the preset's (simpleboot 1024, upstream
+    768; docs/en/interfaces.md section 6)."""
+    return numerics.get("block_precision") or (1024 if numerics.get("block_preset", "simpleboot") == "simpleboot"
+                                               else 768)
+
+
+def efm_options(run) -> dict:
+    o = {**EFM_DEFAULTS, **run.get("efm", {})}
+    return {**o, "gap": str(o["gap"]), "z": [str(v) for v in o["z"]], "rank_factor": str(o["rank_factor"])}
+
+
+def check_efm(run) -> list:
+    o = run.get("efm", {})
+    errors = _unknown_keys("run.toml [efm]", o, list(EFM_DEFAULTS))
+    for k in ("low", "high"):
+        if not isinstance(o.get(k, EFM_DEFAULTS[k]), bool):
+            errors.append(f"run.toml [efm] {k} = {o[k]!r} is not true or false")
+    p = o.get("precision")
+    top = block_precision(run.get("numerics", {}))
+    if p is not None and (isinstance(p, bool) or not isinstance(p, int) or not 64 <= p <= top):
+        errors.append(f"run.toml [efm] precision = {p!r}: the bits of the high-precision solve, a whole number from 64 "
+                      f"to the block tables' precision {top} (more bits than the blocks have add nothing)")
+    for k in ("gap", "rank_factor"):
+        if k in o and (isinstance(o[k], float) or not _exact(o[k]) or frac(o[k]) <= 0):
+            errors.append(f"run.toml [efm] {k} = {o[k]!r}: a positive number in quotes")
+    z = o.get("z", EFM_DEFAULTS["z"])
+    if not isinstance(z, list) or not z or not all(not isinstance(v, float) and _exact(v) and frac(v) > 0 for v in z):
+        errors.append(f"run.toml [efm] z = {z!r}: a list of positive numbers in quotes, the main threshold first")
     return errors
 
 
@@ -309,10 +362,16 @@ class Problem:
     spectrum: dict
     objective: dict
     model_coords: list     # the model's own coordinates, in bt's order
-    coords: list           # model_coords, then the parameters only the spectrum uses
+    coords: list           # free model coordinates, then the parameters only the spectrum uses
     spins: list            # the run's spin list
     gap_spins: list        # for each spectrum gap, the spins it sets (bt's resolution of its spins)
     warnings: list = field(default_factory=list)   # the spectrum's warnings that do not depend on the point
+
+    fixed_coords: dict = field(default_factory=dict)
+
+    def full_point(self, point: dict) -> dict:
+        """Free coordinates plus the model's exact fixed coordinates."""
+        return point | self.fixed_coords
 
     @property
     def numerics(self) -> dict:
@@ -320,8 +379,7 @@ class Problem:
 
     @property
     def model_name(self) -> str:
-        """The model as bench rows and logs name it: bt-model/2's name, a built-in model's card its bound (JJJJ3d;
-        the card has no name)."""
+        """The model as bench rows and logs name it: bt-model/2's name, a built-in model's card its bound (the card has no name)."""
         return self.model["bound"] if self.model.get("format") == "bootlab-builtin/1" else self.model["name"]
 
     @property
@@ -329,15 +387,22 @@ class Problem:
         """A built-in model's problem (builtin.py): its PMP from the card's generator, its solver options the bound's."""
         return self.model.get("format") == "bootlab-builtin/1"
 
+    @property
+    def wide_scalar(self) -> bool:
+        """A scalar Skydive below the ordinary block table resolution margin (docs/en/interfaces.md section 6)."""
+        return not self.builtin and frac(self.run["skydive"].get("infinitesimal", INFINITESIMAL)) < frac(INFINITESIMAL_MIN)
+
     def solver_precision(self) -> int:
-        """The solver's (and pmp2sdp's) precision. A built-in model's is its bound's: upstream's SimpleBoundParams
-        bounds (JJJJ2025.jjjj3dBound) set SDPB's precision to block_precision; a Skydive step checks it against
-        the generator's sdpb.args.json."""
+        """Full precision for the solver and pmp2sdp. [solver] precision also sets it for existing cards.
+        A built-in model defaults to its bound's block_precision (SimpleBoundParams)."""
         n = self.numerics
+        if "solver_precision" in n:
+            return int(n["solver_precision"])
+        solver = self.run.get("solver", {})
+        if "precision" in solver:
+            return int(solver["precision"])
         if self.builtin:
             return n["block_precision"]
-        if "solver_precision" in n:
-            return n["solver_precision"]
         if n.get("block_preset", "simpleboot") == "simpleboot":
             return 785 if n["lambda"] <= 19 else 1024
         return 768 if (n["lambda"] + 1) // 2 <= 6 else 1024
@@ -365,6 +430,8 @@ def load(run_toml) -> Problem:
         objective = tomllib.load(f)
     if model.get("format") == "bootlab-builtin/1":
         from . import builtin   # here: builtin imports this module
+        if "fixed" in run.get("coords", {}):
+            raise SystemExit("coords.fixed is supported only for bt-model/2 inputs")
         return builtin.load(run_toml, run, model, spectrum, objective)
 
     errors, warnings = [], []
@@ -409,11 +476,25 @@ def load(run_toml) -> Problem:
     warnings += warns
     extra = [name for name in names if name not in model_coords]
 
-    coords = model_coords + extra
+    fixed = run["coords"].get("fixed", {})
+    if not isinstance(fixed, dict):
+        raise SystemExit("run.toml [coords.fixed] must be a table of model coordinates and exact values")
+    errors += _unknown_keys("run.toml [coords.fixed]", fixed, model_coords)
+    fixed_coords = {}
+    for name, value in fixed.items():
+        try:
+            if isinstance(value, float) or not _exact(value):
+                raise ValueError
+            fixed_coords[name] = decimal_text(frac(value))
+        except (ValueError, ZeroDivisionError):
+            errors.append(f"run.toml coords.fixed.{name}: use an exact finite decimal, not {value!r}")
+    coords = [name for name in model_coords if name not in fixed] + extra
+    if not coords:
+        errors.append("Skydive requires at least one free coordinate")
     given = run["coords"]["names"]
     if given != coords:
         errors.append(f"run.toml coords.names is {given}; this model and spectrum give {coords}")
-    errors += check_run_numbers(run, coords)
+    errors += check_run_numbers(run, coords, infinitesimal_min=WIDE_INFINITESIMAL_MIN)
     bt = run.get("skydive", {}).get("block_timings")
     if bt is not None and not (isinstance(bt, str) and Path(bt).is_absolute() and Path(bt).is_file()):
         errors.append(f"run.toml [skydive] block_timings = {bt!r}: give the absolute path of an existing file (an "
@@ -425,16 +506,17 @@ def load(run_toml) -> Problem:
                             ["nodes", "max_nodes", "min_cores", "mem_gb", "prefer", "allow_multinode"])
     if not isinstance(res.get("allow_multinode", False), bool):
         errors.append(f"run.toml [resources] allow_multinode = {res['allow_multinode']!r}: true or false")
+    errors += check_efm(run)
     if not errors:
         errors += check_gap_limit(run)
     if errors:
         raise SystemExit("the inputs have errors:\n  " + "\n  ".join(errors))
-    return Problem(run_toml, run, model, spectrum, objective, model_coords, coords, spins, gap_spins, warnings)
+    return Problem(run_toml, run, model, spectrum, objective, model_coords, coords, spins, gap_spins, warnings, fixed_coords)
 
 
 def _values(problem: Problem, point: dict):
     """The spectrum's values at a point, exact: default_above_unitarity, each gap's, each isolated delta."""
-    env = {k: frac(v) for k, v in point.items()}
+    env = {k: frac(v) for k, v in problem.full_point(point).items()}
     s = problem.spectrum
     twist = Expr(s.get("default_above_unitarity", "0")).value(env)
     gaps = [Expr(g["delta"] if "delta" in g else g["above_unitarity"]).value(env) for g in s.get("gap", [])]

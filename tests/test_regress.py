@@ -68,6 +68,29 @@ class Check(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(report["problems"], ["2 steps compared, the reference has 3"])
 
+    def test_shape_mismatches_fail_the_check_command(self):
+        step = REF[1]
+        h = step["hessian"]
+        for key, value, why in (
+            ("x", [], "length 0 != 3"),
+            ("ext_step", step["ext_step"][:2], "length 2 != 3"),
+            ("gradient", step["gradient"] + ["0"], "length 4 != 3"),
+            ("hessian", h[:2], "row lengths [3, 3] != [3, 3, 3]"),
+            ("hessian", [h[0], [], h[2]], "row lengths [3, 0, 3] != [3, 3, 3]"),
+            ("hessian", [h[0][:2], h[1], h[2]], "row lengths [2, 3, 3] != [3, 3, 3]"),
+        ):
+            with self.subTest(field=key, mismatch=why):
+                self.write([REF[0], {**step, key: value}, REF[2]])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+                    cli.main(["regress", "check", str(self.run)])
+                self.assertEqual(e.exception.code, 1)
+                problem = f"step 2 {key}: {why}"
+                self.assertIn(f"FAIL\n{problem}", out.getvalue())
+                report = json.loads((self.run / "regress.json").read_text())
+                self.assertEqual(report["problems"], [problem])
+                self.assertEqual(report["least"][key], why)
+
 
 class Inputs(unittest.TestCase):
     def test_input_dir(self):
