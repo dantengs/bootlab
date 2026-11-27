@@ -227,6 +227,10 @@ If you use bootlab in published work, please cite the methods and programs it ru
 - [dantengs](https://github.com/dantengs): design, physics, testing on the cluster
 - [Claude Code](https://claude.com/claude-code) (Anthropic): implementation and documentation, working with
   dantengs
+- [Gemini](https://gemini.google.com/) (Google): driver auditing, multi-precision Skydive extensions, and
+  optimization engineering
+- [Codex](https://openai.com/codex/) (OpenAI): production fixes, solver optimization research, and
+  verification
 
 ## License
 

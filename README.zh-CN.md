@@ -192,6 +192,8 @@ bootlab 是新写的代码，不含下列项目的任何源代码。它的设计
 
 - [dantengs](https://github.com/dantengs)：设计、物理、集群测试
 - [Claude Code](https://claude.com/claude-code)（Anthropic）：与 dantengs 合作完成实现和文档
+- [Gemini](https://gemini.google.com/)（Google）：驱动审计、多算法与混合精度扩展及优化工程
+- [Codex](https://openai.com/codex/)（OpenAI）：生产修复、求解器优化研究及验证
 
 ## 许可证
 
