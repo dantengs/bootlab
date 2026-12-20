@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"   # tools/make_test_fixture.py
 sys.path.insert(0, str(ROOT / "src"))
 
-from bootlab import builtin, cli, efm, execute, inputs, skydive  # noqa: E402
+from bootlab import builtin, cli, efm, execute, inputs, report, skydive  # noqa: E402
+from test_precision import marked_rank
 
 EXAMPLE = ROOT / "examples" / "ising" / "run.toml"
 LEFT_OUT = object()                # run_loop(track=LEFT_OUT): no gap_upper_limit_track in [skydive]
@@ -150,6 +151,7 @@ class Pmp2sdpMemoryInStep(unittest.TestCase):
         run_dir.mkdir()
         p = inputs.load(O5_L23)
         r = skydive.Run(p, site, node, run_dir)
+        r.model_file.write_text(json.dumps(p.model))
         r.sdp_mem = sdp_mem
         calls = []
 
@@ -175,13 +177,14 @@ class Pmp2sdpMemoryInStep(unittest.TestCase):
             raise Stop
 
         x = dict(zip(p.coords, p.run["skydive"]["start"]))
+        state = skydive.call_state(p, skydive.start_state(p)["bfgs"], False, "1e-30")
         with mock.patch.object(skydive.pmp, "generate", generate), \
                 mock.patch.object(skydive.execute, "build_sdps", build_sdps), \
                 mock.patch.object(skydive.execute, "run_dynamical_sdp", solver), \
                 mock.patch.object(skydive.execute, "job_seconds_left", lambda: 10 ** 6):
             for n in range(1, n_steps + 1):
                 with self.assertRaises(Stop):
-                    r.step(n, x, {"gap_threshold": "1e-30", "precision": bits or p.solver_precision()}, 128)
+                    r.step(n, x, {**state, "precision": bits or p.solver_precision()}, 128)
         return [c for c in calls if isinstance(c, tuple)], r, (run_dir / "driver.log").read_text(),             [c for c in calls if not isinstance(c, tuple)]
 
     def test_l23_amd1(self):
@@ -205,6 +208,25 @@ class Pmp2sdpMemoryInStep(unittest.TestCase):
     def test_not_one_fits(self):
         with self.assertRaises(execute.StepFailed):
             self.steps(execute.Node("h-1", "amd1", 128, 253099), 250 * GIB, n_steps=1)
+
+    def test_fewer_cores_than_points(self):
+        calls, r, _, _ = self.steps(execute.Node("h-1", "small", 2, 12288), 512)
+        self.assertGreater(r.sdp_mem["k"], 2)
+        self.assertEqual(calls, [(1, 1, 1), (7, 2, 1), (8, 2, 1)])
+
+    def test_resume_smaller_memory_allocation(self):
+        kept = {"node_type": "amd1", "procs": 16, "peak_mb": 1024, "k": 8, "measured_at_step": 1}
+        calls, r, _, _ = self.steps(execute.Node("h-1", "amd1", 128, 4096 + 2500), 1024, sdp_mem=kept)
+        self.assertEqual(calls, [(8, 2, 16)] * 2)
+        self.assertEqual(r.sdp_mem["k"], 2)
+        with self.assertRaises(execute.StepFailed):
+            self.steps(execute.Node("h-1", "amd1", 128, 4096 + 500), 1024, sdp_mem=kept)
+
+    def test_unsampled_peak_is_not_a_parallel_capacity(self):
+        row = {"model": "seven", "lambda": 23, "precision": 512, "procs": 31, "held_mb": 0}
+        calls, r, log, _ = self.steps(execute.Node("h-1", "amd2", 256, 376000), 0, sdp_build=[row], bits=512)
+        self.assertEqual(calls, [(1, 1, 31), (7, 1, 31), (8, 1, 31)])
+        self.assertIn("no positive pmp2sdp memory sample", log)
 
     def test_resume_keeps_k_unless_the_node_type_changes(self):
         kept = {"node_type": "amd1", "procs": 16, "peak_mb": 25805, "k": 8, "measured_at_step": 1}
@@ -248,14 +270,14 @@ class Pmp2sdpMemoryInStep(unittest.TestCase):
 def stepped(n: int, navigator: str = None) -> execute.Dive:
     """A made-up step n that moves deltaSig by 1e-4."""
     return execute.Dive("stepped", "met criteria to update sdp input files", navigator=navigator or f"-{n}e-3",
-                        primal="1", dual="-1", gap="2",
+                        primal="1", dual="-1", gap="2", find_minimum=False,
                         ext_step=["1e-4", "0", "0"], gradient=[str(n), "0", "0"],
                         hessian=[[str(n), "0", "0"], ["0", "1", "0"], ["0", "0", "1"]], iterations=100 * n)
 
 
-def optimal(primal: str, dual: str) -> execute.Dive:
+def optimal(primal: str, dual: str, reason: str = execute.PRIMAL_DUAL_OPTIMAL) -> execute.Dive:
     """A made-up optimal dive: no N (docs/en/interfaces.md section 8)."""
-    return execute.Dive("optimal", "found primal-dual optimal solution", primal=primal, dual=dual,
+    return execute.Dive("optimal", reason, primal=primal, dual=dual,
                         gap=str(abs(float(primal) - float(dual))), ext_step=["0", "0", "0"], iterations=1)
 
 
@@ -278,6 +300,7 @@ class BlockTables(unittest.TestCase):
         (tmp / "run").mkdir()
         self.p = inputs.load(EXAMPLE)
         self.r = skydive.Run(self.p, site, execute.Node("h-1", "amd1", 128, 253099), tmp / "run")
+        self.r.model_file.write_text(json.dumps(self.p.model))
         self.x = dict(zip(self.p.coords, self.p.run["skydive"]["start"]))
 
     @staticmethod
@@ -354,6 +377,15 @@ class GeneratorWatchdog(unittest.TestCase):
         return subprocess.Popen([sys.executable, "-c", code], stdout=open(self.log.with_suffix(".out"), "w"),
                                 stderr=open(self.log.with_suffix(".err"), "w"))
 
+    def test_exit_wakes_watchdog_and_preserves_code(self):
+        p = mock.Mock()
+        p.poll.return_value = None
+        p.wait.side_effect = [subprocess.TimeoutExpired("generator", 30), 7]
+        with mock.patch.object(execute.time, "time", side_effect=[0, 0, 30]):
+            self.assertEqual(execute.wait_watched(p, [], 45, "generator", self.log), 7)
+        self.assertEqual(p.wait.call_args_list, [mock.call(timeout=30), mock.call(timeout=15)])
+        p.terminate.assert_not_called()
+
     def test_silent_program_ended(self):
         p = self.proc("import sys, time; print('pmp: blocks done at 25 s', file=sys.stderr, flush=True); time.sleep(60)")
         t = time.time()
@@ -374,6 +406,7 @@ class GeneratorWatchdog(unittest.TestCase):
         (self.tmp / "run").mkdir()
         p = inputs.load(EXAMPLE)
         r = skydive.Run(p, site, execute.Node("h-1", "amd1", 128, 253099), self.tmp / "run")
+        r.model_file.write_text(json.dumps(p.model))
         self.assertEqual(r.generator_stall_s(), skydive.GENERATOR_STALL_DEFAULT)
         r.gen_first_s = 30
         self.assertEqual(r.generator_stall_s(), skydive.GENERATOR_STALL_FLOOR)
@@ -417,6 +450,7 @@ class GeneratorWatchdog(unittest.TestCase):
                     p = inputs.load(example)
                     p.run["skydive"].update(opts)
                     r = run_type(p, site, node, self.tmp)
+                    r.model_file.write_text(json.dumps(p.model))
                     x = dict(zip(p.coords, r.opts["start"]))
                     with mock.patch.object(execute, launcher) as launch, \
                             mock.patch.object(execute, "wait_watched") as watch:
@@ -446,7 +480,7 @@ class Loop(unittest.TestCase):
 
     def run_loop(self, dives, max_steps, state=None, first_only=False, track=None, kappa=None, tighten=None,
                  boundary=False, mixed=False, jumps=False, keep=None, by_call=False, when_allowed=False,
-                 interrupt=None, efm_settings=None, solve_files=None, stop_on_negative=False):
+                 interrupt=None, efm_settings=None, solve_files=None, stop_on_negative=False, resume=False, full=None):
         """by_call: dives[k] is the (k+1)-th call's, not step k+1's (a step done again takes the next); every call
         notes the generation checkpoint.json named when it began (None: a cold start) and its rank data.
         interrupt: (raw record number, "before" or "after" writing the record)."""
@@ -455,6 +489,8 @@ class Loop(unittest.TestCase):
         self.rank_data = []
         p.run["skydive"]["max_steps"] = max_steps
         p.run["skydive"]["stop_on_negative"] = stop_on_negative
+        if full is not None:
+            p.numerics["solver_precision"] = full
         if keep is not None:
             p.run["skydive"]["keep_checkpoints"] = keep
         if mixed:
@@ -482,7 +518,7 @@ class Loop(unittest.TestCase):
             seen.append((n, dict(x), dict(st)))
             g = execute.generation(r.ck) if (r.ck / "checkpoint.json").exists() else None
             self.loaded.append(g)
-            self.rank_data.append(tuple((r.ck / f"checkpoint_{g}_{rank}").read_text() for rank in range(4))
+            self.rank_data.append(tuple((r.ck / f"checkpoint_{g}_{rank}").read_bytes() for rank in range(4))
                                   if g is not None else None)
             (self.dir / "steps" / str(n)).mkdir(parents=True, exist_ok=True)
             dive = dives[len(seen) - 1] if by_call else dives[n - 1]
@@ -493,6 +529,7 @@ class Loop(unittest.TestCase):
             sdir = r.scratch / f"step_{n}"
             (sdir / "out").mkdir(parents=True)
             (sdir / "out" / "out.txt").write_text(f'terminateReason = "{dive.reason}";\n'
+                                                 "primalError = 1e-40;\ndualError = 1e-40;\n"
                                                  f"primalObjective = {dive.primal};\ndualObjective = {dive.dual};\n"
                                                  f"dualityGap = {dive.gap};\n")
             (sdir / "out" / "y.txt").write_text("0 1\n")
@@ -510,7 +547,7 @@ class Loop(unittest.TestCase):
             for rank in range(4):
                 f = r.ck / f"checkpoint_{g}_{rank}"
                 f.unlink(missing_ok=True)
-                f.write_text(f"rank {rank}, step {n} at {st['precision']} bits: {dive.navigator}, {dive.gradient}")
+                f.write_bytes(marked_rank(f"rank {rank}, step {n}: {dive.navigator}, {dive.gradient}", st["precision"]))
             (r.ck / "checkpoint.json").write_text(json.dumps({"current": g, "backup": g - 1}))
             (r.ck / "block_timings").write_text("1\n")
             r.keep_generation(4, st["precision"])
@@ -527,7 +564,7 @@ class Loop(unittest.TestCase):
 
         s = state or skydive.start_state(p)
         with mock.patch.object(r, "step", step), mock.patch.object(r, "record", record):
-            r.loop(s["x"], s["n"], s["bfgs"], s["boundary_on"], s["procs"])
+            r.loop(s["x"], s["n"], s["bfgs"], s["boundary_on"], s["procs"], resume=resume)
         return p, seen, json.loads((self.dir / "result.json").read_text())
 
     def place_resume(self, problem):
@@ -550,7 +587,8 @@ class Loop(unittest.TestCase):
                          ["block_timings", "checkpoint.json"] + [f"checkpoint_{n}_{r}" for r in range(4)] + ["layout.json"])
         self.assertTrue(os.path.samefile(k / f"checkpoint_{n}_3", ck / f"checkpoint_{n}_3"))
         self.assertEqual(json.loads((k / "layout.json").read_text()),
-                         {"nodes": ["h-1"], "node_type": "h", "ppn": 4, "precision": 785, "generation": n})
+                         {"nodes": ["h-1"], "node_type": "h", "ppn": 4, "precision": 785,
+                          "generation": n, "rank_bytes": [148] * 4})
 
     def test_converged(self):
         """Optimal with primal and dual both negative: converged, allowed; N null, primal/dual/gap recorded."""
@@ -681,7 +719,8 @@ class Loop(unittest.TestCase):
         (self.dir / "model.json").write_text("{}")
         end = optimal("-1.1e-11", "-1.2e-11")
         def read_pmp(pmp_dir):
-            return {"precision": int((pmp_dir / "precision").read_text()), "blocks": [{}]}
+            return {"precision": int((pmp_dir / "precision").read_text()), "blocks": [{}],
+                    "parts": efm.resolve_pmp_parts(pmp_dir)}
 
         def spectrum(site, node, argv, procs, cpus, mem_mb, mpi, log, hosts):
             self.assertTrue((argv[argv.index("--solution") + 1] / "out.txt").is_file())
@@ -809,7 +848,7 @@ class Loop(unittest.TestCase):
                            "limit": st["gap_upper_limit"], "precision": sopt["precision"], "ck": ck})
             calls.append({"name": "continue"})
             out.mkdir(parents=True, exist_ok=True)
-            (out / "out.txt").write_text("out")
+            (out / "out.txt").write_text("primalError = 1e-50;\ndualError = 1e-50;\n")
             return 0
 
         def no(*a, **k):
@@ -842,7 +881,7 @@ class Loop(unittest.TestCase):
             solved.append(sopt["dualityGapThreshold"])
             calls.append({"name": "continue"})
             out.mkdir(parents=True, exist_ok=True)
-            (out / "out.txt").write_text("out")
+            (out / "out.txt").write_text("primalError = 1e-50;\ndualError = 1e-50;\n")
             return 0
         with p1, p2, mock.patch.object(efm, "check_available"), mock.patch.object(skydive.inputs, "efm_options",
                                        lambda run: {**orig(run), "high": True, "gap": "1e-40"}), \
@@ -964,7 +1003,7 @@ class Loop(unittest.TestCase):
         state["x"]["deltaSig"] = x
         step = replace(stepped(1), ext_step=[skydive.decimal_text(skydive.frac(other_x) - skydive.frac(x)), "0", "0"])
         low = replace(optimal("-1.1e-11", "-1.2e-11"), gap="1e-12")
-        high = replace(optimal("-1.1e-11", "-1.2e-11"), gap="1e-42")
+        high = optimal("-1e-42", "-2e-42")
         _, _, result = self.run_with_spectra([low, step, low, high], state=state,
                                              efm_settings={"high": True, "precision": 1024, "gap": "1e-40"})
 
@@ -1026,6 +1065,90 @@ class Loop(unittest.TestCase):
         d = stepped(n)
         d.find_minimum = True
         return d
+
+    def test_enable_mixed_on_resume_checks_the_first_low_calls(self):
+        """A fixed-precision history does not turn the first low call into a healthy full call or a return."""
+        for first in (True, False):
+            with self.subTest(first=first):
+                self.setUp()
+                p, _, _ = self.run_loop([stepped(1), stepped(2)], 2)
+                p.run["skydive"]["mixed_precision"] = True
+                n = 3 if first else 4
+                dives = ([] if first else [stepped(3)]) + [self.left(n), stepped(n)]
+                _, seen, _ = self.run_loop(dives, n, self.place_resume(p), mixed=True, by_call=True, resume=True)
+                self.assertEqual(len(seen), len(dives))
+                low, full = seen[-2:]
+                self.assertEqual((low[0], full[0]), (n, n))
+                self.assertEqual((low[2]["precision"], full[2]["precision"]), (512, 785))
+                self.assertEqual(low[1], full[1])
+                self.assertEqual(self.loaded[-2:], [n - 1, n - 1])
+                rows = cli.records(self.dir)
+                self.assertEqual([r["precision_state"] for r in rows[-2:]], ["confirm", "high"])
+                self.assertEqual(skydive.precision.returns(rows, 785), [])
+
+    def test_resume_confirm_with_a_new_full_precision(self):
+        """The same point, previous generation and BFGS, with today's full precision."""
+        p = inputs.load(EXAMPLE)
+        p.run["skydive"]["mixed_precision"] = True
+        with self.assertRaises(InterruptedError):
+            self.run_loop([stepped(1), stepped(2), self.left(3)], 3, mixed=True, keep=1, interrupt=(3, "after"))
+        before = cli.records(self.dir)
+        (self.dir / "steps/3/dynamical_sdp.out").write_text("low")
+        p.numerics["solver_precision"] = 1024
+        state = self.place_resume(p)
+        _, seen, _ = self.run_loop([stepped(3)], 3, state, mixed=True, keep=1, by_call=True, resume=True, full=1024)
+        [(n, x, st)] = seen
+        self.assertEqual((n, list(x.values())), (3, before[-1]["x"]))
+        self.assertEqual(st["precision"], 1024)
+        self.assertEqual(st["prev_gradient"], before[1]["gradient"])
+        self.assertEqual(self.loaded, [2])
+        self.assertEqual(cli.records(self.dir)[:-1], before)
+        self.assertEqual((self.dir / "steps/3-512bits/dynamical_sdp.out").read_text(), "low")
+
+    def test_mixed_resume_keeps_full_states_and_caps_old_choices(self):
+        p, _, _ = self.run_loop([stepped(1)], 1, mixed=True)
+        [row] = cli.records(self.dir)
+        for state, bits, full, want in (("locked", 785, 1024, 1024), ("high", 785, 640, 640),
+                                        ("low", 768, 640, 640), ("low", 512, 1024, 512),
+                                        (None, 785, 1024, 785), (None, 785, 640, 640)):
+            saved = dict(row, precision_next=bits, precision_state=state)
+            if state is None:
+                del saved["precision_state"]
+            p.numerics["solver_precision"] = full
+            restored = skydive.resume_state(p, self.dir, hot=True, lines=[saved])
+            self.assertEqual(restored["bfgs"]["precision"], want)
+
+    def test_repeated_confirmation_keeps_both_low_logs(self):
+        logs = self.dir / "steps/3"
+        for label in ("first", "second"):
+            skydive.journal.append_record(self.dir, dict(step=3, precision=512, precision_state="confirm", verdict="stepped"))
+            logs.mkdir(parents=True)
+            (logs / "marker").write_text(label)
+            skydive.journal.archive_low_logs(self.dir, 3, 512)
+            self.assertFalse(logs.exists())
+            skydive.journal.append_record(self.dir, dict(step=3, precision=785, verdict="aborted"))
+        self.assertEqual((self.dir / "steps/3-512bits/marker").read_text(), "first")
+        self.assertEqual((self.dir / "steps/3-512bits-record3/marker").read_text(), "second")
+
+    def test_retry_after_raising_full_precision(self):
+        """A second rejection must not restore the previous run's full precision."""
+        dives = self.retry_dives()
+        dives[1].gap = "0"  # lock at the original full precision before landing
+        opts = dict(mixed=True, jumps=True, by_call=True, keep=1)
+        p, _, _ = self.run_loop(dives[:3], 3, **opts)
+        self.assertEqual(cli.records(self.dir)[1]["precision_state"], "locked")
+        p.numerics["solver_precision"] = 1024
+        _, seen, _ = self.run_loop(dives[3:5], 5, self.place_resume(p), resume=True, full=1024, **opts)
+        self.assertEqual([st["precision"] for _, _, st in seen], [1024, 1024])
+        self.assertEqual(self.loaded, [2, 2])
+
+    def test_refine_fixed_optimum_at_new_full_precision(self):
+        p = inputs.load(EXAMPLE)
+        p.run["skydive"]["mixed_precision"] = True
+        p.numerics["solver_precision"] = 1024
+        row = dict(step=1, x=p.run["skydive"]["start"], verdict="optimal", precision=785, iterations=77)
+        state = skydive.resume_state(p, self.dir, hot=True, lines=[row])
+        self.assertEqual(skydive.call_precision(p, state["bfgs"]), 1024)
 
     def test_mixed_precision_confirmed(self):
         """findMinimumQ changing at 512 bits: step 3 again at 785 bits, at the same point with the same BFGS state,
@@ -1204,6 +1327,53 @@ class Loop(unittest.TestCase):
                             self.assertEqual(self.rank_data, rank_data[prefix:])
                             self.assertEqual(cli.records(self.dir), expected_records)
 
+    def test_first_jump_abort_keeps_source_until_landing(self):
+        """An unfinished m=8 call can still be rejected after a hot resume."""
+        opts = dict(jumps=True, by_call=True, keep=1)
+        dives = self.retry_dives()
+        abort = execute.Dive("aborted", "maxIterations exceeded", call_iterations=0, seconds={"dive": 60})
+        p, _, _ = self.run_loop([*dives[:2], abort], 6, **opts)
+        original = self.rank_data[2]
+        for last in (3, 4):
+            self.assertEqual({f.name for f in (self.dir / "checkpoint/kept").iterdir()}, {"2", str(last)})
+            resumed = self.place_resume(p)
+            self.assertEqual(resumed["x"]["deltaSig"], "0.5199")
+            if last == 3:
+                self.run_loop([abort], 6, resumed, **opts)
+        self.run_loop(dives[2:6], 6, resumed, **opts)
+        self.assertEqual(self.loaded, [4, 2, 2, 2])
+        self.assertEqual(self.rank_data[1:], [original] * 3)
+        self.assertEqual({f.name for f in (self.dir / "checkpoint/kept").iterdir()}, {"8"})
+
+    def test_unsettled_jump_layout_change_does_not_delete_the_source(self):
+        p, _, _ = self.run_loop(self.retry_dives(), 2, jumps=True, by_call=True, keep=1)
+        before = self.resume_files()
+        other = replace(self.node, node_type="other")
+        r = skydive.Run(p, self.site, other, self.dir)
+        with self.assertRaisesRegex(SystemExit, "record 2.*layout"):
+            cli.place_checkpoint(r, self.dir, 4)
+        self.assertEqual(self.resume_files(), before)
+
+    def test_disable_large_steps_finishes_pending_jump_without_new_jumps(self):
+        """Turning off proposals cannot bypass the rejection of an already committed move."""
+        for cut in (2, 3, 4, 5):
+            with self.subTest(cut=cut):
+                self.setUp()
+                dives = self.retry_dives()
+                p, _, _ = self.run_loop(dives[:cut], cut, jumps=True, by_call=True, keep=1)
+                old = (self.dir / "solves.jsonl").read_bytes()
+                p.run["skydive"]["large_steps"] = False
+                state = self.place_resume(p)
+                _, seen, _ = self.run_loop(dives[cut:7], 7, state, by_call=True, keep=1)
+                self.assertEqual([x["deltaSig"] for _, x, _ in seen],
+                                 ["0.5199", "0.5195", "0.5193", "0.5192", "0.5193"][cut - 2:])
+                self.assertEqual(self.loaded, [2] * (6 - cut) + [3])
+                self.assertTrue((self.dir / "solves.jsonl").read_bytes().startswith(old))
+                rows = skydive.read_records(self.dir, problem=p)
+                self.assertEqual([r["jump_retry"] for r in rows[2:5]],
+                                 [{"m": m, "step": 2, "record": 2} for m in (4, 2, 1)])
+                self.assertTrue(all("jump" not in r for r in rows[5:]))
+
     def test_failed_jump_retry_is_resumed_from_the_source(self):
         options = dict(mixed=True, jumps=True, by_call=True, keep=1, track="1", boundary=True, when_allowed=True)
         dives = self.retry_dives()
@@ -1298,6 +1468,13 @@ class Loop(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "source record"):
                 cli.place_checkpoint(r, self.dir, None)
             self.assertEqual(self.resume_files(), before)
+        for m in (0, -1, True, 4.0, "4", 8, 2, 999):
+            bad = dict(lines[2], jump_retry={"m": m, "step": 2, "record": 2})
+            log.write_text("".join(json.dumps(l) + "\n" for l in [*lines[:2], bad]))
+            before = self.resume_files()
+            with self.assertRaisesRegex(SystemExit, "jump retry"):
+                cli.place_checkpoint(r, self.dir, None)
+            self.assertEqual(self.resume_files(), before)
         log.write_text("".join(json.dumps(l) + "\n" for l in lines))
         self.assertTrue(cli.place_checkpoint(r, self.dir, None))
         self.assertEqual(execute.generation(r.ck), 2)
@@ -1367,6 +1544,14 @@ class Loop(unittest.TestCase):
         with self.assertRaises(InterruptedError):
             self.run_loop(dives, 7, interrupt=(4, "after"), **options)
         self.assertTrue((self.dir / "checkpoint" / "kept" / "2").is_dir())
+        path = self.dir / "checkpoint/kept/4/layout.json"
+        original = path.read_bytes()
+        path.write_text(json.dumps(dict(json.loads(original), precision=785)))
+        before = self.resume_files()
+        with self.assertRaisesRegex(SystemExit, "invalid checkpoint layout"):
+            self.place_resume(p)
+        self.assertEqual(self.resume_files(), before)
+        path.write_bytes(original)
         _, resumed, _ = self.run_loop([full], 7, self.place_resume(p), **options)
         self.assertEqual(resumed, whole[-1:])
         self.assertEqual((self.loaded, self.rank_data), (generations[-1:], rank_data[-1:]))
@@ -1424,6 +1609,26 @@ class Loop(unittest.TestCase):
                       (self.dir / "summary.md").read_text())
         self.assertIn("| 1 → 2 | deltaSig | 4.1e-4 | +1.00000000e-4 |", (self.dir / "summary.md").read_text())
 
+    def test_boundary_uses_the_solver_calls_gap_threshold(self):
+        # The previous N tightens the setting 1e-6 to 1e-8 on the second call.
+        below = "9.999999999999999999999999999999999999999e-9"
+        above = "1.000000000000000000000000000000000000001e-8"
+        for gap, accepted in ((None, False), ("-1e-9", False), ("1e-8", False), (above, False),
+                              ("5e-7", False), (below, True), ("0", True)):
+            with self.subTest(gap=gap):
+                self.setUp()
+                primal = gap if gap and not gap.startswith("-") else "1e-9"
+                dive = replace(optimal(primal, "0"), gap=gap, iterations=101)
+                _, seen, result = self.run_loop([stepped(1, "-1e-5"), dive], 3, boundary=True)
+                self.assertEqual(seen[-1][2]["gap_threshold"], "1.000000e-08")
+                self.assertEqual(result["status"], "converged" if accepted else "stopped")
+                self.assertEqual((self.dir / "endpoint").exists(), accepted)
+                if accepted:
+                    self.assertEqual((result["reason"], result["n_bound"]), ("boundary", gap))
+                else:
+                    self.assertNotIn("n_bound", result)
+                    self.assert_checkpoint(2)
+
     def test_boundary_same_signs_unchanged(self):
         """Finding the boundary, both objectives of one sign: converged, allowed or excluded as before."""
         _, _, res = self.run_loop([stepped(1), optimal("-1.1e-11", "-1.2e-11")], 10, boundary=True)
@@ -1431,6 +1636,196 @@ class Loop(unittest.TestCase):
         self.assertNotIn("n_bound", res)
         _, _, res = self.run_loop([stepped(1), optimal("1.15e-6", "5.04e-7")], 10, boundary=True)
         self.assertEqual((res["status"], res["reason"]), ("converged", "excluded"))
+
+    def test_optimal_ending_reasons_and_unilateral_feasibility(self):
+        """All 5 OPTIMAL termination reasons: unilateral feasibility certifies only its proven side, and
+        feasible jumps never certify navigator sign."""
+        for reason in execute.OPTIMAL:
+            self.assertEqual(execute.classify(reason), ("optimal", None))
+
+        # Primal-dual optimal preserves allowed / excluded / boundary / undecided.
+        self.assertEqual(skydive.optimal_ending("-1e-9", "-2e-9", False, execute.PRIMAL_DUAL_OPTIMAL, "1e-9", "1e-6"),
+                         ("converged", "allowed"))
+        self.assertEqual(skydive.optimal_ending("2e-9", "1e-9", False, execute.PRIMAL_DUAL_OPTIMAL, "1e-9", "1e-6"),
+                         ("converged", "excluded"))
+        self.assertEqual(skydive.optimal_ending("1e-8", "-2e-8", True, execute.PRIMAL_DUAL_OPTIMAL, "3e-8", "1e-6"),
+                         ("converged", "boundary"))
+        optimal_reason = execute.PRIMAL_DUAL_OPTIMAL
+        for primal, dual, reason, threshold in (("1e-8", "-2e-8", None, "1e-6"),
+                                                ("1e-8", "-2e-8", optimal_reason, None),
+                                                (None, "-2e-8", optimal_reason, "1e-6"),
+                                                ("-2e-8", "1e-8", optimal_reason, "1e-6")):
+            self.assertEqual(skydive.optimal_ending(primal, dual, True, reason, "3e-8", threshold)[0], "stopped")
+        self.assertEqual(skydive.optimal_ending("1e-8", "-2e-8", False, execute.PRIMAL_DUAL_OPTIMAL, "3e-8", "1e-6"),
+                         ("stopped", "stopped: N undecided at optimal"))
+
+        # Primal feasible only: N <= primal. Reviewer counterexample (primal="1", dual="0.2") must stop.
+        for boundary in (False, True):
+            self.assertEqual(skydive.optimal_ending("1", "0.2", boundary, execute.PRIMAL_FEASIBLE),
+                             ("stopped", "stopped: primal feasible only, N not proven excluded"))
+            self.assertEqual(skydive.optimal_ending("0", "-0.5", boundary, execute.PRIMAL_FEASIBLE),
+                             ("stopped", "stopped: primal feasible only, N not proven excluded"))
+            self.assertEqual(skydive.optimal_ending("-1", "0.2", boundary, execute.PRIMAL_FEASIBLE),
+                             ("converged", "allowed"))
+
+        # Dual feasible only: N >= dual.
+        for boundary in (False, True):
+            self.assertEqual(skydive.optimal_ending("-1", "-0.2", boundary, execute.DUAL_FEASIBLE),
+                             ("stopped", "stopped: dual feasible only, N not proven allowed"))
+            self.assertEqual(skydive.optimal_ending("0.5", "0", boundary, execute.DUAL_FEASIBLE),
+                             ("stopped", "stopped: dual feasible only, N not proven allowed"))
+            self.assertEqual(skydive.optimal_ending("1", "0.2", boundary, execute.DUAL_FEASIBLE),
+                             ("converged", "excluded"))
+            self.assertEqual(skydive.optimal_ending("-1", "0.2", boundary, execute.DUAL_FEASIBLE),
+                             ("converged", "excluded"))
+
+        # Feasible jumps never certify navigator sign.
+        for jump_reason in sorted(execute.FEASIBLE_JUMPS):
+            for boundary in (False, True):
+                for primal, dual in (("-1", "-0.2"), ("1", "0.2")):
+                    self.assertEqual(skydive.optimal_ending(primal, dual, boundary, jump_reason),
+                                     ("stopped", f"stopped: {jump_reason} does not certify navigator sign"))
+
+        # Loop integration: reviewer counterexample stops with checkpoint kept and no endpoint/, even at boundary.
+        for boundary in (False, True):
+            with self.subTest(case="primal_feasible_counterexample", boundary=boundary):
+                self.setUp()
+                dive = replace(optimal("1", "0.2", execute.PRIMAL_FEASIBLE), iterations=101)
+                p, _, res = self.run_loop([stepped(1), dive], 10, boundary=boundary)
+                self.assertEqual((res["status"], res["reason"], res["steps"], res["navigator"]),
+                                 ("stopped", "stopped: primal feasible only, N not proven excluded", 2, None))
+                self.assertEqual(res["solver_reason"], execute.PRIMAL_FEASIBLE)
+                self.assertEqual((res["primal"], res["dual"], res["gap"]), ("1", "0.2", "0.8"))
+                driver_log = (self.dir / "driver.log").read_text()
+                self.assertNotIn("N in [dual, primal]", driver_log)
+                self.assertIn("primal feasible only: N <= 1.000e+0", driver_log)
+                self.assert_checkpoint(2)
+                self.assertFalse((self.dir / "endpoint").exists())
+                history = skydive.read_records(self.dir, problem=p)
+                run = skydive.Run(p, self.site, self.node, self.dir)
+                run.solve_generations = (1, 2)
+                run.sdp_mem = history[-1]["pmp2sdp"]
+                prev_state = skydive.resume_state(p, self.dir, hot=True, lines=history[:-1])
+                threshold = run.threshold_setting(1, prev_state["x"], p.solver_precision())
+                call_st = skydive.call_state(p, prev_state["bfgs"], prev_state["boundary_on"], threshold)
+                run.save_solve(history[-1], history[:-1], prev_state["x"], call_st, threshold, dive,
+                               run.work / "step_2", run.work / "step_2" / "pmp" / "c" / "pmp.nsv")
+                recovered = skydive.completed_dive(p, self.dir, history[:-1], node=self.node,
+                                                   scratch=self.tmp / "scratch", logged=history[-1])
+                self.assertIsNotNone(recovered)
+
+        # Loop integration: proven unilateral cases converge; uncertified dual/jumps stop.
+        for reason, primal, dual, want in (
+            (execute.PRIMAL_FEASIBLE, "-1", "0.2", ("converged", "allowed")),
+            (execute.DUAL_FEASIBLE, "-1", "-0.2", ("stopped", "stopped: dual feasible only, N not proven allowed")),
+            (execute.DUAL_FEASIBLE, "1", "0.2", ("converged", "excluded")),
+            ("primal feasible jump detected", "-1", "-0.2",
+             ("stopped", "stopped: primal feasible jump detected does not certify navigator sign")),
+            ("dual feasible jump detected", "1", "0.2",
+             ("stopped", "stopped: dual feasible jump detected does not certify navigator sign")),
+        ):
+            with self.subTest(reason=reason, primal=primal, dual=dual):
+                self.setUp()
+                _, _, res = self.run_loop([stepped(1), optimal(primal, dual, reason)], 10, boundary=True)
+                self.assertEqual((res["status"], res["reason"]), want)
+                self.assertEqual(res["solver_reason"], reason)
+                if want[0] == "converged":
+                    self.assertTrue((self.dir / "endpoint" / "out" / "out.txt").exists())
+                    self.assertFalse((self.dir / "checkpoint").exists())
+                else:
+                    self.assert_checkpoint(2)
+                    self.assertFalse((self.dir / "endpoint").exists())
+
+    def test_report_wording_on_unilateral_feasibility_and_jumps(self):
+        """end_items() and summary_md() must not print N in [dual, primal] on unilateral or jump terminations."""
+        p = inputs.load(EXAMPLE)
+        coords = p.coords
+        x = ["0.519", "1.4", "0.956"]
+        watch = [0, 1, 2]
+
+        cases = [
+            # Reviewer's exact reproducer: primal feasible with dual > 0 -> only N <= primal holds.
+            (execute.PRIMAL_FEASIBLE, "1", "0.2", "0.8",
+             "stopped: primal feasible only, N not proven excluded",
+             "primal feasible only: N <= 1.000e+0 (dual 2.000e-1 is not a valid lower bound), gap 8.000e-1",
+             "- last solve: primal feasible only: N <= 1.0000000e+0 (dual 2.0000000e-1 is not a valid lower bound), gap 8.0000000e-1",
+             False),
+            # Dual feasible -> only N >= dual holds.
+            (execute.DUAL_FEASIBLE, "-1", "0.2", "1.2",
+             "converged: excluded",
+             "dual feasible only: N >= 2.000e-1 (primal -1.000e+0 is not a valid upper bound), gap 1.200e+0",
+             "- last solve: dual feasible only: N >= 2.0000000e-1 (primal -1.0000000e+0 is not a valid upper bound), gap 1.2000000e+0",
+             False),
+            # Feasible jumps -> bounds not certified.
+            ("primal feasible jump detected", "-1", "-0.2", "0.8",
+             "stopped: primal feasible jump detected does not certify navigator sign",
+             "primal feasible jump detected: bounds not certified (primal -1.000e+0, dual -2.000e-1), gap 8.000e-1",
+             "- last solve: primal feasible jump detected: bounds not certified (primal -1.0000000e+0, dual -2.0000000e-1), gap 8.0000000e-1",
+             False),
+            ("dual feasible jump detected", "1", "0.2", "0.8",
+             "stopped: dual feasible jump detected does not certify navigator sign",
+             "dual feasible jump detected: bounds not certified (primal 1.000e+0, dual 2.000e-1), gap 8.000e-1",
+             "- last solve: dual feasible jump detected: bounds not certified (primal 1.0000000e+0, dual 2.0000000e-1), gap 8.0000000e-1",
+             False),
+            # Primal-dual optimal -> preserves N in [dual, primal].
+            (execute.PRIMAL_DUAL_OPTIMAL, "-1", "-1.2", "0.2",
+             "converged: allowed",
+             "N in [dual, primal] = [-1.200e+0, -1.000e+0], gap 2.000e-1",
+             "- last solve: N not computed (optimal): N in [dual, primal], primal -1.0000000e+0, dual -1.2000000e+0, gap 2.0000000e-1",
+             True),
+        ]
+
+        for reason, primal, dual, gap, ending_str, want_end, want_md, expect_interval in cases:
+            for source in ("solver_reason", "records_fallback"):
+                with self.subTest(reason=reason, source=source):
+                    result = {"steps": 2, "x": x, "navigator": None,
+                              "primal": primal, "dual": dual, "gap": gap}
+                    if source == "solver_reason":
+                        result["solver_reason"] = reason
+                        records = []
+                    else:
+                        records = [{"step": 2, "x": x, "verdict": "optimal", "reason": reason, "gap": gap}]
+
+                    end_text = "\n".join(report.end_items(result, records, coords, watch, ending_str))
+                    md_text = "\n".join(report.summary_md("ising", p.run, records, result, ending_str))
+                    self.assertIn(want_end, end_text)
+                    self.assertIn(want_md, md_text)
+                    if expect_interval:
+                        self.assertIn("N in [dual, primal]", end_text)
+                        self.assertIn("N in [dual, primal]", md_text)
+                    else:
+                        self.assertNotIn("N in [dual, primal]", end_text)
+                        self.assertNotIn("N in [dual, primal]", md_text)
+
+        # Run.finish() integration: solver_reason saved for optimal/feasible dives, omitted when dive is None;
+        # summary_md via cli.write_summary() reflects the saved solver_reason.
+        self.setUp()
+        _, _, res = self.run_loop([stepped(1), replace(optimal("1", "0.2", execute.PRIMAL_FEASIBLE), iterations=101)], 10)
+        self.assertEqual(res["solver_reason"], execute.PRIMAL_FEASIBLE)
+        (self.dir / "run.toml").write_text(EXAMPLE.read_text())
+        cli.write_summary(self.dir)
+        md = (self.dir / "summary.md").read_text()
+        self.assertNotIn("N in [dual, primal]", md)
+        self.assertIn("- last solve: primal feasible only: N <= 1.0000000e+0 "
+                      "(dual 2.0000000e-1 is not a valid lower bound), gap 8.0000000e-1", md)
+
+        self.setUp()
+        _, _, res_max = self.run_loop([stepped(1)], 1)
+        self.assertNotIn("solver_reason", res_max)
+
+    def test_builtin_skydive_optimal(self):
+        """builtin.Skydive.optimal converges only on found primal-dual optimal solution."""
+        site = replace(execute.load_site("lab", FIXTURES), scratch=str(self.tmp / "scratch"),
+                       generators={"current": {"program": "gen", "pmp2sdp": "pmp2sdp"}})
+        p = inputs.load(ROOT / "tests" / "fixtures" / "runs" / "builtin-demo" / "skydive.toml")
+        run = builtin.Skydive(p, site, self.node, self.dir)
+        for boundary in (False, True):
+            self.assertEqual(run.optimal(optimal("1", "0.2", execute.PRIMAL_DUAL_OPTIMAL), boundary)[0], "stopped")
+            self.assertEqual(run.optimal(optimal("2e-9", "1e-9"), boundary, "1e-6"),
+                             ("converged", "optimum"))
+            for reason in (execute.PRIMAL_FEASIBLE, execute.DUAL_FEASIBLE, *sorted(execute.FEASIBLE_JUMPS)):
+                self.assertEqual(run.optimal(optimal("-1", "-0.2", reason), boundary),
+                                 ("stopped", f"stopped: {reason}"))
 
     def test_left_box(self):
         far = stepped(1)
@@ -1592,7 +1987,9 @@ class Loop(unittest.TestCase):
         self.assertEqual(f("1e-12", "3", "0.1", "-0.06", "0.02"), "1e-12")           # never above the setting
         self.assertEqual(f("1e-30", "1", "0.1", "1e-40", "1e-40"), "1e-30")          # a setting under the floor
 
-    TRACKED = [stepped(1, "-0.06"), stepped(2, "5e-5"), stepped(3, "1e-40"), stepped(4, "2e-2"), stepped(5, "2e-9")]
+    # Prior to an explicit findMinimumQ=false, tracking still uses kappa |N_1|.
+    TRACKED = [replace(stepped(i, value), find_minimum=None)
+               for i, value in enumerate(("-0.06", "5e-5", "1e-40", "2e-2", "2e-9"), 1)]
     TRACKED_LIMITS = ["0.1", "6.000000e-02", "6.000000e-03", "6.000000e-03", "2.000000e-02"]
 
     def test_track_in_the_loop(self):

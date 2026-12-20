@@ -8,7 +8,10 @@ if every node were as fast (Block_Info::allocate_blocks, compute_block_grid_mapp
 """
 import fnmatch
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from .bench import precision_rows, sdpb_version, solver_rows
+from .solver_modes import dual_program
 
 
 def node_type_of(host: str, node_types: dict) -> str:
@@ -73,16 +76,46 @@ def problem_key(problem) -> tuple:
     return problem.model_name, problem.numerics["lambda"]
 
 
-def solver_times(bench: dict, key: tuple, ppn: int, transport: str = "ib") -> dict:
+def solver_program(problem, site) -> str | None:
+    """Resolve the executable only when auto sizing needs its timings."""
+    if problem.run.get("resources", {}).get("nodes") != "auto":
+        return None
+    if program := dual_program(problem, site):
+        return program
+    if problem.builtin:
+        name = problem.model["generator"]
+        if name not in site.generators:
+            raise SystemExit(f"site has no generator {name!r}")
+        gen = site.generators[name]
+        if "scan" in problem.run:
+            if not gen.get("sdpb"):
+                raise SystemExit(f"site generator {name!r} has no sdpb for scan")
+            return gen["sdpb"]
+        return gen.get("dynamical_sdp", site.dynamical_sdp)
+    return site.dynamical_sdp
+
+
+def solver_times(bench: dict, key: tuple, ppn: int, transport: str = "ib",
+                 precision: int = None, program: str = None) -> dict:
     """nodes -> mean s/iter of the bench's sdpb rows for this problem at ppn processes a node. sdpb rows only:
     dynamical_sdp is the same solver, and its rows of a few iterations are read in whole seconds. Rows of more
     than one node count only with the site's MPI transport (their "transport", ib when left out: older rows
-    are all IB); one node's rows go over shared memory whatever it is."""
-    by = {}
-    for r in bench.get("solver", []):
-        if (r.get("model"), r.get("lambda")) == key and r["procs_per_node"] == ppn \
-                and r["program"].startswith("sdpb") and (r["nodes"] == 1 or r.get("transport", "ib") == transport):
-            by.setdefault(r["nodes"], []).append(r["s_per_iter"])
+    are all IB); one node's rows go over shared memory whatever it is. Ratios compare a single
+    SDPB version, precision and problem size. No matching version means no measured speedup."""
+    rows = [r for r in solver_rows(bench)
+            if (r.get("model"), r.get("lambda")) == key and r["procs_per_node"] == ppn
+            and r["program"].rsplit("/", 1)[-1].startswith("sdpb")
+            and (r["nodes"] == 1 or r.get("transport", "ib") == transport)]
+    if not rows:
+        return {}
+    version = sdpb_version(program or rows[-1]["program"])
+    rows = precision_rows([r for r in rows if sdpb_version(r["program"]) == version], precision)
+    # Prefer a one-node baseline, then the most coverage, then the most recently measured dimensions.
+    groups = {}
+    for r in reversed(rows):
+        by = groups.setdefault((r.get("N"), r.get("blocks")), {})
+        by.setdefault(r["nodes"], []).append(r["s_per_iter"])
+    by = max(groups.values(), key=lambda g: (1 in g, len(g)), default={})
     return {k: sum(v) / len(v) for k, v in by.items()}
 
 
@@ -125,7 +158,7 @@ class Plan:
 
 
 def choose_nodes(resources: dict, node_types: dict, mn: Multinode, benches: dict, key: tuple,
-                 sinfo: list, transport: str = "ib") -> Plan:
+                 sinfo: list, transport: str = "ib", precision: int = None, program: str = None) -> Plan:
     """resources: run.toml [resources] (empty: one node, where Slurm puts it, as before). node_types: name ->
     {physical_cores, mem_gb, hosts}. benches: node type -> its bench. sinfo: (host, state) of every node.
     transport: the site's MPI transport, which the bench rows of more than one node must have.
@@ -145,6 +178,8 @@ def choose_nodes(resources: dict, node_types: dict, mn: Multinode, benches: dict
         if t not in node_types:
             raise SystemExit(f"[resources] nodes: node type {t} is not in the site's node_types")
         if len(wanted) > 1:
+            if len(wanted) > resources.get("max_nodes", mn.max_nodes):
+                raise SystemExit(f"[resources] nodes {wanted}: more than max_nodes")
             ok, why = permitted(resources, mn)
             if not ok:
                 raise SystemExit(f"[resources] nodes {sorted(wanted)}: {why}")
@@ -170,13 +205,16 @@ def choose_nodes(resources: dict, node_types: dict, mn: Multinode, benches: dict
         k_mem = math.ceil(mem / nt["mem_gb"]) if mem else 1
         k_core = math.ceil(resources.get("min_cores", 1) / nt["physical_cores"])
         k_min = max(k_mem, k_core)
-        k, why = nodes_wanted(solver_times(bench, key, nt["physical_cores"], transport), k_min,
-                              Multinode(**{**mn.__dict__, "max_nodes": resources.get("max_nodes", mn.max_nodes)}))
-        pool = sorted(h for h in states if node_type_of(h, node_types) == t and (h in mn.peers or k == 1))
+        hosts = sorted(h for h in states if node_type_of(h, node_types) == t)
+        peers = [h for h in hosts if h in mn.peers]
+        limit = min(resources.get("max_nodes", mn.max_nodes), max(1, len(peers)))
+        k, why = nodes_wanted(solver_times(bench, key, nt["physical_cores"], transport, precision, program), k_min,
+                              replace(mn, max_nodes=limit))
+        pool = hosts if k == 1 else peers
         idle = [h for h in pool if states[h] == "idle"]
         reasons.append(f"{t}: memory {f'{mem} GB' if mem else 'not measured'} -> {k_mem}, cores -> {k_core}; {why}; "
                        f"{len(idle)} of {len(pool)} idle")
-        if k > resources.get("max_nodes", mn.max_nodes):
+        if k > limit:
             continue
         if len(idle) >= k:
             return Plan(t, k, idle[:k], [], nt["physical_cores"], reasons + [f"{t}: {', '.join(idle[:k])}"])
@@ -199,28 +237,34 @@ def resume_plan(then: dict, node_types: dict, mn: Multinode, sinfo: list, resour
         ok, why = permitted(resources or {}, mn)
         if not ok:
             raise SystemExit(f"resume on the checkpoint's {k} nodes: {why}")
+        if k > (resources or {}).get("max_nodes", mn.max_nodes):
+            raise SystemExit(f"resume needs {k} nodes, more than max_nodes")
     states = dict(sinfo)
-    if exact:
-        wanted = (resources or {}).get("nodes")
+    pool = sorted(h for h in states if node_type_of(h, node_types) == t and (k == 1 or h in mn.peers))
+    if k > 1 and len(pool) < k:
+        raise SystemExit(f"resume needs {k} nodes of type {t}, only {len(pool)} compatible peers in sinfo")
+    wanted = (resources or {}).get("nodes")
+    ppn = node_types.get(t, {}).get("physical_cores", then["ppn"])
+    why = "jump retry" if exact else "resume"
+    if ppn < then["ppn"]:
+        raise SystemExit(f"{why} needs {then['ppn']} processes per node, {t} has {ppn} cores")
+    if exact or isinstance(wanted, list):
         hosts = wanted if isinstance(wanted, list) else then["nodes"]
         check_allocation(hosts, resources or {}, node_types, mn)
-        if len(hosts) != k or any(node_type_of(h, node_types) != t for h in hosts):
-            raise SystemExit(f"jump retry needs {k} x {t}, requested {hosts}")
-        ppn = node_types.get(t, {}).get("physical_cores", then["ppn"])
-        if ppn < then["ppn"]:
-            raise SystemExit(f"jump retry needs {then['ppn']} processes per node, {t} has {ppn} cores")
+        if len(hosts) != k or len(set(hosts)) != k or any(node_type_of(h, node_types) != t for h in hosts):
+            raise SystemExit(f"{why} needs {k} x {t}, requested {hosts}")
         if isinstance(wanted, list):
-            return Plan(t, k, sorted(wanted), [], ppn, ["the requested nodes match the jump checkpoint"])
-    else:
-        ppn = node_types[t]["physical_cores"]
-    if all(states.get(h) == "idle" for h in then["nodes"]):
+            if k > 1 and not set(wanted) <= set(pool):
+                raise SystemExit(f"{why}: requested nodes {wanted} not all in the compatible peers in sinfo")
+            return Plan(t, k, sorted(wanted), [], ppn, ["the requested nodes match the checkpoint"])
+    if all(h in pool and states[h] == "idle" for h in then["nodes"]):
         return Plan(t, k, sorted(then["nodes"]), [], ppn, [f"the checkpoint's own nodes, idle"])
-    pool = sorted(h for h in states if node_type_of(h, node_types) == t and (h in mn.peers or k == 1))
     idle = [h for h in pool if states[h] == "idle"]
     if len(idle) >= k:
         return Plan(t, k, idle[:k], [], ppn, [f"the checkpoint's nodes are busy: {k} other idle {t}"])
-    if exact and k == 1:    # sbatch with no named host on one node can land on another type
-        return Plan(t, k, then["nodes"], [], ppn, ["wait for the jump checkpoint's node"])
+    if k == 1:    # sbatch with no named host on one node can land on another type
+        host = then["nodes"][0] if not pool or then["nodes"][0] in pool else pool[0]
+        return Plan(t, k, [host], [], ppn, [f"wait for {host} on the checkpoint's node type"])
     others = sorted(h for h in states if node_type_of(h, node_types) == t and h not in pool)
     return Plan(t, k, [], others, ppn, [f"wait for {k} of {t}"])
 
@@ -228,7 +272,7 @@ def resume_plan(then: dict, node_types: dict, mn: Multinode, sinfo: list, resour
 def sbatch_args(plan: Plan) -> list:
     """The sbatch options that give the plan's nodes (run.sbatch keeps --exclusive --hint=nomultithread
     --mem=0; its --nodes=1 --ntasks=128 are only defaults)."""
-    if plan.nodes == 1 and not plan.hosts:
+    if plan.nodes == 1 and not plan.hosts and plan.node_type is None:
         return []
     args = [f"--nodes={plan.nodes}", f"--ntasks-per-node={plan.ppn}", f"--ntasks={plan.nodes * plan.ppn}"]
     if plan.hosts:

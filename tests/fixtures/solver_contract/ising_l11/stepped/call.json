@@ -1,0 +1,10 @@
+{
+  "job": 1,
+  "step": 2,
+  "exit_code": 0,
+  "neighbors": [
+    "/scratch/run/stepped/step_2/sdp/plus_0",
+    "/scratch/run/stepped/step_2/sdp/plus_1",
+    "/scratch/run/stepped/step_2/sdp/plus_2"
+  ]
+}

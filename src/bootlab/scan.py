@@ -10,20 +10,25 @@ scan; `bootlab resume` goes on from the first point without a completed result.
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import time
 import tomllib
+import uuid
 from contextlib import contextmanager, suppress
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import bench, builtin, execute, inputs, pmp, report
+from . import bench, builtin, execute, inputs, pmp, point, report
 from .numbers import frac
+from .solver_defaults import SOLVER_COMMON
+from .solver_io import check_residuals, objective_gap_consistent
 
 
 OPTIMUM = "found primal-dual optimal solution"
 FEASIBLE = ("found primal feasible solution", "found dual feasible solution")
 OBJECTIVES = {"primal": "primalObjective", "dual": "dualObjective", "gap": "dualityGap"}
+ERRORS = {"primal_error": "primalError", "dual_error": "dualError"}
 INPUT_FILES = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
 
 
@@ -49,11 +54,78 @@ def finite(v) -> bool:
         return False
 
 
-def complete(line: dict, kind: str) -> bool:
+def successful_exit(line):
+    # A keyed receipt exists before SDPB starts. Only unkeyed historical
+    # journal rows predate the requirement to record a process exit code.
+    code = line.get("exit_code", None if "solve_key" in line else 0)
+    return type(code) is int and code == 0
+
+
+def complete(line: dict, kind: str, gap_threshold=None, *, primal_error_threshold=None,
+             dual_error_threshold=None) -> bool:
     """A bound needs the optimum. A feasibility scan can also end with an actual feasible solution."""
     reason = line.get("reason")
-    return (line.get("verdict") == "optimal" and (reason == OPTIMUM or (kind == "feasibility" and reason in FEASIBLE))
-            and all(finite(line.get(k)) for k in OBJECTIVES))
+    if (not successful_exit(line) or line.get("verdict") != "optimal"
+            or not (reason == OPTIMUM or (kind == "feasibility" and reason in FEASIBLE))
+            or not all(finite(line.get(k)) for k in OBJECTIVES)):
+        return False
+    limits = {"primalErrorThreshold": primal_error_threshold, "dualErrorThreshold": dual_error_threshold}
+    limits = {k: v for k, v in limits.items() if v is not None}
+    raw = {key: line.get(field) for field, key in ERRORS.items()}
+    try:
+        check_residuals(raw, reason, limits, required=bool(limits))
+    except execute.SolverFormatError:
+        return False
+    if reason != OPTIMUM:
+        return frac(line["gap"]) >= 0
+    return objective_gap_consistent(line["primal"], line["dual"], line["gap"],
+                                    max_gap_raw=gap_threshold, strict_upper=True)
+
+
+def solve_limits(problem, logs: Path | None):
+    """Thresholds from the point's generator, then the solver overrides."""
+    defaults = {}
+    if logs is not None and (logs / "sdpb.args.json").is_file():
+        defaults = builtin.solver_options(logs / "sdpb.args.json")
+    opts = {**defaults, **problem.run.get("solver", {})}
+    return {"gap_threshold": opts.get("dualityGapThreshold"),
+            "primal_error_threshold": opts.get("primalErrorThreshold"),
+            "dual_error_threshold": opts.get("dualErrorThreshold")}
+
+
+def verified(line, problem, logs: Path | None) -> bool:
+    """A later attempt at points/i cannot relax the limits recorded for this solve."""
+    try:
+        saved = line.get("limits", {})
+        if not isinstance(saved, dict):
+            return False
+        if logs is not None and (logs / "solve.json").is_file():
+            info = json.loads((logs / "solve.json").read_text())
+            if (not isinstance(info, dict) or not matches(info, line["point"], line["x"])
+                    or "solve_key" in line and line["solve_key"] != info.get("solve_key")):
+                logs = None  # points/i now refers to a different call
+        limits = solve_limits(problem, logs)
+        for key, value in saved.items():
+            if value is not None and (limits.get(key) is None or frac(value) < frac(limits[key])):
+                limits[key] = value
+        if "solve_key" in line or "limits" in line:
+            # The built-in bound sets its own gap. Never assume Skydive's scalar default.
+            if line.get("reason") == OPTIMUM and limits["gap_threshold"] is None:
+                return False
+            for side in ("primal", "dual"):
+                key = side + "_error_threshold"
+                if limits.get(key) is None:
+                    limits[key] = SOLVER_COMMON[side + "ErrorThreshold"]
+        if logs is not None and (logs / "out.txt").is_file():
+            raw, _ = read_output(logs / "out.txt")
+            if any(line.get(k) != raw.get(k) for k in ("reason", *OBJECTIVES)):
+                return False
+            if any(line.get(k) is not None and line[k] != raw.get(k) for k in ERRORS):
+                return False
+            line = {**line, **{k: raw.get(k) for k in ERRORS}}
+        return complete(line, problem.objective["kind"], **limits)
+    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, execute.StepFailed):
+        return False
 
 
 def digest(value) -> str:
@@ -69,7 +141,7 @@ def same_solve(line, key, bits) -> bool:
     return line.get("solve_key") == key and line.get("precision") == bits
 
 
-def completed_points(lines: list, problem, key, legacy: dict) -> dict:
+def completed_points(lines: list, problem, key, legacy: dict, run_dir=None) -> dict:
     """Point number -> its last completed record's index in the journal."""
     points = problem.run["scan"]["points"]
     bits, kind = problem.solver_precision(), problem.objective["kind"]
@@ -79,7 +151,8 @@ def completed_points(lines: list, problem, key, legacy: dict) -> dict:
         i = line.get("point")
         if not (same_solve(line, key, bits) or ("solve_key" not in line and n in inherited)):
             continue
-        if type(i) is int and 0 <= i < len(points) and matches(line, i, points[i]) and complete(line, kind):
+        if (type(i) is int and 0 <= i < len(points) and matches(line, i, points[i])
+                and verified(line, problem, run_dir / "points" / str(i) if run_dir is not None else None)):
             done[i] = n
     return done
 
@@ -112,9 +185,11 @@ def legacy_rows(run_dir, problem, lines, old_key, versions=None) -> list:
     saved = result.get("inputs", {})
     programs = result.get("versions", {})
     same_run = True
-    if versions and programs:
+    if versions:
         actual = versions()
-        same_run = all(actual.get(k) == v for k, v in programs.items())
+        same_run = (all(actual.get(k) == v for k, v in programs.items())
+                    and all(programs.get(k) == actual.get(k) for k in
+                            ("generator_sha256", "generator_binary_sha256", "generator_scope")))
     for field, name in INPUT_FILES.items():
         source = run_dir / problem.run["inputs"][field]
         copy = run_dir / name
@@ -128,9 +203,11 @@ def legacy_rows(run_dir, problem, lines, old_key, versions=None) -> list:
     for n, line in enumerate(lines):
         i = line.get("point")
         if ("solve_key" in line or type(i) is not int or not isinstance(line.get("x"), list)
-                or line.get("precision", bits) != bits or not complete(line, problem.objective["kind"])):
+                or line.get("precision", bits) != bits):
             continue
         logs = run_dir / "points" / str(i)
+        if not verified(line, problem, logs):
+            continue
         call = logs / "solve.json"
         if call.exists():
             try:
@@ -139,8 +216,9 @@ def legacy_rows(run_dir, problem, lines, old_key, versions=None) -> list:
             except (ValueError, execute.StepFailed):
                 continue
             if (not isinstance(info, dict) or old_key is None or info.get("solve_key") != old_key
+                    or not successful_exit(info)
                     or not matches(info, i, line["x"]) or info.get("precision", bits) != bits
-                    or any(line.get(k) != v for k, v in output.items())):
+                    or any(line.get(k) != v for k, v in output.items() if k not in ERRORS or k in line)):
                 continue
         elif not same_run or not all(settings.get(i, cards)):
             continue
@@ -160,12 +238,33 @@ def legacy_options_match(logs, problem):
         return False
     solver = logs / "sdpb.cmd"
     if solver.exists():
-        text = solver.read_text().partition(" --sdpDir ")[0]
-        actual = dict(re.findall(r"(?:^|\s)--([\w-]+)(?:[ =]((?!--)\S+))?", text))
-        defaults.pop("maxRuntime", None)
-        for k, v in {**defaults, **problem.run.get("solver", {}), "precision": bits}.items():
-            if actual.get(k) != (None if v is False else "" if v is True else str(v)):
+        try:
+            argv = shlex.split(solver.read_text())
+        except ValueError:
+            return False
+        # srun, apptainer and mpirun options are outside the solver's argv.
+        end = argv.index("--sdpDir") if "--sdpDir" in argv else len(argv)
+        start = next((i for i in range(end - 1, -1, -1)
+                      if re.fullmatch(r"sdpb(?:[_.-].*)?", Path(argv[i]).name)), None)
+        if start is None:
+            return False
+        actual = {}
+        i = start + 1
+        while i < len(argv):
+            key, eq, value = argv[i].partition("=")
+            if not key.startswith("--") or key[2:] in actual:
                 return False
+            i += 1
+            if not eq and i < len(argv) and not argv[i].startswith("--"):
+                value = argv[i]
+                i += 1
+            if key not in ("--sdpDir", "--outDir", "--checkpointDir"):
+                actual[key[2:]] = value
+        defaults.pop("maxRuntime", None)
+        expected = {**defaults, **problem.run.get("solver", {}), "precision": bits}
+        if "maxRuntime" not in expected:
+            actual.pop("maxRuntime", None)
+        return actual == {k: "" if v is True else str(v) for k, v in expected.items() if v is not False}
     return True
 
 
@@ -178,22 +277,19 @@ def legacy_check(run_dir, problem, lines, key, setup, old_key=None, versions=Non
 def read_output(path: Path) -> tuple:
     """SDPB writes Solver runtime after the objectives and errors. Use the solver's own termination test."""
     try:
-        o = execute.read_kv(path)
+        o = point.parse_output(path.read_text())
     except FileNotFoundError:
         raise execute.StepFailed("no out.txt") from None
-    except UnicodeDecodeError:
-        raise execute.StepFailed("unreadable out.txt") from None
-    runtime = o.get("Solver runtime", "")
-    if not runtime.isdecimal():
-        raise execute.StepFailed("incomplete out.txt")
-    reason = o.get("terminateReason")
+    except ValueError as e:
+        raise execute.StepFailed(str(e)) from None
+    reason = o["terminateReason"]
     try:
         verdict, category = execute.classify(reason)
     except execute.SolverFormatError as e:
         raise execute.StepFailed(str(e)) from None
     line = {"verdict": verdict, "reason": f"{category}: {reason}" if category else reason,
-            **{k: o.get(v) for k, v in OBJECTIVES.items()}}
-    return line, int(runtime)
+            **{k: o.get(v) for k, v in {**OBJECTIVES, **ERRORS}.items()}}
+    return line, int(o["Solver runtime"])
 
 
 def solver_args(args_file: Path, overrides: dict, max_runtime: int, bits: int = None) -> list:
@@ -224,20 +320,52 @@ def phase_time(seconds: dict, phase: str):
         seconds[phase] = round(time.monotonic() - start, 1)
 
 
+def _direct_generator(gen, host):
+    """Only a literal forwarding wrapper proves which executable supplies the PMP."""
+    if gen.get("binary"):
+        return "generator_binary_sha256" in host
+    if not host.get("generator_is_script"):
+        return True
+    target = host.get("generator_binary")
+    if not target:
+        return False
+    program = Path(gen["program"])
+    lines = [s.strip() for s in program.read_text(errors="replace").splitlines()
+             if s.strip() and not s.lstrip().startswith("#")]
+    if len(lines) != 1:
+        return False
+    try:
+        args = shlex.split(lines[0], comments=True)
+    except ValueError:
+        return False
+    if args not in (["exec", target], ["exec", target, "$@"]):
+        return False
+    with open(target, "rb") as binary:
+        return binary.read(2) != b"#!"
+
+
 class Scan:
     def __init__(self, problem, site, node, run_dir: Path, scratch: Path = None):
         """scratch: the run's directory as execute.choose_scratch chose it; left out, under the site's one
         scratch path."""
         self.p, self.site, self.node, self.dir = problem, site, node, run_dir
         self.gen = site.generators[problem.model["generator"]]
+        self.program_versions = None
         versions = []
         for path in [site.sif] + ([] if self.gen.get("container") else [self.gen["program"]]):
             stat = Path(path).stat()
             versions.append((str(path), stat.st_size, stat.st_mtime_ns))
+        if not self.gen.get("container"):
+            # A stable wrapper path can launch different binaries. Bind the
+            # solve, PMP and report to one snapshot, taken once per driver.
+            host = self.finish_versions()
+            if not _direct_generator(self.gen, host):
+                # An opaque wrapper can still run, but its cache is local to this invocation.
+                host["generator_scope"] = uuid.uuid4().hex
+            versions.append(host)
         physical = solve_inputs(problem)
         self.key = {"inputs": digest(physical), "programs": digest([self.gen, versions])}
         self.old_key = digest([*physical, self.gen, versions])
-        self.program_versions = None
         setup = run_dir / "scan-setup.json"
         self.setup = json.loads(setup.read_text()) if setup.exists() else {}
         self.scratch = scratch or Path(site.scratch) / run_dir.name
@@ -268,7 +396,7 @@ class Scan:
         if lines is None:
             lines, _ = read_records(self.dir)
         legacy = legacy_check(self.dir, self.p, lines, self.key, self.setup, self.old_key, self.finish_versions)
-        return len(completed_points(lines, self.p, self.key, legacy))
+        return len(completed_points(lines, self.p, self.key, legacy, self.dir))
 
     def recover(self, i: int, x: list):
         """Check the previous call's small output before generating the point again."""
@@ -279,20 +407,21 @@ class Scan:
             return None
         if not isinstance(line, dict) or not matches(line, i, x):
             return None
-        if line.get("solve_key") == self.old_key:
-            line["solve_key"] = self.key
-        if not same_solve(line, self.key, self.p.solver_precision()):
+        if not any(same_solve(line, key, self.p.solver_precision()) for key in (self.key, self.old_key)):
             return None
         try:
             result, runtime = read_output(logs / "out.txt")
         except execute.StepFailed:
             return None
-        if not complete(result, self.kind):
+        if not verified({**line, **result}, self.p, logs):
             return None
         seconds = line.get("seconds")
         line["seconds"] = seconds if isinstance(seconds, dict) else {}
         line["seconds"].setdefault("solve", runtime)
-        return {**line, **result, "recovered": True}
+        # Upgrade the old key only after matching the actual call's receipt and limits.
+        if "limits" not in line:
+            line["limits"] = solve_limits(self.p, logs)
+        return {**line, **result, "solve_key": self.key, "recovered": True}
 
     def prepare(self, i: int):
         """Give every call its own small files; points/<i> names the current attempt as before."""
@@ -311,9 +440,10 @@ class Scan:
         link.replace(logs)
         d = self.scratch / f"point_{i}"
         if d.exists():
-            shutil.rmtree(d)
+            execute.discard_step(self.site, self.node, d)
 
     def run(self):
+        execute.prepare_scratch(self.site, self.node, self.dir, self.scratch)
         lines, torn = read_records(self.dir, repair_tail=True)
         if torn:
             self.warn("partial last record saved to solves.jsonl.tail")
@@ -329,7 +459,7 @@ class Scan:
                 result.replace(self.dir / "result.legacy.json")
             self.setup = current
         result.unlink(missing_ok=True)
-        done = completed_points(lines, self.p, self.key, legacy)
+        done = completed_points(lines, self.p, self.key, legacy, self.dir)
         self.log(report.item("points", f"{len(done)}/{len(self.points)} complete"))
         procs = None
         self.log(report.scan_header(self.p.coords))
@@ -350,7 +480,8 @@ class Scan:
                     line = {"point": i, "x": list(x.values()), "verdict": "aborted", "reason": f"failed: {e}",
                             "node": self.node.host, "precision": self.p.solver_precision(), "solve_key": self.key,
                             "seconds": seconds}
-            if line["verdict"] != "aborted" and not (matches(line, i, point) and complete(line, self.kind)):
+            if line["verdict"] != "aborted" and not (matches(line, i, point)
+                                                    and verified(line, self.p, self.dir / "points" / str(i))):
                 line.update(verdict="aborted", reason=f"unfinished: no complete {self.kind} result ({line['reason']})")
             self.record(line)
             self.log(report.scan_row(line))
@@ -360,7 +491,7 @@ class Scan:
                 return self.finish(status, line["reason"])
             if event:
                 self.log(f">> {event}")
-            shutil.rmtree(self.scratch / f"point_{i}", ignore_errors=True)
+            execute.discard_step(self.site, self.node, self.scratch / f"point_{i}")
         return self.finish("done", f"{len(self.points)} points")
 
     def point(self, i: int, x: dict, procs, seconds: dict):
@@ -381,11 +512,12 @@ class Scan:
         n_q, blocks = execute.sdp_size(sdps["p"])
         if procs is None:
             procs, why = bench.solver_procs(bench.load_bench(self.site.bench_dir, self.node.node_type),
-                                            self.node.cores, n_q, blocks, self.gen["sdpb"])
+                                            self.node.cores, n_q, blocks, self.gen["sdpb"], precision=bits)
             self.detail(f"solver processes {procs}: {why}")
 
         line = {"point": i, "x": [x[c] for c in self.p.coords], "N": n_q, "blocks": blocks, "procs": procs,
-                "node": self.node.host, "precision": bits, "seconds": seconds, "solve_key": self.key}
+                "node": self.node.host, "precision": bits, "seconds": seconds, "solve_key": self.key,
+                "limits": solve_limits(self.p, logs)}
         saved = logs / "solve.json"
         with phase_time(seconds, "solve"):
             args = solver_args(args_file, self.p.run.get("solver", {}), execute.job_seconds_left() - 900, bits)
@@ -396,6 +528,7 @@ class Scan:
             (out / "out.txt").symlink_to((logs / "out.txt").absolute())
             code = execute.run_sdpb(self.site, self.node, self.gen["sdpb"], procs, sdps["p"], out, d / "ck", args,
                                     logs / "sdpb")
+            line["exit_code"] = code
         with suppress(OSError):
             pending = saved.with_suffix(".new")
             pending.write_text(json.dumps(line) + "\n")
@@ -423,7 +556,7 @@ class Scan:
                                                   f"({len(lines)} recorded attempts)"),
                             report.item("time", f"this job {report.duration(time.monotonic() - self.t0)}; "
                                                 f"{report.scan_time(lines)}")]))
-        shutil.rmtree(self.scratch, ignore_errors=True)
+        execute.clear(self.site, self.node, self.scratch)
 
     def finish_versions(self) -> dict:
         if self.program_versions is None:
@@ -447,7 +580,7 @@ def write_summary(run_dir: Path, run: dict) -> str:
     key = {"inputs": digest(solve_inputs(problem)), "programs": programs}
     legacy = legacy_check(run_dir, problem, lines, key, setup)
     points = run["scan"]["points"]
-    done = completed_points(lines, problem, key, legacy)
+    done = completed_points(lines, problem, key, legacy, run_dir)
     try:
         result = json.loads((run_dir / "result.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError):

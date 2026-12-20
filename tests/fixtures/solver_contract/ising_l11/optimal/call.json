@@ -1,0 +1,10 @@
+{
+  "job": 2,
+  "step": 157,
+  "exit_code": 0,
+  "neighbors": [
+    "/scratch/run/optimal/step_157/sdp/plus_0",
+    "/scratch/run/optimal/step_157/sdp/plus_1",
+    "/scratch/run/optimal/step_157/sdp/plus_2"
+  ]
+}

@@ -71,6 +71,10 @@ class Decisions(unittest.TestCase):
         p = self.probe(recs)
         p["plan"]["shared_where"] = {"fstype": "nfs4", "source": "nfs-server:/data", "mergerfs_branch": None}
         site, _, _ = sitegen.generate(p, {}, set())
+        extra, _, _ = sitegen.generate(p, {"dual_mu_solver": "/external/kernels/solver"}, set())
+        self.assertEqual(extra["binds"], site["binds"] + ["/external/kernels"])
+        with self.assertRaisesRegex(SystemExit, "dual_mu_solver"):
+            sitegen.generate(p, {"dual_mu_solver": "/solver"}, set())
         self.assertEqual(site["shared_measured_at"], ["/data/inst/runs"])
         self.assertIn("; shared measured in /data/inst/runs (nfs4 nfs-server:/data)", site["scratch_basis"])
 

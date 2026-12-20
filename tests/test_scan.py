@@ -49,7 +49,7 @@ class Resume(unittest.TestCase):
         p = request.parent / "p"
         p.mkdir(exist_ok=True)
         (p / "pmp.nsv").write_text("")
-        (p / "sdpb.args.json").write_text('["--precision", "768"]')
+        (p / "sdpb.args.json").write_text('["--precision", "768", "--dualityGapThreshold", "1e-30"]')
         (p / "bound.json").write_text("{}")
 
     def build_sdps(self, site, node, lists, root, *args, **kw):
@@ -176,6 +176,39 @@ class Resume(unittest.TestCase):
         lines, _ = scan.read_records(self.run_dir)
         self.assertEqual(lines[0]["seconds"]["solve"], 2)
 
+    def test_pending_receipt_requires_explicit_integer_success(self):
+        self.interrupt_after_solve()
+        saved = self.run_dir / "points/0/solve.json"
+        row = json.loads(saved.read_text())
+        driver = scan.Scan(inputs.load(self.toml), self.site, self.node, self.run_dir)
+        for code in (1, False, 0.0, "0", None):
+            with self.subTest(exit_code=code):
+                saved.write_text(json.dumps({**row, "exit_code": code}))
+                self.assertIsNone(driver.recover(0, ["0"]))
+        del row["exit_code"]  # crash after out.txt, before publishing the process status
+        saved.write_text(json.dumps(row))
+        self.assertEqual(self.scan(), ("done", 3, 3))
+        self.assertEqual(self.calls, [0, 0, 1, 2])
+
+    def test_conflicting_output_cannot_be_recovered_or_accepted_live(self):
+        self.interrupt_after_solve()
+        out = self.run_dir / "points/0/out.txt"
+        valid = out.read_text()
+        for conflict in ('terminateReason = "maxIterations exceeded";', 'dualError = 1;', 'dualityGap = 1;'):
+            with self.subTest(conflict=conflict):
+                out.write_text(conflict + "\n" + valid)
+                with self.assertRaises(execute.StepFailed):
+                    scan.read_output(out)
+        self.assertEqual(self.scan(), ("done", 3, 3))
+        self.assertEqual(self.calls, [0, 0, 1, 2])
+
+    def test_keyed_journal_needs_process_status_even_with_complete_numbers(self):
+        self.assertEqual(self.scan(), ("done", 3, 3))
+        rows = [json.loads(row) for row in self.journal.read_text().splitlines()]
+        del rows[0]["exit_code"]
+        self.record(*rows)
+        self.assertIn("2/3 complete", cli.write_summary(self.run_dir))
+
     def test_recomputes_output_from_a_different_solver_setup(self):
         self.interrupt_after_solve()
         self.toml.write_text(self.toml.read_text() + 'maxIterations = "500"\n')
@@ -220,6 +253,61 @@ class Resume(unittest.TestCase):
         self.assertEqual(self.scan(), ("done", 3, 3))
         Path(self.site.sif).write_text("different executable image")
         self.assertEqual(self.scan(), ("done", 3, 6))
+
+    def test_generator_behind_identical_wrapper_invalidates_results_and_pmp(self):
+        binary = self.run_dir / "gen"
+        binary.write_bytes(b"version-1")
+        wrapper = self.run_dir / "wrapper"
+        wrapper.write_text(f'#!/bin/sh\nexec "{binary.as_posix()}" "$@"\n')
+        self.site.generators["current"].update(container=False, program=str(wrapper))
+        problem = inputs.load(self.toml)
+        first = scan.Scan(problem, self.site, self.node, self.run_dir)
+        self.assertEqual(self.scan(), ("done", 3, 3))
+        self.assertEqual(self.scan(), ("done", 3, 3))
+        binary.write_bytes(b"version-2")
+        second = scan.Scan(problem, self.site, self.node, self.run_dir)
+        self.assertEqual(self.scan(), ("done", 3, 6))
+        self.assertEqual(self.calls, [0, 1, 2] * 2)
+        self.assertNotEqual(first.pmp_dir, second.pmp_dir)
+        current = json.loads((self.run_dir / "result.json").read_text())
+        self.assertEqual(current["versions"]["generator_binary_sha256"], hashlib.sha256(b"version-2").hexdigest())
+
+    def test_indirect_wrapper_cannot_certify_a_reusable_generator(self):
+        launcher, wrapper = self.run_dir / "launcher", self.run_dir / "wrapper"
+        other, binary = self.run_dir / "other", self.run_dir / "gen"
+        other.write_bytes(b"other")
+        binary.write_bytes(b"gen")
+        launcher.write_text(f'#!/bin/sh\nexec "{binary}" "$@"\n')
+        self.site.generators["current"].update(container=False, program=str(wrapper))
+        problem = inputs.load(self.toml)
+        for script in (f'exec "{sys.executable}" "{binary}" "$@"',
+                       f'exec /usr/bin/env "{binary}" "$@"', f'exec "{launcher}" "$@"',
+                       f'if [ -x "{binary}" ]; then exec "{binary}" "$@"; fi\nexec "{other}" "$@"'):
+            with self.subTest(script=script):
+                wrapper.write_text("#!/bin/sh\n" + script + "\n")
+                first = scan.Scan(problem, self.site, self.node, self.run_dir)
+                second = scan.Scan(problem, self.site, self.node, self.run_dir)
+                self.assertNotEqual(first.key, second.key)
+                self.assertNotEqual(first.pmp_dir, second.pmp_dir)
+
+    def test_declared_generator_change_invalidates_pending_receipt(self):
+        wrapper, binary = self.run_dir / "wrapper", self.run_dir / "gen"
+        wrapper.write_text('#!/bin/sh\nexec "$PROGRAM" "$@"\n')
+        binary.write_bytes(b"old")
+        self.site.generators["current"].update(container=False, program=str(wrapper), binary=str(binary))
+        self.interrupt_after_solve()
+        binary.write_bytes(b"new")
+        self.assertEqual(self.scan(), ("done", 3, 3))
+        self.assertEqual(self.calls, [0, 0, 1, 2])
+
+    def test_unresolved_host_wrapper_never_reuses_another_invocations_results(self):
+        wrapper = self.run_dir / "wrapper"
+        wrapper.write_text('#!/bin/sh\nexec "$UNKNOWN/gen" "$@"\n')
+        self.site.generators["current"].update(container=False, program=str(wrapper))
+        self.record(optimum(0, "0"))
+        self.assertEqual(self.scan(), ("done", 3, 4))
+        self.assertEqual(self.scan(), ("done", 3, 7))
+        self.assertEqual(self.calls, [0, 1, 2] * 2)
 
     def test_old_per_call_receipt_cannot_identify_a_different_journal_result(self):
         self.interrupt_after_solve()

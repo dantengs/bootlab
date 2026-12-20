@@ -25,10 +25,14 @@ import subprocess
 import sys
 import time
 import tomllib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import bench, benchrun, builtin, execute, inputs, jump, layout, probe, regress, report, scan, sitegen, skydive
+from . import bench, benchrun, builtin, execute, inputs, layout, probe, regress, report, scan, sitegen, skydive, trajectory
+from . import dual_mu_deploy, feasibility, run_identity, search, skydive_journal, solver_io
+from .checkpoint_store import CheckpointStore
+from .solver_modes import dual_program, option_errors, preflight_program
 
 
 def _snapshot_run_toml(problem, paths: dict) -> bytes:
@@ -36,6 +40,9 @@ def _snapshot_run_toml(problem, paths: dict) -> bytes:
     run = problem.run
     changed = {k: v for k, v in paths.items() if run["inputs"][k] != v}
     source = problem.run_toml.read_bytes()
+    if run.get("skydive", {}).get("dual_mu") and tomllib.loads(source.decode("utf-8")) != run:
+        # Record every inferred option. Resume and replay read the immutable choice literally.
+        return sitegen.write_toml({**run, "inputs": {**run["inputs"], **paths}}, {}).encode("utf-8")
     if not changed:
         return source
 
@@ -62,12 +69,15 @@ def _snapshot_run_toml(problem, paths: dict) -> bytes:
     return sitegen.write_toml({**run, "inputs": {**run["inputs"], **paths}}, {}).encode("utf-8")
 
 
-def _new_run_dir(problem, site) -> Path:
+def _new_run_dir(problem, site, *, locks=None) -> Path:
     name = problem.run["name"]
     d = Path(site.runs) / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
     paths = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
     snapshot = _snapshot_run_toml(problem, paths)
     d.mkdir(parents=True)
+    if locks is not None:
+        # Acquire before publishing run.toml, which makes the directory resumable.
+        locks.enter_context(run_lock(d))
     # The run keeps its own copy of the inputs; run.toml there points at them, so a resume reads the copies.
     (d / paths["model"]).write_text(json.dumps(problem.model, indent=1) + "\n")
     base = problem.run_toml.parent
@@ -141,6 +151,7 @@ def make_run(problem, site, node, run_dir: Path, kind: str = "run"):
     execute.check_hard_links(run_dir)
     scratch, shared, notes = execute.choose_scratch(site, node, run_dir)
     node.shared = shared and node.multi
+    execute.prepare_scratch(site, node, run_dir, scratch)
     site = execute.with_binds(site, [scratch, run_dir])     # run_dir: the solver's checkpoint/
     r = (builtin.Skydive if problem.builtin else skydive.Run)(problem, site, node, run_dir, scratch)
     r.scratch_info = {"dir": str(scratch), "shared": shared, "transfer":
@@ -174,18 +185,39 @@ def where(node) -> str:
     return f"{node.host} ({each})"
 
 
-def cmd_run(args):
-    problem = inputs.load(args.run_toml)
+def cmd_check_dual_mu(args):
+    site = execute.load_site(args.site or execute.site_name({}))
+    options = dict(beta=args.beta_proposals, optimized=args.optimized, sparse=args.sparse)
+    key = dual_mu_deploy.site_key(**options)
+    program = getattr(site, key, None)
+    dual_mu_deploy.check(site, program, probe=True, **options)
+    revision, digest = dual_mu_deploy.pin(**options)
+    print(f"{program}\nSDPB {revision}\nSHA256 {digest}\nimage {site.sif}")
+
+
+def cmd_run(args, *, fresh=True):
+    problem = inputs.load(args.run_toml, fresh=fresh)
+    inputs.require_run(problem)
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    preflight_program(problem, site, probe=True)
     node = here(problem, site)
     if node.launcher == "local":
+        if "feasibility" in problem.run:
+            search.check_file(Path(site.runs) / ".local.lock")
         execute.local_lock(Path(site.runs), f"run {args.run_toml}")
-    run_dir = _new_run_dir(problem, site)
-    if node.launcher == "local":
+    with ExitStack() as locks:
+        run_dir = _new_run_dir(problem, site, locks=locks)
+        return _start_run(problem, site, node, run_dir)
+
+
+def _start_run(problem, site, node, run_dir):
+    if node.launcher == "local" and "feasibility" not in problem.run:
         execute.write_driver_pid(run_dir)
     problem = inputs.load(run_dir / "run.toml")
     if "scan" in problem.run:
         return run_scan(problem, site, node, run_dir, "run")
+    if "feasibility" in problem.run:
+        return run_feasibility(problem, site, node, run_dir)
     r = make_run(problem, site, node, run_dir)
     log_lines(r, start_lines(problem, site, r.site, node))
     given = problem.run["skydive"].get("block_timings")
@@ -221,8 +253,8 @@ def resume_call(problem, run_dir, *, node=None, scratch=None, history=None):
             end = json.loads(result.read_text())
         except ValueError:
             end = None
-        if (isinstance(end, dict) and end.get("reason") == "stopped: N undecided at optimal" and
-                (end.get("steps"), end.get("x"), end.get("gap")) == (last["step"], last["x"], last["gap"])):
+        if (isinstance(end, dict) and end.get("status") == "stopped" and
+                (end.get("steps"), end.get("x"), end.get("gap")) == (last["step"], last["x"], last.get("gap"))):
             return history, None
     for endpoint in ((True, False) if full else (False,)):
         completed = skydive.completed_dive(problem, run_dir, history[:-1], logged=last, endpoint=endpoint,
@@ -234,43 +266,90 @@ def resume_call(problem, run_dir, *, node=None, scratch=None, history=None):
 
 def cmd_resume(args):
     run_dir = Path(args.run_dir).resolve()
+    with run_lock(run_dir):
+        return _resume_run(run_dir)
+
+
+def _journal_stamp(run_dir):
+    # Drivers predating the directory lock may still publish a new record or result.
+    stamps = []
+    for name in ("solves.jsonl", "result.json"):
+        try:
+            stat = (run_dir / name).stat()
+        except FileNotFoundError:
+            stamps.append(None)
+        else:
+            stamps.append((stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return stamps
+
+
+def _resume_run(run_dir):
     problem = inputs.load(run_dir / "run.toml")
+    inputs.require_run(problem)
+    run_identity.check_mode(problem, run_dir)
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    if "skydive" in problem.run:
+        run_identity.single_solver(site, run_dir)
+    preflight_program(problem, site, probe=True)
     node = here(problem, site)
     if node.launcher == "local":
         old = run_dir / "driver.pid"
+        if "feasibility" in problem.run:
+            search.check_file(old)
+            search.check_file(Path(site.runs) / ".local.lock")
         if old.exists():
             d = json.loads(old.read_text())
-            if d.get("host") == node.host and d["pgid"] != os.getpgid(0) and execute.group_alive(d["pgid"]):
+            if d.get("host") == node.host and execute.driver_running(run_dir, d):
                 raise SystemExit(f"{run_dir}: its driver (process group {d['pgid']}) still runs: bin/bootlab stop first")
         execute.local_lock(Path(site.runs), f"resume {run_dir}")
+    if "feasibility" in problem.run:
+        return run_feasibility(problem, site, node, run_dir)
+    stamp = _journal_stamp(run_dir)
     history = None if "scan" in problem.run else skydive.read_records(run_dir, problem=problem)
+    if history is not None:
+        run_identity.bind(problem, run_dir, history)
     if node.launcher == "local":
         execute.write_driver_pid(run_dir)
     if history is None:
         return run_scan(problem, site, node, run_dir, "resume")
     r = make_run(problem, site, node, run_dir, "resume")
+    original_length = len(history)
     history, completed = resume_call(problem, run_dir, node=node, scratch=r.scratch, history=history)
+    log_lines(r, start_lines(problem, site, r.site, node))
+    note_image(r)
+    log_run_toml(r, run_dir)
+
+    def check_unchanged():
+        if _journal_stamp(run_dir) != stamp:
+            raise SystemExit(f"{run_dir}: journal or result changed during resume. Check for another driver.")
+
+    check_unchanged()
     last = history[-1] if history else None
     ppn = last.get("procs") if last is not None else None
     if completed:
         prefix = history[:-1] if completed["recorded"] else history
-        _, exact = skydive.resume_checkpoint_record(prefix)
-        if exact and not completed["endpoint"]:
+        if trajectory.transition(prefix).rollback_source and not completed["endpoint"]:
             retry_layout(r.ck, prefix, node, ppn)
-        if completed["endpoint"] != "settled":
-            kept = r.ck / "kept" / str(completed["call"]["record"])
-            if completed["endpoint"] == "kept":
-                if kept.exists():
-                    shutil.rmtree(kept)
-                shutil.copytree(run_dir / "endpoint" / "checkpoint", kept, copy_function=os.link)
-            execute.restore_generation(r.ck, kept)
         if problem.builtin and completed["endpoint"] != "settled":
             logs = run_dir / "steps" / str(completed["call"]["step"])
             bits = completed["layout"]["precision"]
             if not logs.exists():
                 logs = logs.with_name(f"{logs.name}-{bits}bits")
-            r.bound_solver = builtin.solver_options(logs / "sdpb.args.json", bits)
+            archived = run_dir / "endpoint" / "pmp" / "sdpb.args.json"
+            args_file = archived if completed["endpoint"] and archived.is_file() else logs / "sdpb.args.json"
+            r.bound_solver = builtin.solver_options(args_file, builtin.pmp_precision(problem, bits))
+            errors = option_errors(problem.run, generated=r.bound_solver, builtin=True)
+            if errors:
+                raise SystemExit("cannot recover generator settings: " + ", ".join(errors))
+        if completed["endpoint"] != "settled":
+            record = completed["call"]["record"]
+            if completed["endpoint"] in ("kept", "rejected"):
+                kept = r.ck_store.import_kept(record, run_dir / "endpoint" / "checkpoint")
+            else:
+                kept = r.ck_store.record_path(record)
+            r.ck_store.restore(kept)
+            if completed["endpoint"] == "rejected":
+                (run_dir / "endpoint").rename(kept / "previous_endpoint")
         s = completed["state"]
     else:
         hot = place_checkpoint(r, run_dir, ppn, lines=history)
@@ -280,18 +359,61 @@ def cmd_resume(args):
             if last is not None and (r.node.multi or len(last.get("nodes", [last["node"]])) > 1 or
                                      layout.node_type_of(last["node"], site.node_types) != r.node.node_type):
                 s["procs"] = None       # another layout: the processes from the bench again
-    log_lines(r, start_lines(problem, site, r.site, node))
-    note_image(r)
-    log_run_toml(r, run_dir)
     for line in report.problem_items(problem, s["x"], s["n"], r.watch()):
         r.log(line)
     for w in s.get("warnings", []):
         r.warn(w)
-    skydive.read_records(run_dir, repair_tail=True, keep=len(history))
+    check_unchanged()
+    # Only a deliberately retracted optimum warrants removing a complete row.
+    # A new complete append must never be treated as a torn tail.
+    keep = len(history) if len(history) < original_length else None
+    repaired = skydive.read_records(run_dir, repair_tail=True, problem=problem, keep=keep,
+                                    before_truncate=check_unchanged)
+    if repaired != history or _journal_stamp(run_dir)[1] != stamp[1]:
+        raise SystemExit(f"{run_dir}: journal or result changed during recovery")
     (run_dir / "result.json").unlink(missing_ok=True)
     r.sdp_mem = s["pmp2sdp"]           # pmp2sdp's k, measured anew only on another node type (docs/en/interfaces.md 9)
     r.loop(s["x"], s["n"], s["bfgs"], s["boundary_on"], s["procs"], resume=True, completed=completed)
     write_summary(run_dir)
+
+
+@contextmanager
+def run_lock(run_dir, name=".run.lock"):
+    """One driver per directory, including independent Slurm allocations. Never unlink the lock inode."""
+    path = Path(run_dir) / name
+    with search.open_journal(path, "ab", 0o600) as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
+            if isinstance(exc, PermissionError) and os.name != "nt":
+                raise
+            raise SystemExit(f"{run_dir}: another driver already holds the run lock") from None
+        yield
+
+
+def feasibility_lock(run_dir):
+    # Keep excluding older feasibility drivers that only know this name.
+    return run_lock(run_dir, ".feasibility.lock")
+
+
+def run_feasibility(problem, site, node, run_dir: Path):
+    if node.multi:
+        raise SystemExit("feasibility currently supports one node")
+    with feasibility_lock(run_dir):
+        search.check_run_paths(run_dir)
+        if node.launcher == "local":
+            execute.write_driver_pid(run_dir)
+        scratch, _, _ = execute.choose_scratch(site, node, run_dir)
+        execute.prepare_scratch(site, node, run_dir, scratch)
+        feasibility.Run(problem, site, node, run_dir, scratch).run()
+        write_summary(run_dir)
+    return run_dir
 
 
 def run_scan(problem, site, node, run_dir: Path, how: str):
@@ -299,6 +421,7 @@ def run_scan(problem, site, node, run_dir: Path, how: str):
     if node.multi:
         raise SystemExit(f"a scan runs on one node; this job has {len(node.hosts)}")
     scratch, _, notes = execute.choose_scratch(site, node, run_dir)
+    execute.prepare_scratch(site, node, run_dir, scratch)
     site = execute.with_binds(site, [scratch, run_dir])
     s = scan.Scan(problem, site, node, run_dir, scratch)
     s.log(report.header(how, run_dir.name))
@@ -324,33 +447,68 @@ def last_record(run_dir: Path) -> dict | None:
 
 
 def before_kept(ck: Path) -> bool:
-    """A run's checkpoint/ from before kept/ (80f63f6 and earlier): then the run's copy of its last call's
+    """A run's checkpoint/ from before kept/: then the run's copy of its last call's
     generation, saved after the call."""
-    return (ck / "checkpoint.json").exists() and not (ck / "kept").exists()
+    return CheckpointStore(ck).before_kept()
 
 
 def old_layout(run_dir: Path, site) -> dict:
     """The layout of such a checkpoint/: its layout.json, or for one saved before there was one, one node
     with the last record's node and processes."""
-    f = run_dir / "checkpoint" / "layout.json"
-    if f.exists():
-        return {k: v for k, v in json.loads(f.read_text()).items() if k != "generation"}
+    ck = run_dir / "checkpoint"
+    try:
+        saved = CheckpointStore(ck).layout(ck)
+    except FileNotFoundError:
+        pass
+    else:
+        if "generation" in saved and (type(saved["generation"]) is not int
+                                      or saved["generation"] != CheckpointStore(ck).generation()):
+            raise SystemExit(f"resume: inconsistent checkpoint generation in {ck}")
+        _check_record(saved, last_record(run_dir), site)
+        return {k: v for k, v in saved.items() if k != "generation"}
     last = last_record(run_dir)
     return {"nodes": [last["node"]], "node_type": layout.node_type_of(last["node"], site.node_types), "ppn": last["procs"]}
 
 
 def retry_layout(ck: Path, lines: list, node=None, ppn=None) -> dict:
-    """The retry needs its source, also while a low-precision optimum awaits its full solve."""
-    source, _ = jump.origin(lines)
+    """A jump that might still be rejected needs its source, even during a precision change."""
+    source, _ = trajectory.origin(lines)
     if ppn is None:
         ppn = lines[-1].get("procs") or lines[source - 1]["procs"]
-    lay = execute.jump_layout(ck, source, node, ppn)
+    store = CheckpointStore(ck)
+    lay = store.jump_layout(source, node, ppn)
+    _check_record(lay, lines[source - 1], None)
     if lines[-1]["verdict"] == "optimal":
-        optimum = execute.jump_layout(ck, len(lines), node, ppn)
+        optimum = store.jump_layout(len(lines), node, ppn)
+        _check_record(optimum, lines[-1], None)
         if (len(optimum["nodes"]), optimum["node_type"]) != (len(lay["nodes"]), lay["node_type"]):
             raise SystemExit(f"jump retry: MPI layouts differ for source record {source} and optimum record {len(lines)}")
         return optimum
     return lay
+
+
+def _check_record(lay, row, site):
+    host = row.get("node")
+    types = getattr(site, "node_types", None)
+    if (row.get("procs") and row["procs"] != lay["ppn"]
+            or host and row.get("nodes", [host]) != lay["nodes"]
+            or host and types and layout.node_type_of(host, types) != lay["node_type"]
+            or "precision" in row and row["precision"] != lay.get("precision", row["precision"])):
+        raise SystemExit("resume: invalid checkpoint layout, disagrees with the saved solve or site")
+
+
+def _resume_snapshot(store, n, lines, site, default_bits=None):
+    """A broken saved layout is not evidence that the new allocation needs a cold start."""
+    try:
+        kept = store.kept_for(n)
+        if kept is None:
+            return None, None
+        row = lines[int(kept.name) - 1]
+        lay = store.kept_layout(kept, default_bits=row.get("precision", default_bits))
+        _check_record(lay, row, site)
+        return kept, lay
+    except (OSError, KeyError, TypeError, ValueError) as err:
+        raise SystemExit(f"resume: invalid checkpoint in {store.ck}: {err}") from err
 
 
 def resume_layout(run_dir: Path, site, *, lines=None):
@@ -365,40 +523,54 @@ def resume_layout(run_dir: Path, site, *, lines=None):
         return retry_layout(ck, lines)
     if before_kept(ck):
         return old_layout(run_dir, site)
-    kept = execute.kept_for(ck, n)
-    return json.loads((kept / "layout.json").read_text()) if kept else None
+    return _resume_snapshot(CheckpointStore(ck), n, lines, site)[1]
 
 
 def place_checkpoint(r, run_dir: Path, ppn, *, lines=None) -> bool:
     """Restore the checkpoint for a resume with the same layout (nodes, type and processes per node).
     A pending jump retry requires its exact source generation. Returns hot; driver.log says why."""
     ck = r.ck
+    store = r.ck_store if hasattr(r, "ck_store") else CheckpointStore(ck)
+    if store is None:
+        return False
     if lines is None:
         lines = records(run_dir)
-    n, exact = skydive.resume_checkpoint_record(lines)
-    if lines and not exact and before_kept(ck):
-        execute.keep_generation(ck, len(lines), old_layout(run_dir, r.site))
-        r.log(report.item("checkpoint", f"from before kept/: its generation {execute.generation(ck)} "
+    if isinstance(getattr(r, "p", None), inputs.Problem):
+        run_identity.verify(r.p, run_dir, lines)
+    plan = trajectory.transition(lines)
+    n, exact = plan.checkpoint
+    bits = r.p.solver_precision() if hasattr(r, "p") else None
+    if lines and not plan.rollback_source and store.before_kept():
+        store.keep(len(lines), old_layout(run_dir, r.site), default_bits=bits)
+        r.log(report.item("checkpoint", f"from before kept/: its generation {store.generation()} "
                                          f"kept for record {len(lines)}"))
     if exact:
         then = retry_layout(ck, lines, r.node, ppn)
-        kept = ck / "kept" / str(n)
+        kept = store.record_path(n)
     else:
-        kept = execute.kept_for(ck, n) if lines else None
+        # A first landing can resume its own unfinished solve, but still needs the source if it leaves.
+        if plan.rollback_source:
+            retry_layout(ck, lines, r.node, ppn)
+        kept, then = _resume_snapshot(store, n, lines, r.site, bits) if lines else (None, None)
         if kept is None:
             r.log(report.item("checkpoint", "none kept: cold start"))
             shutil.rmtree(ck, ignore_errors=True)
             return False
-        then = json.loads((kept / "layout.json").read_text())
     shape = f"{len(then['nodes'])} x {then['node_type']} x {then['ppn']} processes"
     now = (len(r.node.all_hosts), r.node.node_type, ppn)
     if not exact and (len(then["nodes"]), then["node_type"], then["ppn"]) != now:
+        if plan.rollback_source:
+            raise SystemExit(f"cannot change layout with a pending jump from record {plan.rollback_source}")
         r.log(report.item("checkpoint", f"layout changed: the checkpoint's {shape}, now {len(r.node.all_hosts)} x "
                                         f"{r.node.node_type} x {ppn} processes; the binary checkpoint holds each "
                                         f"rank's local blocks: cold start"))
-        shutil.rmtree(ck, ignore_errors=True)
+        if "rank_bytes" in then:
+            shutil.rmtree(ck)
+        else:
+            # A legacy rank might have lost whole blocks. Keep a fallback outside the new solver directory.
+            ck.rename(ck.with_name(f"{ck.name}.before-cold-{time.time_ns()}"))
         return False
-    g = execute.restore_generation(ck, kept)
+    g = store.restore(kept)
     r.log(report.item("checkpoint", f"generation {g} kept for record {kept.name}, {shape}: hot start"))
     return True
 
@@ -427,18 +599,41 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
     if args.resume:
         run_dir = Path(args.target).resolve()
         problem = inputs.load(run_dir / "run.toml")
+        run_identity.check_mode(problem, run_dir)
     else:
-        problem = inputs.load(args.target)
+        problem = inputs.load(args.target, fresh=what in (None, "bench run"))
+    inputs.require_run(problem)
     if getattr(args, "nodes", None):          # bootlab bench --node: that node, whatever run.toml says
         problem.run["resources"] = {"nodes": args.nodes}
+    resources = problem.run.get("resources", {})
+    if what == "bench run" and (problem.builtin or "feasibility" in problem.run):
+        raise SystemExit("bench requires a scalar Skydive problem")
+    table = "feasibility" in problem.run
+    if table or "scan" in problem.run or what == "bench run":
+        requested = resources.get("nodes", 1)
+        if isinstance(requested, list) and len(requested) != 1:
+            if table:
+                raise SystemExit("feasibility currently supports one node")
+            raise SystemExit("bench runs on one node" if what == "bench run" else "a scan runs on one node")
+        resources = {**resources, "max_nodes": 1}
+    if problem.run.get("skydive", {}).get("sparse_perturbations"):
+        resources = {**resources, "max_nodes": 1}
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    preflight_program(problem, site)
     launcher, why = execute.site_launcher(site)
-    sky = args.resume and "scan" not in problem.run
-    if args.resume and not sky:
+    sky = args.resume and "skydive" in problem.run
+    if table:
+        _, program = feasibility.programs(problem, site, run_dir if args.resume else None)
+    elif args.resume and not sky:
         scan.read_records(run_dir)
-    lines, completed = resume_call(problem, run_dir) if sky else ([], None)
+    lines, completed = [], None
+    if sky:
+        run_identity.single_solver(site, run_dir)
+        lines = skydive.read_records(run_dir, problem=problem)
+        run_identity.verify(problem, run_dir, lines)
+        lines, completed = resume_call(problem, run_dir, history=lines)
     prefix = lines[:-1] if completed and completed["recorded"] else lines
-    _, exact = skydive.resume_checkpoint_record(prefix)
+    exact = bool(trajectory.transition(prefix).rollback_source)
     if exact and not (completed and completed["endpoint"]):
         then = retry_layout(run_dir / "checkpoint", prefix, here(problem, site) if launcher == "local" else None)
     if completed:
@@ -459,8 +654,10 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
         plan = layout.resume_plan(then, site.node_types, mn, snapshot, problem.run.get("resources", {}), exact=exact)
     else:
         benches = {t: bench.load_bench(site.bench_dir, t) for t in site.node_types}
-        plan = layout.choose_nodes(problem.run.get("resources", {}), site.node_types, mn, benches,
-                                   layout.problem_key(problem), snapshot, site.transport)
+        plan = layout.choose_nodes(resources, site.node_types, mn, benches,
+                                   layout.problem_key(problem), snapshot, site.transport,
+                                   program=program if table else layout.solver_program(problem, site),
+                                   precision=problem.solver_precision())
     cmd = sbatch_command(site, plan, what or ("resume" if args.resume else "run"), Path(args.target).resolve(),
                          time_limit)
     for line in plan.reasons:
@@ -482,14 +679,24 @@ def cmd_bench(args):
         return cmd_submit(argparse.Namespace(target=args.target, resume=False, dry=args.dry, systemd=False,
                                              nodes=[args.node] if args.node else None),
                           what="bench run", time_limit=args.time)
-    problem = inputs.load(args.target)
+    if args.dry:
+        raise SystemExit("bench run does not support --dry. Use bench <card> --dry to preview submission.")
+    problem = inputs.load(args.target, fresh=True)
+    inputs.require_run(problem)
+    if problem.builtin or "feasibility" in problem.run:
+        raise SystemExit("bench requires a scalar Skydive problem")
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    preflight_program(problem, site)
     node = here(problem, site)
+    if node.multi:
+        raise SystemExit("bench runs on one node")
     if node.launcher == "local":
         execute.local_lock(Path(site.runs), f"bench {args.target}")
     work = Path(site.runs) / f"bench-{problem.run['name']}-{time.strftime('%Y%m%d-%H%M%S')}"
     work.mkdir(parents=True)
-    scratch, _, notes = execute.choose_scratch(site, node, work)
+    scratch, shared, notes = execute.choose_scratch(site, node, work)
+    node.shared = shared and node.multi
+    execute.prepare_scratch(site, node, work, scratch)
     site = execute.with_binds(site, [scratch, work])
 
     def log(msg):
@@ -518,8 +725,16 @@ def cmd_regress(args):
     steps) in <runs>/regress-input-<time>-<pid>/ (two in the same second apart) and a job of one whole node that runs them and checks them against
     bt r3.8's steps (regress.check); in the job (run), the run and the check; check, a run directory anywhere.
     PASS or FAIL in the job's output and in <run dir>/regress.json; FAIL exits 1."""
+    if getattr(args, "dry", False) and (args.action != "submit" or args.wait):
+        raise SystemExit("regress --dry is only for submission and cannot be combined with --wait")
     if args.action == "check" or args.action == "run":
-        run_dir = Path(args.target) if args.action == "check" else cmd_run(argparse.Namespace(run_toml=args.target))
+        if not args.target:
+            raise SystemExit(f"regress {args.action} needs a target")
+        card = Path(args.target) / "run.toml" if args.action == "check" else Path(args.target)
+        if card.is_file() and "feasibility" in tomllib.loads(card.read_text(encoding="utf-8")):
+            raise SystemExit("regress requires a Skydive problem")
+        run_dir = Path(args.target) if args.action == "check" else cmd_run(argparse.Namespace(run_toml=args.target),
+                                                                          fresh=False)
         ok, lines, report = regress.check(run_dir.resolve())
         print("\n".join(lines))
         (run_dir / "regress.json").write_text(json.dumps(report, indent=1) + "\n")
@@ -595,12 +810,19 @@ def cmd_stop(args):
     host = socket.gethostname().split(".")[0]
     if d["host"] != host:
         raise SystemExit(f"{run_dir}: its driver runs on {d['host']}, this is {host}")
-    if not execute.group_alive(d["pgid"]):
+    if not execute.driver_running(run_dir, d, for_stop=True):
         print(f"{run_dir}: no driver runs (process group {d['pgid']})")
         return
     problem = inputs.load(run_dir / "run.toml")
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
-    ranks = execute.solver_ranks(d["pid"], site.dynamical_sdp)
+    program = site.dynamical_sdp
+    if "feasibility" in problem.run:
+        _, program = feasibility.programs(problem, site, run_dir, for_stop=True)
+    elif problem.builtin and "scan" not in problem.run:
+        program = site.generators[problem.model["generator"]].get("dynamical_sdp", program)
+    ranks = execute.solver_ranks(d["pid"], dual_program(problem, site) or program)
+    if not execute.driver_running(run_dir, d, for_stop=True):
+        return
     if ranks:
         for p in ranks:
             os.kill(p, signal.SIGTERM)
@@ -629,6 +851,12 @@ def write_summary(run_dir: Path, *, echo=False):
         run = tomllib.load(f)
     if "scan" in run:
         return scan.write_summary(run_dir, run)
+    if "feasibility" in run:
+        search.check_file(run_dir / "summary.md")
+        text = feasibility.write_summary(run_dir)
+        if echo:
+            print(text, end="")
+        return text
     lines = records(run_dir)
     result = json.loads((run_dir / "result.json").read_text()) if (run_dir / "result.json").exists() else None
     ending = skydive.ending(result["status"], result["reason"], result.get("n_bound")) if result else "not finished"
@@ -640,7 +868,7 @@ def write_summary(run_dir: Path, *, echo=False):
     if echo:
         if result:
             coords = run["coords"]["names"]
-            watch = report.watched(coords, run["skydive"].get("find_boundary_direction"))
+            watch = report.watched(coords, inputs.boundary_direction(run))
             print("\n".join(report.end_items(result, lines, coords, watch, ending)))
         else:
             print(f"{run_dir.name}: not finished, {len(lines)} records")
@@ -661,11 +889,25 @@ def endpoint_spectrum(run_dir: Path, result, data: dict):
     if not result or result["status"] != "converged":
         return None
     if "endpoint_efm" in result:
+        coords, point, fixed = result["coords"], result["x"], {}
+        marker = run_dir / ".physics.json"
+        if marker.exists():
+            try:
+                fixed = json.loads(marker.read_text())["fixed"]
+                if not isinstance(fixed, dict):
+                    return None
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                return None
         for ref in result["endpoint_efm"]:
             stage, solve = ref["stage"], ref["solve"]
             s = data.get(stage)
-            if (s and (solve["coords"], solve["x"]) == (result["coords"], result["x"])
-                    and s["meta"].get("solve") == solve and s["meta"].get("stage") == stage
+            if not s or s["class"] == "incomplete" or s["meta"].get("solve") != solve:
+                continue
+            n = len(coords)
+            if (len(solve["coords"]) == n + len(fixed)
+                    and (solve["coords"][:n], solve["x"][:n]) == (coords, point)
+                    and dict(zip(solve["coords"][n:], solve["x"][n:])) == fixed
+                    and s["meta"].get("stage") == stage
                     and (s["meta"].get("precision (bits)"), s["gap"]) == (solve["precision"], solve["gap"])):
                 return stage
         return None
@@ -683,7 +925,7 @@ def endpoint_spectrum(run_dir: Path, result, data: dict):
         bits = int((pmp / "precision").read_text())
         stage = f"low-{bits}bits-step{last['step']}"
         s = data.get(stage)
-        if s is None:
+        if s is None or s["class"] == "incomplete":
             return None
         meta = s["meta"]
         o = execute.read_kv(out / "out.txt")
@@ -707,14 +949,17 @@ def efm_summary(run_dir: Path, per_channel: int = 3, *, result=None) -> list:
     out = ["", "EFM (efm/<stage>/spectrum.md has every zero):", ""] + note
     data = {}
     for path in stages:
-        s = json.loads(path.read_text())
         name = path.parent.name
-        data[name] = s
-        solve = s["meta"].get("solve", {})
-        point = ", ".join(f"{c} = {v}" for c, v in zip(solve.get("coords", []), solve.get("x", [])))
-        out.append(f"- {name}: {s['meta'].get('precision (bits)')} bits, gap {short(s['gap'])}, {s['class']}, "
-                   f"{len(s['rows'])} zeros, thresholds agree {s['thresholds_agree']}"
-                   + (f"; {point}" if point else ""))
+        try:
+            s = skydive_journal.read_spectrum(path)
+            solve = s["meta"].get("solve", {})
+            point = ", ".join(f"{c} = {v}" for c, v in zip(solve.get("coords", []), solve.get("x", [])))
+            out.append(f"- {name}: {s['meta'].get('precision (bits)')} bits, gap {short(s['gap'])}, {s['class']}, "
+                       f"{len(s['rows'])} zeros, thresholds agree {s['thresholds_agree']}"
+                       + (f"; {point}" if point else ""))
+            data[name] = s
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            out.append(f"- {name}: unreadable spectrum.json ({error})")
     result_file = run_dir / "result.json"
     if result is None and result_file.exists():
         result = json.loads(result_file.read_text())
@@ -753,12 +998,18 @@ def cmd_efm(args):
     already in the run directory is changed (summary.md included). --z the thresholds (main first; default the
     run's [efm] z), --minima an earlier call's minima.json of the same solve (then the spectrum program, which
     needs a job, is not run)."""
+    if args.action == "run" and args.dry:
+        raise SystemExit("efm run does not support --dry. Use efm submit --dry to preview submission.")
     run_dir = Path(args.run_dir).resolve()
     problem = inputs.load(run_dir / "run.toml")
+    if "feasibility" in problem.run:
+        raise SystemExit("efm requires a Skydive endpoint")
     site = execute.load_site(args.site or execute.site_name(problem.run.get("exec", {})))
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest = Path(args.out).resolve() if args.out else run_dir / "efm" / f"manual-{stamp}"
     if args.action == "submit":
+        if not site.python:
+            raise SystemExit("efm submit requires site.python on the compute node")
         s = site.slurm or {}
         cmd = ["sbatch", "--job-name=bootlab-efm", "--exclusive", "--hint=nomultithread", "--mem=0", "--nodes=1",
                f"--time={args.time}", f"--output={Path(site.runs) / 'slurm-%j.out'}"]
@@ -801,6 +1052,17 @@ def cmd_efm(args):
         efm.check_available()
     except ImportError as e:
         raise SystemExit(f"efm: {e}") from None
+    end = run_dir / "endpoint"
+    at_endpoint = (pmp_dir.resolve(), out_dir.resolve()) == ((end / "pmp").resolve(), (end / "out").resolve())
+    solver = None
+    x = {}
+    if at_endpoint:
+        if "skydive" not in problem.run:
+            raise SystemExit("efm: the retained endpoint requires its original [skydive] run card")
+        x = run_identity.endpoint_point(problem, run_dir, skydive.read_records(run_dir, problem=problem))
+        solver = solver_io.solver_settings(problem, run_dir)
+        if args.continue_to:
+            solver["dualityGapThreshold"] = args.continue_to
     dest.mkdir(parents=True)
     if args.minima:
         shutil.copy(args.minima, dest / "minima.json")
@@ -812,13 +1074,8 @@ def cmd_efm(args):
         node = execute.Node.here(site.node_types, launcher, site.mem_gb)
         node.launcher_why = why
     model_file = run_dir / "model.json"
-    model = json.loads(model_file.read_text()) if model_file.exists() else {}
-    res = json.loads((run_dir / "result.json").read_text()) if (run_dir / "result.json").exists() else None
-    end = run_dir / "endpoint"
-    at_endpoint = (pmp_dir, out_dir) == (end / "pmp", end / "out")
-    x = dict(zip(res["coords"], res["x"])) if at_endpoint and res and res["status"] == "converged" else {}
-    if x:
-        x = problem.full_point(x)
+    model = problem.model if at_endpoint else (
+        json.loads(model_file.read_text()) if model_file.exists() else {})
     o = inputs.efm_options(problem.run)
     z = [v.strip() for v in args.z.split(",")] if args.z else o["z"]
 
@@ -829,18 +1086,27 @@ def cmd_efm(args):
             f.write(line + "\n")
     try:
         if args.continue_to:
+            efm.read_pmp(pmp_dir)  # fail before an expensive solve for unsupported sampling
             log(f"efm by hand: the end point continued to gap {args.continue_to} from endpoint/checkpoint, on {node.host}")
             out_dir = skydive.continue_endpoint(problem, site, node, run_dir, dest / "continue", args.continue_to, log)
         log(f"efm by hand of {out_dir} with {pmp_dir} on {node.host} ({node.cores} workers): the solve's own PMP parts "
             f"and solution, no block table generated again (docs/en/interfaces.md section 20)")
-        efm.run(site, node, pmp_dir, out_dir, dest, model, x, z, o["rank_factor"], stage=f"manual {stamp}", log=log)
-    except execute.StepFailed as e:
+        efm.run(site, node, pmp_dir, out_dir, dest, model, x, z, o["rank_factor"], stage=f"manual {stamp}", log=log,
+                **({"solver": solver} if solver is not None else {}))
+    except (execute.StepFailed, execute.SolverFormatError, OSError, ValueError) as e:
         raise SystemExit(f"efm: {e}") from None
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="bootlab")
     sub = ap.add_subparsers(required=True)
+    p = sub.add_parser("check-dual-mu", help="verify the pinned solver and its flags inside the site image")
+    p.add_argument("--site")
+    kernels = p.add_mutually_exclusive_group()
+    kernels.add_argument("--beta-proposals", action="store_true", help="check the low-mu beta proposal kernel")
+    kernels.add_argument("--optimized", action="store_true", help="check the paired response and block-screen kernel")
+    kernels.add_argument("--sparse", action="store_true", help="check the sparse perturbation kernel")
+    p.set_defaults(fn=cmd_check_dual_mu)
     p = sub.add_parser("run")
     p.add_argument("run_toml")
     p.set_defaults(fn=cmd_run)

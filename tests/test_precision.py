@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from zlib import crc32
 
 from bootlab import precision
 
@@ -55,10 +56,23 @@ def rank_file(values: list, n: int, shape=(2, 3)) -> bytes:
     return out
 
 
+def marked_rank(label: str, bits=785) -> bytes:
+    """A distinguishable one-number Elemental block for the fake MPI solvers."""
+    return rank_file([Fraction(crc32(label.encode()))], precision.limbs(bits), (1, 1))
+
+
 VALUES = [Fraction(1, 3), Fraction(-22, 7), Fraction(0), Fraction(10) ** 40 / 3, -Fraction(1, 10 ** 30), Fraction(5)]
 
 
 class Choice(unittest.TestCase):
+    def test_high_precision_gaps_on_opposite_sides_of_the_ladder_cutoff(self):
+        # For 512 bits the 30-digit cutoff satisfies gap**625 = 10**-30341.
+        # Check the two adjacent decimal inputs with exact integer arithmetic.
+        lower = 2847082159799287126627461042983673512521867375374482585835978
+        for mantissa, bits in ((lower, 768), (lower + 1, 512)):
+            self.assertEqual(mantissa ** 625 >= 10 ** (109 * 625 - 30341), bits == 512)
+            self.assertEqual(precision.choose(785, f"{mantissa}e-109"), bits)
+
     def test_ladder(self):
         """A loss of 95 digits: 384 bits never (20.6 digits at gap 1); 512 bits down to the gap floor 1e-30 (41
         digits); full when no rung below it keeps 30 digits."""
@@ -143,6 +157,18 @@ class Decide(unittest.TestCase):
         d = precision.decide(call(1024, 7, verdict="aborted", gap=None), hist, 1024)
         self.assertEqual(d["precision_state"], "locked")
 
+    def test_confirmation_after_halving_to_one_uses_normal_iteration_budget(self):
+        hist = self.LOW[:-1] + [dict(self.LOW[-1], step=3, jump=8)]
+        hist += [dict(call(512), jump_retry=dict(m=m, step=3, record=3)) for m in (4, 2, 1)]
+        hist.append(call(512, 20, "confirm"))
+        full = call(1024, 20)
+        full.update(precision.decide(full, hist, 1024))
+        self.assertEqual(full["precision_state"], "low")
+        # Both calls were unhealthy. The return was not a reward for healthy full calls.
+        hist.append(full)
+        self.assertEqual(precision.returns(hist, 1024), [])
+        self.assertEqual(precision.decide(call(512, find_minimum=True), hist, 1024)["precision_state"], "confirm")
+
     # a call at 512 failing the check, the call again at full (healthy: high), one more healthy call at full
     UP = [call(512, 3, "confirm", find_minimum=True), call(1024, 3, "high")]
     HIGH = LOW + UP + [call(1024, 3, "high")]
@@ -173,6 +199,16 @@ class Decide(unittest.TestCase):
         hist = self.LOW + self.UP
         self.assertEqual(precision.decide(call(1024, 3), hist, 1024, o)["precision_next"], 512)
         self.assertEqual(precision.decide(call(1024, 3, gap="1e-30"), hist, 1024, o)["precision_next"], 768)
+
+    def test_one_healthy_confirmation_counts_toward_return_limit(self):
+        opts = {"precision_return_after": 1, "precision_return_limit": 1}
+        hist = self.LOW + self.UP[:1]
+        full = call(1024)
+        down = precision.decide(full, hist, 1024, opts)
+        self.assertEqual((down["precision_state"], down["precision_next"]), ("low", 512))
+        hist += [{**full, **down}] + [call(512, 3, "low")] * 5 + self.UP[:1]
+        self.assertEqual(precision.returns(hist, 1280), [4])  # changed full target on resume
+        self.assertEqual(precision.decide(full, hist, 1024, opts)["precision_state"], "locked")
 
     def test_limit_locks(self):
         """Gone back down twice (the limit): locked at the next call at full."""

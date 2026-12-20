@@ -450,7 +450,7 @@
  "generator": [
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build 72bbd47a)",
+   "program": "scalars-3d-exec pmp (build 1)",
    "cores": 256,
    "pieces": 284,
    "wall": 604.8,
@@ -463,7 +463,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 256,
    "pieces": 560,
    "wall": 227.0,
@@ -476,7 +476,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "plans on workers, pieces first, 4 pieces a core, find by place",
    "cores": 256,
    "pieces": 1052,
@@ -490,7 +490,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "as 'all' with 2 pieces a core",
    "cores": 256,
    "pieces": 560,
@@ -504,7 +504,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "as 'all' with GHCRTS=-A32m",
    "cores": 256,
    "pieces": 1052,
@@ -518,14 +518,14 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 256,
    "wall": 224.8,
    "source": "measured on a amd2 node (256 physical cores)"
   },
   {
    "problem": "seven L=27, the centre only",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 256,
    "wall": 156.5,
    "source": "measured on a amd2 node (256 physical cores)"

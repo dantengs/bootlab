@@ -118,6 +118,7 @@ class Request(unittest.TestCase):
                 path.parent.mkdir(parents=True)
                 path.write_text("ordinary")
             run = skydive.Run(problem, site, node, run_dir, scratch)
+            run.model_file.write_text(json.dumps(problem.model))
             with mock.patch.object(execute, "start", side_effect=start) as launch, \
                     mock.patch.object(execute, "job_seconds_left", return_value=3600):
                 step, _, lists = run.make_pmps(1, center, bits)

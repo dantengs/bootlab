@@ -36,6 +36,14 @@ generator = "/opt/bootlab/bin/generator" # in the image
 # generator_wide = "/opt/bootlab/bin/generator-wide"  # default in the image; used only by scalar Skydive below 1e-25
 pmp2sdp = "pmp2sdp_3.0sky"               # in the image
 dynamical_sdp = "dynamical_sdp_RV1B_3.0sky"
+# A dedicated single-mu site can pin an absolute path under binds with
+# dynamical_sdp_sha256 = "<64 lowercase hex digits>" and cards with dual_mu = false.
+# New navigator minimizations use the pinned external binary. See docs/en/interfaces.md.
+# dual_mu_solver = "/shared/kernels/legacy/dynamical_sdp_dual_mu_3.0sky"
+# dual_mu_optimized_solver = "/shared/kernels/optimized/dynamical_sdp_dual_mu_3.0sky"
+# sparse_solver = "/shared/kernels/sparse/dynamical_sdp_sparse_3.0sky"
+# beta_scan_solvers = ["/shared/kernels/optimized/dynamical_sdp_dual_mu_3.0sky"]
+# dual_mu_beta_solver = "/shared/kernels/proposals/dynamical_sdp_dual_mu_3.0sky"
 # runs = "/shared/bootlab/runs"          # run directories (with the solver's checkpoint), Slurm's output;
 #                                        # better in bootlab.toml, so that two installations keep apart
 # The run's large files (PMP, SDP, the generator's block tables): candidates in order,

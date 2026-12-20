@@ -1,0 +1,9 @@
+dualStepSize       = 1;
+primalStepSize     = 1;
+BFGSHessianUpdated = 0;
+NavigatorValue     = 0;
+findMinimumQ       = 0;
+beta               = 1;
+mulogdetX          = 0;
+climbedQ           = 0;
+Solver runtime     = 2;

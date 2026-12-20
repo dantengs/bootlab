@@ -1,0 +1,1 @@
+AutoEqu_Ising_OE.txt

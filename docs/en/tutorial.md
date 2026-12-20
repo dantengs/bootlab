@@ -321,10 +321,12 @@ Rules worth knowing:
   coordinate becomes an extra search coordinate, appended after the model's.
 - `inputs.load` checks everything once and lists all errors together; then the run starts.
 
+This walkthrough uses the [explicit single-μ card](../../examples/ising/run-single-mu.toml) with the standard image. The default `run.toml` selects a separately installed dual-μ solver for eligible searches.
+
 To check the inputs without submitting anything:
 
 ```bash
-bin/bootlab submit --dry examples/ising/run.toml
+bin/bootlab submit --dry examples/ising/run-single-mu.toml
 ```
 
 It loads and checks the inputs, chooses the nodes and prints the `sbatch` command without running it (quoted
@@ -333,7 +335,7 @@ for the shell, so it can be copied and run as it is).
 ## 6. Run
 
 ```bash
-bin/bootlab submit examples/ising/run.toml
+bin/bootlab submit examples/ising/run-single-mu.toml
 ```
 
 `submit` chooses the nodes (one by default; section 8 for several), prints the reasons and the `sbatch`

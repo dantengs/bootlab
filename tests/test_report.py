@@ -15,39 +15,39 @@ sys.path.insert(0, str(ROOT / "src"))
 from bootlab import cli, inputs, report  # noqa: E402
 
 EXAMPLE = ROOT / "examples" / "ising" / "run.toml"
-LONG = "1.7161537669848985925958483546608385259064515583572591851768171146923840087383795976"
+LONG = "1." + "2345678901" * 8  # Synthetic display precision fixture.
 
 
 def record(step, **kw):
-    return {"step": step, "x": [LONG, "0.5", "0.25"], "verdict": "stepped", "navigator": "-1.2822628818796e-30",
-            "gap": "7.702387795101295e-31", "gap_threshold": "1e-30", "ext_step": ["4.7e-12", "-1e-13", "0"],
+    return {"step": step, "x": [LONG, "0.5", "0.25"], "verdict": "stepped", "navigator": "-1.23456789e-30",
+            "gap": "7.654321e-31", "gap_threshold": "1e-30", "ext_step": ["4.7e-12", "-1e-13", "0"],
             "precision": 1024, "jump": 2, "call_iterations": 3, "seconds": {"pmp": 210.7, "sdp": 81.6, "dive": 156.4},
             **kw}
 
 
 class Numbers(unittest.TestCase):
     def test_cut(self):
-        self.assertEqual(report.num("-1.2822628818796e-30", sign=True), "-1.282e-30")
+        self.assertEqual(report.num("-1.23456789e-30", sign=True), "-1.235e-30")
         self.assertEqual(report.num(None), "-")
-        self.assertEqual(report.sig(LONG), "1.71615376698")
+        self.assertEqual(report.sig(LONG), "1.23456789012")
         self.assertEqual(report.sig("0.5194"), "0.5194")
-        self.assertEqual(report.short_numbers(f"gap {LONG}e-23: back"), "gap 1.71615e-23: back")
+        self.assertEqual(report.short_numbers(f"gap {LONG}e-23: back"), "gap 1.23457e-23: back")
         self.assertEqual(report.short_numbers("cos 0.99805635"), "cos 0.99805635")
 
     def test_digits_to_tell(self):
-        self.assertEqual(report.digits_to_tell(["1.716159199", "1.716159199", "1.716159189"]), 10)
+        self.assertEqual(report.digits_to_tell(["1.234567899", "1.234567899", "1.234567889"]), 10)
         self.assertEqual(report.digits_to_tell(["1", "2"]), 6)
         self.assertEqual(report.digits_to_tell(["1", "1" + "." + "0" * 30 + "1"]), 16)
 
 
 class Rows(unittest.TestCase):
     def test_row_and_header_aligned(self):
-        coords = ["deltaV", "deltaS", "deltaT"]
+        coords = ["deltaSig", "deltaEps", "theta"]
         w = report.watched(coords, ["0", "-1", "0"])
         self.assertEqual(w, [1])
         head, row = report.step_header(coords, w), report.step_row(record(108), w, 3)
         self.assertEqual(len(head), len(row))
-        self.assertEqual(row.split()[:9], ["108", "1024", "step", "-1.282e-30", "7.702e-31", "1.00e-30", "3", "2",
+        self.assertEqual(row.split()[:9], ["108", "1024", "step", "-1.235e-30", "7.654e-31", "1.00e-30", "3", "2",
                                            "9.4e-12"])
         self.assertIn("0.5", row)
         self.assertEqual(report.watched(["a", "b", "c", "d"], []), [])        # more than three, no direction
@@ -58,7 +58,7 @@ class Rows(unittest.TestCase):
                       precision_note=f"10 healthy calls; gap {LONG}e-23: back to 512 bits",
                       jump_note="cos 0.99; N changed sign after a step 2 times ahead: no more large steps")
         self.assertEqual(report.events(line), [
-            "precision 1024 -> 512 bits (low): 10 healthy calls; gap 1.71615e-23: back to 512 bits",
+            "precision 1024 -> 512 bits (low): 10 healthy calls; gap 1.23457e-23: back to 512 bits",
             "large steps: N changed sign after a step 2 times ahead: no more large steps"])
         self.assertEqual(report.events(record(3, jump_note="cos 0.99")), [])
 
@@ -99,14 +99,14 @@ class Start(unittest.TestCase):
 
 class Summary(unittest.TestCase):
     def test_summary_md(self):
-        run = {"coords": {"names": ["deltaV", "deltaS", "deltaT"]}, "inputs": {"model": "model.json"},
+        run = {"coords": {"names": ["deltaSig", "deltaEps", "theta"]}, "inputs": {"model": "model.json"},
                "numerics": {"lambda": 11}, "skydive": {"start": [LONG, "0.5", "0.25"],
                                                        "find_boundary_direction": ["0", "-1", "0"]}}
         lines = [record(1), record(2, x=[LONG[:-30] + "1", "0.5", "0.25"],
                                        precision_note="optimal at 512 bits", precision_next=1024)]
         text = "\n".join(report.summary_md("r", run, lines, None, "not finished"))
-        self.assertIn("- boundary direction: -deltaS", text)
-        self.assertIn("| 1 | 1024 | stepped | -1.2823e-30 |", text)
+        self.assertIn("- boundary direction: -deltaEps", text)
+        self.assertIn("| 1 | 1024 | stepped | -1.2346e-30 |", text)
         self.assertIn("- step 2: precision 1024 -> 1024 bits: optimal at 512 bits", text)
         self.assertIn("Time: the run's steps", text)
 
@@ -170,7 +170,7 @@ class Summary(unittest.TestCase):
         self.assertFalse(position["at_result"])
         self.assertEqual(position["last_record"], 2)
         self.assertEqual([move["displacement"] for move in position["moves"]], [["1", "0", "0"]])
-        text = "\n".join(report.position_md(["deltaV", "deltaS", "deltaT"], position))
+        text = "\n".join(report.position_md(["deltaSig", "deltaEps", "theta"], position))
         self.assertIn("The reported point is not the last accepted solve", text)
         self.assertIn("empirical position scales, not coordinate error bounds", text)
 

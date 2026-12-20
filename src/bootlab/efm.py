@@ -66,13 +66,11 @@ RANK_FACTOR = "1e6"
 # 2e-5 (69% within 1%), from 1e-11 up to 1e-3 and worse (from 1e-10 up useless); the dimensions were good to
 # 1e-7 for every d/d'' below 1e-7. A nominal duality gap does not carry over between normalizations: these
 # limits are on d/d'' itself.
-OPE_RELIABLE = mpf("1e-12") if mpf is not None else None     # below: the OPE coefficients reliable
-OPE_DOUBTFUL = mpf("1e-11") if mpf is not None else None     # [OPE_RELIABLE, OPE_DOUBTFUL): doubtful; above: not usable
-DELTA_RELIABLE = mpf("1e-7") if mpf is not None else None    # below: the dimension reliable; above: doubtful
-GAP_FINAL = mpf("1e-30") if mpf is not None else None
-GAP_PROVISIONAL = mpf("1e-21") if mpf is not None else None
-TRUE_RATIO = mpf("1e15") if mpf is not None else None        # a true zero's d/d'' is at most about this times the gap
-SPURIOUS_RATIO = mpf("1e-6") if mpf is not None else None    # a spurious minimum's d/d'' is at least about this
+# Parse at the precision of the *analysis*, never at import-time binary64 precision.
+OPE_RELIABLE, OPE_DOUBTFUL, DELTA_RELIABLE = "1e-12", "1e-11", "1e-7"
+GAP_FINAL, GAP_PROVISIONAL = "1e-30", "1e-21"
+TRUE_RATIO, SPURIOUS_RATIO = "1e15", "1e-6"
+PRIMAL_TOLERANCE, SUPPORT_TOLERANCE = "1e-6", "1e-3"
 HUGE_THRESHOLD = "1e300"        # the spectrum program's own test off: every minimum is listed
 NEWTON_STEPS = 3
 
@@ -85,9 +83,10 @@ def check_available():
 
 # ------------------------------------------------------------------ inputs
 
-def read_out(out_dir: Path) -> dict:
+def read_out(out_dir: Path, solver=None) -> dict:
     """An optimal solve's out.txt fields and y (strings), and its x files."""
     from .execute import StepFailed
+    from . import solver_io
 
     res = {}
     for field in (out_dir / "out.txt").read_text().split(";"):
@@ -97,6 +96,15 @@ def read_out(out_dir: Path) -> dict:
     reason = res.get("terminateReason")
     if reason != "found primal-dual optimal solution":
         raise StepFailed(f"EFM requires a primal-dual optimal solution ({out_dir / 'out.txt'}: {reason!r})")
+    solver = solver or {}
+    try:
+        solver_io.check_residuals(res, reason, solver, required=True)
+    except solver_io.SolverFormatError as exc:
+        raise StepFailed(f"EFM: {exc}") from exc
+    if not solver_io.objective_gap_consistent(res.get("primalObjective"), res.get("dualObjective"),
+                                              res.get("dualityGap"), max_gap_raw=solver.get("dualityGapThreshold"),
+                                              strict_upper=True):
+        raise StepFailed("EFM: missing, inconsistent or excessive objective gap")
     res["y"] = read_column(out_dir / "y.txt")
     xs, j = [], 0
     while (out_dir / f"x_{j}.txt").exists():
@@ -114,12 +122,49 @@ def read_column(path: Path) -> list:
     return lines[2:]
 
 
+def resolve_pmp_parts(pmp_dir: Path) -> list[Path]:
+    """A copied archive owns its parts, even while paths from the old host are reachable."""
+    manifest = pmp_dir / "pmp.nsv"
+    root = pmp_dir / "parts"
+    archived = root.exists() or pmp_dir.parent.name == "endpoint"
+    parts = []
+    for item in manifest.read_text().split("\0"):
+        if not item:
+            continue
+        path = Path(item)
+        if archived and (root.exists() or path.parent.resolve() != pmp_dir.resolve()):
+            names = item.replace("\\", "/").split("/")
+            if "parts" not in names:
+                raise ValueError(f"{manifest}: missing archived parts directory in {item}")
+            tail = names[len(names) - names[::-1].index("parts"):]
+            path = root.joinpath(*tail)
+            if (not tail or ".." in tail or root.is_symlink()
+                    or not path.resolve().is_relative_to(root.resolve())):
+                raise ValueError(f"{manifest}: invalid archived part {item}")
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        parts.append(path)
+    if len({p.resolve() for p in parts}) != len(parts):
+        raise ValueError(f"{manifest}: duplicate PMP part")
+    return parts
+
+
+def local_manifest(pmp_dir: Path, dest: Path, parts) -> Path:
+    """Point the external reader at the same parts the Python analysis validated."""
+    source = pmp_dir / "pmp.nsv"
+    text = "".join(f"{p}\0" for p in parts)
+    if text == source.read_text():
+        return source
+    path = dest / "pmp-local.nsv"
+    path.write_text(text)
+    return path
+
+
 def read_pmp(pmp_dir: Path) -> dict:
     """The parts in pmp.nsv order: the objective, the normalization, and the blocks (part file, index in it)."""
     from .pmp import labels as part_labels
 
-    parts = [Path(p) for p in (pmp_dir / "pmp.nsv").read_text().split("\0") if p]
-    parts = [p if p.exists() else pmp_dir / "parts" / p.name for p in parts]
+    parts = resolve_pmp_parts(pmp_dir)
     label_file = pmp_dir / "labels.json"
     labels = {l["part"]: l for l in (json.loads(label_file.read_text()) if label_file.exists()
                                     else part_labels(pmp_dir / "pmp.nsv"))}
@@ -131,7 +176,10 @@ def read_pmp(pmp_dir: Path) -> dict:
             objective = d["objective"]
         if "normalization" in d:
             normalization = d["normalization"]
-        for i, _ in enumerate(d.get("PositiveMatrixWithPrefactorArray", [])):
+        for i, entry in enumerate(d.get("PositiveMatrixWithPrefactorArray", [])):
+            if "reducedPrefactor" in entry or "DampedRational" not in entry:
+                raise ValueError(f"{p} block {i}: EFM supports DampedRational sampling only. "
+                                 "SDPB 3.1 prefactor or reducedPrefactor sampling is unsupported")
             blocks.append({"file": str(p), "index": i, "label": labels.get(p.name)})
     if objective is None or normalization is None:
         raise ValueError(f"{pmp_dir}: the PMP has no objective or no normalization")
@@ -246,7 +294,8 @@ def lagrange_at(points: list, zeros: list):
 def pseudo_inverse(a):
     U, S, V = mp.svd_r(a)
     top = max(S) if len(S) else 0
-    inv = [1 / s if s > top * mpf(10) ** (10 - mp.dps) else 0 for s in S]
+    cutoff = top * mpf(10) ** min(-1, 10 - mp.dps)
+    inv = [1 / s if s > cutoff else 0 for s in S]
     return V.T * mp.diag(inv) * U.T
 
 
@@ -353,7 +402,7 @@ def analyse_block(job: tuple) -> dict:
                 zeros = [mpf(0)] + zeros
         f = fit(zeros, pts, scaled, rows, pairs, xs_norm, mpf(shared["rank_factor"]), fixed_dual)
         if not fixed and constant:
-            f["err_spectrum"] = mpmath.nstr(xs_norm, 6)
+            f["err_spectrum"] = mpmath.nstr(xs_norm, mp.dps + 5)
         for r in f["roots"]:
             if not fixed and constant:
                 r["trial_x"], r["x"] = r["x"], None
@@ -364,7 +413,7 @@ def analyse_block(job: tuple) -> dict:
                 r["status"] = "incompatible dual slack" if r.get("dual_pairings") else "no positive amplitude"
         results[z] = f
     return {"j": j, "rows": rows, "K": K, "degree": len(d) - 1, "constant": constant,
-            "fixed": fixed, "unlocalized": unlocalized,
+            "fixed": fixed, "unlocalized": unlocalized, "xs_norm": mpmath.nstr(xs_norm, mp.dps + 5),
             "candidates": [(mpmath.nstr(x, 40), mpmath.nstr(r, 6)) for x, r in cands],
             "zero_ratio": mpmath.nstr(zero_ratio, 6) if zero_ratio is not None else None,
             "primal": primal,
@@ -378,12 +427,13 @@ def fit(zeros: list, pts: list, scaled: list, rows: int, pairs: list, xs_norm, r
     """Each zero's symmetric matrix from the scaled primal values (least squares over the Lagrange basis), its
     eigen-components and which of them the data need."""
     if not zeros:
-        return {"x": [], "roots": [], "err_full": mpmath.nstr(xs_norm, 6), "err_spectrum": mpmath.nstr(xs_norm, 6)}
+        norm = mpmath.nstr(xs_norm, mp.dps + 5)
+        return {"x": [], "roots": [], "err_full": norm, "err_spectrum": norm}
     samples = mp.matrix(scaled)
     interp = lagrange_at(pts, zeros)
     coef = samples * pseudo_inverse(interp).T
     err_full = mp.norm(samples - coef * interp.T)
-    noise = max(err_full, mpf(10) ** (20 - mp.dps) * xs_norm)
+    noise = max(err_full, mpf(10) ** min(-1, 20 - mp.dps) * xs_norm)
     retained = mp.matrix(len(pairs), len(zeros))
     if fixed_dual is not None:
         dual, gap = fixed_dual
@@ -418,8 +468,8 @@ def fit(zeros: list, pts: list, scaled: list, rows: int, pairs: list, xs_norm, r
                       "component_status": decisions, "significance": significance, "rank": len(kept)})
         if fixed_dual is not None:
             roots[-1]["dual_pairings"] = pairings
-    return {"x": zeros, "roots": roots, "err_full": mpmath.nstr(err_full, 6),
-            "err_spectrum": mpmath.nstr(mp.norm(samples - retained * interp.T), 6)}
+    return {"x": zeros, "roots": roots, "err_full": mpmath.nstr(err_full, mp.dps + 5),
+            "err_spectrum": mpmath.nstr(mp.norm(samples - retained * interp.T), mp.dps + 5)}
 
 
 # ------------------------------------------------------------------ the whole spectrum
@@ -436,9 +486,9 @@ def shift_of(label: dict, d) -> mpf:
 
 
 def gap_class(gap) -> str:
-    if gap <= GAP_FINAL:
+    if gap <= mpf(GAP_FINAL):
         return "final"
-    if gap <= GAP_PROVISIONAL:
+    if gap <= mpf(GAP_PROVISIONAL):
         return "provisional"
     return "candidates only"
 
@@ -449,8 +499,8 @@ def reliability(ratio) -> tuple:
     if ratio is None:
         return "reliable", "reliable"
     r = abs(ratio)
-    delta = "reliable" if r < DELTA_RELIABLE else "doubtful"
-    ope = "reliable" if r < OPE_RELIABLE else "doubtful" if r < OPE_DOUBTFUL else "not usable"
+    delta = "reliable" if r < mpf(DELTA_RELIABLE) else "doubtful"
+    ope = "reliable" if r < mpf(OPE_RELIABLE) else "doubtful" if r < mpf(OPE_DOUBTFUL) else "not usable"
     return delta, ope
 
 
@@ -458,9 +508,9 @@ def root_class(ratio, gap, x) -> str:
     """real | spurious | uncertain from the determinant ratio against the gap."""
     if ratio is None:
         return "real"
-    if ratio <= TRUE_RATIO * gap:
+    if ratio <= mpf(TRUE_RATIO) * gap:
         return "real"
-    if ratio >= SPURIOUS_RATIO:
+    if ratio >= mpf(SPURIOUS_RATIO):
         return "spurious"
     return "uncertain"
 
@@ -473,7 +523,8 @@ def analyse(pmp_dir: Path, out_dir: Path, candidates: list, workers: int, z=Z_DE
     if out is None:
         out = read_out(out_dir)
     bits = pmp["precision"] or 1024
-    dps = dps or min(200, int(bits * math.log10(2)) - 10)
+    # Guard digits for the fit, independent of the number of significant digits in the SDPB solve.
+    dps = max(30, dps or min(200, int(bits * math.log10(2)) - 10))
     mp.dps = dps
     if len(out["x_files"]) != len(pmp["blocks"]):
         raise ValueError(f"{len(pmp['blocks'])} blocks in the PMP, {len(out['x_files'])} x files")
@@ -503,8 +554,8 @@ def analyse(pmp_dir: Path, out_dir: Path, candidates: list, workers: int, z=Z_DE
     check_other = max(abs(lv - bv) for lv, bv in zip(lhs, b)) / scale
     return {"blocks": res, "pmp": pmp, "out": {k: v for k, v in out.items() if k not in ("y", "x_files")},
             "out_files": [str(out_dir / f) for f in ("out.txt", "y.txt")] + list(map(str, out["x_files"])),
-            "dps": dps, "bits": bits, "primal_check": mpmath.nstr(check, 4),
-            "primal_check_other_sign": mpmath.nstr(check_other, 4)}
+            "dps": dps, "bits": bits, "primal_check": mpmath.nstr(check, dps + 5),
+            "primal_check_other_sign": mpmath.nstr(check_other, dps + 5)}
 
 
 def spectrum_candidates(path: Path, nblocks: int) -> list:
@@ -574,7 +625,7 @@ def tables(result: dict, model: dict, x: dict, z=Z_DEFAULT) -> dict:
                     "delta": mpmath.nstr(shift + xv, 20), "x": r["x"],
                     "ratio": mpmath.nstr(ratio, 4) if ratio is not None else None,
                     "thresholds": [t for t in z if r["x"] in roots[t]],
-                    "class": root_class(ratio, gap, xv) if gap > GAP_FINAL else "real",
+                    "class": root_class(ratio, gap, xv) if gap > mpf(GAP_FINAL) else "real",
                     "flags": flags, "rank": r["rank"],
                     "M": matrix_strings(matrix, 20), "M_c1": matrix_strings(matrix / c1, 20),
                     "lambda": matrix_strings(lam, 20), "lambda_c1": matrix_strings(lam / mp.sqrt(c1), 20),
@@ -591,7 +642,17 @@ def tables(result: dict, model: dict, x: dict, z=Z_DEFAULT) -> dict:
     cls = gap_class(gap)
     if cls == "final" and not same:     # the gap's rule is from runs where the thresholds then agreed
         cls = "provisional (gap small enough, but the thresholds disagree)"
-    return {"gap": result["out"]["dualityGap"], "class": cls, "thresholds_agree": same,
+    issues = []
+    if not any(abs(mpf(result[key])) <= mpf(PRIMAL_TOLERANCE)
+               for key in ("primal_check", "primal_check_other_sign")):
+        issues.append("primal equations fail for both signs")
+    for b in blocks:
+        limit = mpf(SUPPORT_TOLERANCE) * mpf(b["xs_norm"])
+        if not b["fixed"] and not all(mpf(b["fits"][main][k]) <= limit for k in ("err_full", "err_spectrum")):
+            issues.append(f"block {b['j']}: unexplained primal support")
+    if issues:
+        cls = "incomplete"
+    return {"gap": result["out"]["dualityGap"], "class": cls, "thresholds_agree": same, "issues": issues,
             "ratio_decades": dict(sorted(hist.items())), "rows": rows, "rows_by_z": rows_by_z, "fixed": ext,
             "unlocalized": unlocalized, "stress": stress_checks(rows, model, x, d)}
 
@@ -620,13 +681,13 @@ def stress_checks(rows: list, model: dict, x: dict, d) -> list:
 
 
 def run(site, node, pmp_dir: Path, out_dir: Path, dest: Path, model: dict, x: dict, z=Z_DEFAULT,
-        rank_factor=RANK_FACTOR, stage: str = "endpoint", log=print, *, call: dict = None) -> dict:
+        rank_factor=RANK_FACTOR, stage: str = "endpoint", log=print, *, call: dict = None, solver=None) -> dict:
     """The EFM of one solution into dest: the spectrum program for the candidates (the whole node), the analysis
     (a worker per core), spectrum.json and spectrum.md. For an automatic stage, call is the Skydive record,
     original center list, precision and gap supplied by the driver that ran the solve."""
     from . import execute
 
-    out = read_out(out_dir)
+    out = read_out(out_dir, solver)
     dest.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     pmp = read_pmp(pmp_dir)        # the step's own parts (or endpoint/'s copies): nothing is generated again
@@ -643,7 +704,8 @@ def run(site, node, pmp_dir: Path, out_dir: Path, dest: Path, model: dict, x: di
     if cand_file.exists():      # an earlier call's minima of the same solution (dest is the solution's)
         log(f"efm: minima from {cand_file} (kept from an earlier call)")
     else:
-        argv = [getattr(site, "spectrum", None) or "spectrum_3.0sky", "-i", pmp_dir / "pmp.nsv", "--solution",
+        manifest = local_manifest(pmp_dir, dest, pmp["parts"])
+        argv = [getattr(site, "spectrum", None) or "spectrum_3.0sky", "-i", manifest, "--solution",
                 out_dir, "--threshold", HUGE_THRESHOLD, "--precision", bits, "--lambda", 0, "-o", cand_file]
         procs = max(1, min(node.cores, len(pmp["blocks"])))
         code = execute.launch(site, node, argv, procs, 1, node.mem_mb - site.driver_reserve_mb, True,
@@ -684,6 +746,8 @@ def markdown(t: dict, meta: dict, dmax: float = 8.0) -> str:
     lines += [f"- duality gap: {t['gap']} ({t['class']})",
               f"- thresholds agree: {t['thresholds_agree']}",
               f"- d/d'' of every positive minimum, count per decade: {t['ratio_decades']}", ""]
+    if t.get("issues"):
+        lines += ["## Incomplete reconstruction", "", *(f"- {issue}" for issue in t["issues"]), ""]
     if t["stress"]:
         lines += ["## Ward identity at spin 2, Delta = d (C1 normalization)", ""]
         for s in t["stress"]:

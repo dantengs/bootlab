@@ -5,12 +5,15 @@ Everything is checked once, here. A spectrum value may refer to point parameters
 it out exactly at a point and gives bt's spectrum section (docs/en/interfaces.md section 3).
 """
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
 from .numbers import Expr, Num, decimal_text, frac
+from .solver_defaults import solver_defaults
+from .solver_modes import DualMu, option_errors, staged_dual
 
 # simpleboot's HYC block setting (bt Projects.BT.Model.hycPreset): Lambda -> (kept pole order, spins).
 HYC = {
@@ -206,18 +209,213 @@ def _exact(v) -> bool:
         return False
 
 
-def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN) -> list:
+def boundary_direction(run):
+    """The coordinate-ordered direction shared by the solver, state and reports."""
+    direction = run.get("skydive", {}).get("find_boundary_direction")
+    if not direction:
+        direction = run.get("dynamical", {}).get("findBoundaryDirection",
+                                                run.get("solver", {}).get("findBoundaryDirection"))
+    values = direction.split() if isinstance(direction, str) else direction or []
+    if isinstance(values, list):
+        return [decimal_text(frac(v)) if isinstance(v, str) and "/" in v else v for v in values]
+    return values
+
+
+def require_run(problem):
+    """Physics-only cards are valid for inspection but have no executable trajectory."""
+    if not any(k in problem.run for k in ("skydive", "scan", "feasibility")):
+        raise SystemExit("run.toml needs [skydive], [scan] or [feasibility] to execute a run")
+
+
+DEFAULT_FEASIBILITY_SDPB = "3.1.0"
+FEASIBILITY_SDPB = {v: (f"pmp2sdp_{v}", f"sdpb_{v}") for v in (DEFAULT_FEASIBILITY_SDPB, "3.0sky")}
+
+
+def _point_solver_errors(solver, decide):
+    """Only full names of plain SDPB options. Never pass path options, --key=value or abbreviations."""
+    if not isinstance(solver, dict):
+        return ["run.toml [solver] must be a table"]
+    switches = {"findPrimalFeasible", "findDualFeasible", "detectPrimalFeasibleJump", "detectDualFeasibleJump",
+                "noFinalCheckpoint"}
+    integers = {"precision", "procGranularity", "procsPerNode", "maxIterations", "maxRuntime", "checkpointInterval"}
+    decimals = {"dualityGapThreshold", "primalErrorThreshold", "dualErrorThreshold", "initialMatrixScalePrimal",
+                "initialMatrixScaleDual", "feasibleCenteringParameter", "infeasibleCenteringParameter",
+                "stepLengthReduction", "minPrimalStep", "minDualStep", "maxComplementarity"}
+    errors = []
+    for key, value in solver.items():
+        at = f"run.toml [solver] {key}"
+        if key in switches:
+            if not isinstance(value, bool):
+                errors.append(f"{at} must be true or false")
+            elif value and decide == "sign" and key != "noFinalCheckpoint":
+                errors.append(f"{at} conflicts with sign optimization")
+            continue
+        if key == "writeSolution":
+            pattern = r"(?:[xXyYz](?:,[xXyYz])*)?"
+        elif key == "maxSharedMemory":
+            pattern = r"[0-9]+[kKmMgG]?[bB]?"
+        elif key == "verbosity":
+            pattern = r"[0-3]|none|regular|debug|trace"
+        elif key in integers:
+            pattern = r"[+]?[0-9]+"
+        elif key in decimals:
+            pattern = r"[+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+        else:
+            errors.append(f"{at} is not a supported SDPB option or is driver-managed")
+            continue
+        if not isinstance(value, (str, int)) or not re.fullmatch(pattern, str(value)):
+            errors.append(f"{at} has an invalid value {value!r}")
+        elif key in ("maxRuntime", "procGranularity", "procsPerNode") and not int(value):
+            errors.append(f"{at} must be positive")
+    return errors
+
+
+def _sigma_navigator_errors(target):
+    if (target.get("objective") != [{"fixed": "identity"}] or not isinstance(target.get("sigma"), dict)
+            or "normalization" in target):
+        return ["sign currently requires identity objective and Sigma navigator normalization"]
+    sigma = {"coeff": "1", **target["sigma"]}
+    errors = _unknown_keys("sigma", sigma, ["shift", "step", "width", "coeff"])
+    # The generator samples gap + shift + k*step for k = 0 .. floor(width/step).
+    for key in ("shift", "step", "width", "coeff"):
+        positive = key in ("step", "coeff")
+        try:
+            if not isinstance(sigma[key], (str, int)):
+                raise ValueError
+            value = Expr(sigma[key]).value({})
+            if value < 0 or positive and value == 0:
+                raise ValueError
+        except (ValueError, KeyError, ZeroDivisionError):
+            errors.append(f"sigma.{key} must be a {'positive' if positive else 'nonnegative'} exact constant")
+    return errors
+
+
+def is_navigator(model, kind) -> bool:
+    """Recognize the two scalar navigator conventions after applying objective overrides."""
+    if model.get("format") != "bt-model/2":
+        return False
+    target = model.get("objectives", {}).get(kind)
+    if not isinstance(target, dict):
+        return False
+    if kind == "navigator":
+        return not _sigma_navigator_errors(target)
+    if kind != "navigator_gff" or target.get("objective") != [{"fixed": "identity"}] or "sigma" in target:
+        return False
+    # The GFF convention uses the negative sum of exchanged blocks.
+    terms = target.get("normalization")
+    return isinstance(terms, list) and bool(terms) and all(
+        isinstance(term, dict) and term.get("channel") and "spin" in term and "delta" in term
+        and _exact(term.get("coeff")) and frac(term["coeff"]) < 0 for term in terms)
+
+
+def check_feasibility(run, coords, kind, model=None):
+    """Validate the currently executable single-slot point-table subset."""
+    errors = []
+    algorithms = [k for k in ("skydive", "scan", "feasibility", "bisection", "delaunay", "ope", "navigator")
+                  if k in run]
+    if len(algorithms) > 1:
+        errors.append("run.toml: choose only one of " + ", ".join(f"[{k}]" for k in algorithms))
+    if "feasibility" not in run:
+        return errors
+    name = run.get("name")
+    if not isinstance(name, str) or not name.strip() or name in (".", "..") or re.search(r"[/\\:\x00-\x1f]", name):
+        errors.append("run.toml name must be a single directory name")
+    if len(set(coords)) != len(coords):
+        errors.append("run.toml [coords] coordinate names must be unique")
+    table = run["feasibility"]
+    point = run.get("point", {})
+    slots = run.get("slots", {})
+    for name, value in (("feasibility", table), ("point", point), ("slots", slots)):
+        if not isinstance(value, dict):
+            errors.append(f"run.toml [{name}] must be a table")
+    if not all(isinstance(v, dict) for v in (table, point, slots)):
+        return errors
+    errors += _unknown_keys("run.toml [feasibility]", table, ["points", "sdpb_version"])
+    version = table.get("sdpb_version", DEFAULT_FEASIBILITY_SDPB)
+    if not isinstance(version, str) or version not in FEASIBILITY_SDPB:
+        errors.append('run.toml [feasibility] sdpb_version must be "3.1.0" or "3.0sky"')
+    errors += _unknown_keys("run.toml [point]", point, ["decide", "warm_start"])
+    errors += _unknown_keys("run.toml [slots]", slots, ["count"])
+    decide = point.get("decide", "jump")
+    if decide not in ("jump", "sign"):
+        errors.append('run.toml [point] decide must be "jump" or "sign"')
+    elif kind != {"jump": "feasibility", "sign": "navigator"}[decide]:
+        required = {"jump": "feasibility", "sign": "navigator"}[decide]
+        errors.append(f"run.toml [point] decide = {decide!r} requires objective kind "
+                      f"{required!r}")
+    elif model is not None:
+        target = model.get("objectives", {}).get(kind, {})
+        identity = [{"fixed": "identity"}]
+        if decide == "jump" and (target.get("objective") != [] or target.get("normalization") != identity
+                                  or "sigma" in target):
+            errors.append("jump requires an empty objective normalized by the identity")
+        if decide == "sign":
+            errors += _sigma_navigator_errors(target)
+    if point.get("warm_start", "cold") != "cold":
+        errors.append('run.toml [point] warm_start currently supports only "cold"')
+    if type(slots.get("count", 1)) is not int or slots.get("count", 1) != 1:
+        errors.append("run.toml [slots] count currently must be 1")
+    if "files" in run:
+        errors.append("run.toml [files] is not supported by the single-slot point table yet")
+    errors += _point_solver_errors(run.get("solver", {}), decide)
+    points = table.get("points")
+    if not isinstance(points, list) or not points:
+        errors.append("run.toml [feasibility] points must be a nonempty list of coordinate lists")
+    else:
+        for i, values in enumerate(points):
+            if not isinstance(values, list) or len(values) != len(coords):
+                errors.append(f"run.toml [feasibility] points[{i}] needs {len(coords)} coordinates")
+                continue
+            try:
+                if any(isinstance(v, (bool, float)) or not _exact(v) for v in values):
+                    raise ValueError
+                for v in values:
+                    decimal_text(frac(v))
+            except (ValueError, ZeroDivisionError):
+                errors.append(f"run.toml [feasibility] points[{i}] needs exact finite decimals")
+    return errors
+
+
+def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN, builtin=False) -> list:
     """Every number of run.toml that reaches a program keeps the digits written: [skydive]'s numbers are
     strings frac reads or integers, its vectors have one entry per coordinate (hessian_guess and
     find_boundary_direction when given), and [skydive], [solver] and [dynamical] have no TOML float, which
     has already lost the digits written. Booleans and other strings (writeSolution = "x,y") are left as they are."""
-    errors = check_solver_precision(run)
+    errors = check_solver_precision(run) + option_errors(run, builtin=builtin)
+    if len(set(coords)) != len(coords):
+        errors.append("run.toml [coords] coordinate names must be unique")
     for sec in ("skydive", "solver", "dynamical"):
         for k, v in run.get(sec, {}).items():
             if any(isinstance(x, float) for x in (v if isinstance(v, list) else [v])):
                 errors.append(f"run.toml [{sec}] {k} = {v!r} has a TOML float, which has already lost the digits "
                               f"written; put each number in quotes, with all the digits as you wrote them in the file")
     o = run.get("skydive", {})
+    solver = run.get("solver", {})
+    for key in ("dualityGapThreshold", "primalErrorThreshold", "dualErrorThreshold"):
+        if key in solver and (not _exact(solver[key]) or frac(solver[key]) <= 0):
+            errors.append(f"run.toml [solver] {key} must be positive")
+    if "skydive" in run:
+        if "gap_upper_limit" in o and _exact(o["gap_upper_limit"]) and frac(o["gap_upper_limit"]) < 0:
+            errors.append("run.toml [skydive] gap_upper_limit must be nonnegative")
+        for key in ("start", "box_min", "box_max", "gap_upper_limit"):
+            if key not in o:
+                errors.append(f"run.toml [skydive] missing {key}")
+        if type(o.get("max_steps")) is not int or o["max_steps"] < 1:
+            errors.append("run.toml [skydive] max_steps must be a positive integer")
+        native = [s for s in ("solver", "dynamical") if "findBoundaryDirection" in run.get(s, {})]
+        if native:
+            if len(native) > 1 or o.get("find_boundary_direction"):
+                errors.append("give a boundary direction only once in [skydive], [dynamical] or [solver]")
+            direction = run[native[0]]["findBoundaryDirection"]
+            if isinstance(direction, str):
+                direction = direction.split()
+            if not isinstance(direction, list) or len(direction) != len(coords) or not all(
+                    isinstance(x, (str, int)) and _exact(x) for x in direction):
+                errors.append(f"findBoundaryDirection needs {len(coords)} exact numbers in coordinate order")
+        try:
+            boundary_direction(run)
+        except (ValueError, ZeroDivisionError):
+            errors.append("the boundary direction needs finite decimal components")
     for k in SKYDIVE_VECTORS:
         v = o.get(k)
         if v is None or (k in ("hessian_guess", "find_boundary_direction") and v == []):
@@ -336,19 +534,27 @@ def check_efm(run) -> list:
     return errors
 
 
+def skydive_gap_limit(o):
+    """The single-mu cap, if any call can use it, else the fixed dual-mu entry cap."""
+    # Cold recovery in the single-mu tail sets first_call even for a dual start.
+    if o.get("dual_mu") and not o.get("dual_mu_adaptive"):
+        return DualMu.upper
+    return o.get("gap_upper_limit")
+
+
 def check_gap_limit(run) -> list:
     """A gap upper limit at or below the solver's dualityGapThreshold makes dynamical_sdp end its call as
     primal-dual optimal before it computes any step: the run
     would end converged at the point it started from."""
-    from .skydive import solver_defaults   # here, not at the top: skydive imports this module through pmp
     o = run.get("skydive", {})
     if "gap_upper_limit" not in o:      # the physics layer's checks load run.toml files without [skydive]
         return []
-    limit = frac(o["gap_upper_limit"])
+    active = skydive_gap_limit(o)
+    limit = frac(active)
     threshold = run.get("solver", {}).get("dualityGapThreshold",
                                           solver_defaults((run["numerics"]["lambda"] + 1) // 2)["dualityGapThreshold"])
     if 0 < limit <= frac(threshold):
-        return [f"run.toml [skydive] gap_upper_limit {o['gap_upper_limit']} is not above the solver's dualityGapThreshold "
+        return [f"run.toml [skydive] gap_upper_limit {active} is not above the solver's dualityGapThreshold "
                 f"{threshold}: dynamical_sdp would stop as primal-dual optimal before taking a step; set [solver] "
                 f"dualityGapThreshold below it"]
     return []
@@ -417,24 +623,82 @@ def model_coordinates(model: dict) -> list:
     return names
 
 
-def load(run_toml) -> Problem:
+def _reject_float(token):
+    raise SystemExit(f"model: write {token} as an exact decimal string")
+
+
+def skydive_mode_errors(problem):
+    """Sign-based decisions require a navigator, including when the card was edited in Python."""
+    run = problem.run
+    if problem.builtin:
+        return []
+    freeze = run.get("dynamical", {}).get("freezeOnNegative") in (True, "True", "true")
+    if freeze and ("skydive" not in run or boundary_direction(run)):
+        return ["freezeOnNegative requires single-mu navigator minimization"]
+    if "skydive" not in run:
+        return []
+    errors = check_gap_limit(run)
+    o = run["skydive"]
+    if o.get("sparse_perturbations") and (
+            problem.wide_scalar or boundary_direction(run) or not is_navigator(problem.model, problem.objective.get("kind"))):
+        errors.append("sparse_perturbations requires standard scalar navigator minimization")
+    staged = staged_dual(o)
+    if (staged or freeze) and not is_navigator(problem.model, problem.objective.get("kind")):
+        errors.append(f"{'staged dual_mu' if staged else 'freezeOnNegative'} requires a navigator "
+                      "with identity objective and Sigma or GFF normalization")
+    return errors
+
+
+def _default_search(run):
+    """Resolve omitted controls once for a new scalar navigator minimization."""
+    o = run["skydive"]
+    solver, dyn = run.get("solver", {}), run.get("dynamical", {})
+    if "dual_mu" in o:
+        return  # explicit opt-out or existing dual-mu card
+    for key in o:
+        if key.startswith("dual_mu") and key not in ("dual_mu_solver", "dual_mu_profile"):
+            raise SystemExit(f"[skydive] {key} requires an explicit dual_mu setting")
+    if (o.get("find_boundary_direction") or "findBoundaryDirection" in solver or "findBoundaryDirection" in dyn
+            or o.get("mixed_precision") or o.get("large_steps") or o.get("stop_on_negative")
+            or o.get("gap_threshold_tighten") or "freezeOnNegative" in dyn
+            or "finiteDualityGapTarget" in dyn or "maxClimbingSteps" in dyn):
+        return
+    threshold = solver.get("dualityGapThreshold", "1e-15")
+    if not _exact(threshold) or frac(threshold) >= frac("1e-12"):
+        return  # preserve explicit coarse tolerances and let normal validation handle bad input
+    run.setdefault("solver", {}).setdefault("dualityGapThreshold", "1e-15")
+    o.update(dual_mu=True, dual_mu_adaptive=True, dual_mu_stable_centering=True,
+             dual_mu_start_upper="1e-6", dual_mu_low_handoff=True, dual_mu_warm_low=True,
+             dual_mu_seed_max_shift="10", dual_mu_handoff_factor="1", dual_mu_relative_entry=True,
+             gap_threshold_tighten=False)
+
+
+def load(run_toml, *, fresh=False) -> Problem:
+    """Read a literal card for recovery and replay. Request fresh=True for new live searches."""
     run_toml = Path(run_toml).resolve()
     base = run_toml.parent
     with open(run_toml, "rb") as f:
         run = tomllib.load(f)
     inputs = run["inputs"]
-    model = json.loads((base / inputs["model"]).read_text(encoding="utf-8"))
+    exact = dict(parse_float=_reject_float, parse_constant=_reject_float) if "feasibility" in run else {}
+    model = json.loads((base / inputs["model"]).read_text(encoding="utf-8"), **exact)
     with open(base / inputs["spectrum"], "rb") as f:
         spectrum = tomllib.load(f)
     with open(base / inputs["objective"], "rb") as f:
         objective = tomllib.load(f)
     if model.get("format") == "bootlab-builtin/1":
         from . import builtin   # here: builtin imports this module
+        if "feasibility" in run:
+            raise SystemExit("[feasibility] requires a bt-model/2 model; built-in models use [scan]")
         if "fixed" in run.get("coords", {}):
             raise SystemExit("coords.fixed is supported only for bt-model/2 inputs")
         return builtin.load(run_toml, run, model, spectrum, objective)
 
     errors, warnings = [], []
+    if "feasibility" in run:
+        for key in ("solver", "skydive", "dynamical"):
+            if not isinstance(run.get(key, {}), dict):
+                raise SystemExit(f"run.toml [{key}] must be a table")
     if "scan" in run:
         errors.append("run.toml [scan] is for built-in models (bootlab-builtin/1, interfaces section 19); "
                       "a bt-model/2 model runs a Skydive")
@@ -448,7 +712,7 @@ def load(run_toml) -> Problem:
     if kind not in model.get("objectives", {}):
         errors.append(f"objective: kind {kind!r} is not among the model's objectives {sorted(model.get('objectives', {}))}")
     elif "sigma" in objective:
-        if "sigma" not in model["objectives"][kind]:
+        if not isinstance(objective["sigma"], dict) or not isinstance(model["objectives"][kind].get("sigma"), dict):
             errors.append(f"objective: the model's {kind} objective has no Sigma to override")
         else:
             for k, v in objective["sigma"].items():
@@ -459,6 +723,16 @@ def load(run_toml) -> Problem:
 
     n = run["numerics"]
     lam = n["lambda"]
+    if "feasibility" in run:
+        if type(lam) is not int:
+            raise SystemExit("numerics.lambda must be an integer")
+        if "block_precision" in n and (type(n["block_precision"]) is not int or n["block_precision"] < 1):
+            raise SystemExit("numerics.block_precision must be a positive integer")
+        if "spins" in n:
+            spins = n["spins"]
+            if (not isinstance(spins, list) or not spins or any(type(s) is not int or s < 0 for s in spins)
+                    or len(set(spins)) != len(spins)):
+                raise SystemExit("numerics.spins must be a nonempty list of unique nonnegative integers")
     if lam % 2 == 0 or lam < 3:
         errors.append(f"numerics.lambda {lam} must be odd and at least 3")
     if "spins" in n:
@@ -471,6 +745,8 @@ def load(run_toml) -> Problem:
 
     channels = {c["name"]: c["spins"] for c in model["channels"]}
     model_coords = model_coordinates(model)
+    if len(set(model_coords)) != len(model_coords):
+        raise SystemExit("model coordinate names must be unique, including fixed coordinates")
     errs, warns, gap_spins, names = check_spectrum(spectrum, channels, spins)
     errors += errs
     warnings += warns
@@ -494,7 +770,14 @@ def load(run_toml) -> Problem:
     given = run["coords"]["names"]
     if given != coords:
         errors.append(f"run.toml coords.names is {given}; this model and spectrum give {coords}")
+    if fresh and not errors and "skydive" in run and is_navigator(model, kind):
+        _default_search(run)
+        opts = run["skydive"]
+        if (opts.get("dual_mu") and staged_dual(opts) and opts.get("dual_mu_stable_centering")
+                and not opts.get("dual_mu_beta_mode") and "dual_mu_solver" not in opts):
+            opts.setdefault("dual_mu_profile", "optimized")
     errors += check_run_numbers(run, coords, infinitesimal_min=WIDE_INFINITESIMAL_MIN)
+    errors += check_feasibility(run, coords, kind, model)
     bt = run.get("skydive", {}).get("block_timings")
     if bt is not None and not (isinstance(bt, str) and Path(bt).is_absolute() and Path(bt).is_file()):
         errors.append(f"run.toml [skydive] block_timings = {bt!r}: give the absolute path of an existing file (an "
@@ -507,11 +790,17 @@ def load(run_toml) -> Problem:
     if not isinstance(res.get("allow_multinode", False), bool):
         errors.append(f"run.toml [resources] allow_multinode = {res['allow_multinode']!r}: true or false")
     errors += check_efm(run)
+    problem = Problem(run_toml, run, model, spectrum, objective, model_coords, coords, spins, gap_spins, warnings, fixed_coords)
     if not errors:
-        errors += check_gap_limit(run)
+        errors += skydive_mode_errors(problem)
     if errors:
         raise SystemExit("the inputs have errors:\n  " + "\n  ".join(errors))
-    return Problem(run_toml, run, model, spectrum, objective, model_coords, coords, spins, gap_spins, warnings, fixed_coords)
+    for i, x in enumerate(run.get("feasibility", {}).get("points", [])):
+        try:
+            resolve_spectrum(problem, dict(zip(coords, x)))
+        except (ValueError, ZeroDivisionError, SystemExit) as exc:
+            raise SystemExit(f"run.toml [feasibility] points[{i}] invalid spectrum: {exc}") from exc
+    return problem
 
 
 def _values(problem: Problem, point: dict):

@@ -2,6 +2,7 @@
 import unittest
 
 from bootlab import jump
+from bootlab.solver_contract import JumpProfile
 
 
 def rec(at=1, ext=["1e-4", "0", "0"], alpha="0.05", it=3, climbed=False, fm=False, n="-1e-3", **kw):
@@ -26,6 +27,18 @@ class Rules(unittest.TestCase):
         self.assertEqual(jump.decide(rec(ext=["1e-4", "3.3e-5", "0"]), [rec()])["jump"], 1)
         self.assertEqual(jump.decide(rec(climbed=True), [rec()])["jump"], 1)
         self.assertEqual(jump.decide(rec(ext=["2e-4", "0", "0"], alpha="0.1"), [rec()])["jump"], 5)
+
+    def test_direction_is_independent_of_scale(self):
+        # One squared norm can be subnormal while the product is a normal float.
+        u, v = [2.6e-162, 7.8e-163], [1e80, 0.0]
+        for a, b in ((u, v), (v, u)):
+            self.assertAlmostEqual(jump.cosine(a, b), 1 / 1.09 ** 0.5)
+        # The bend is lost if the small component is rounded to zero before normalizing.
+        for scale in ("e-4", "e-323", "e-400"):
+            for slope, expected in (("0", 8), ("0.1", 2), ("0.3", 1)):
+                with self.subTest(scale=scale, slope=slope):
+                    line = rec(ext=["1" + scale, slope + scale, "0"])
+                    self.assertEqual(jump.decide(line, [rec()])["jump"], expected)
 
     def test_after_a_large_step(self):
         before = [rec(at=2, jump=4)]
@@ -111,6 +124,40 @@ class Rules(unittest.TestCase):
     def test_after_jump(self):
         hist = [rec(jump=1), {"verdict": "aborted"}, rec(jump=3), {"verdict": "aborted"}]
         self.assertEqual([jump.after_jump(hist, k) for k in range(5)], [False, False, False, True, True])
+
+
+class ProfileRules(unittest.TestCase):
+    def test_growth_only_for_straight_full_steps(self):
+        profile = JumpProfile(full_step_growth=3, max_jump=7)
+        source = rec(alpha="1", jump=3)
+        for line, expected in ((rec(alpha="0.99"), 7), (rec(alpha="0.9899999999999999999999"), 1),
+                               (rec(alpha="0.1"), 5), (rec(alpha="1", climbed=True), 1),
+                               (rec(alpha="1", ext=["1", "0.1", "0"]), 2)):
+            with self.subTest(line=line):
+                self.assertEqual(jump.decide(line, [source], profile=profile)["jump"], expected)
+        self.assertEqual(jump.decide(rec(alpha="1"), [source])["jump"], 1)
+
+    def test_budget_uses_warm_source_and_actual_retry(self):
+        profile = JumpProfile(use_previous_iterations=True, iterations_per_extra_step=2, full_step_growth=2)
+        source = rec(it=17, jump=4)
+        rejected = rec(at=2, it=50, fm=True, **jump.decide(rec(fm=True), [source], profile=profile))
+        history = [source, rejected, {"verdict": "aborted"}]
+        # Retrying at m = 2 permits 17 + 2 iterations. Neither rejected call sets the baseline.
+        ok = jump.decide(rec(it=19, alpha="1"), history, profile=profile)
+        self.assertEqual((ok["jump"], ok["jump_cooldown"]), (4, 0))
+        over = jump.decide(rec(it=20, alpha="1"), history, profile=profile)
+        self.assertEqual((over["jump"], over["jump_cooldown"]), (1, 2))
+        for prev in (rec(it=17, first_call=True, jump=2), rec(it=None, jump=2), rec(it=1, jump=2)):
+            with self.subTest(prev=prev):
+                self.assertEqual(jump.decide(rec(it=5), [prev], profile=profile)["jump_cooldown"], 0)
+                self.assertEqual(jump.decide(rec(it=6), [prev], profile=profile)["jump_cooldown"], 2)
+
+    def test_invalid_growth_profiles(self):
+        for opts in ({"full_step_growth": 1}, {"full_step_growth": 2.5}, {"full_step_growth": True},
+                     {"full_step_threshold": 0}, {"full_step_threshold": 2}, {"full_step_threshold": float("nan")},
+                     {"use_previous_iterations": 1}):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                JumpProfile(**opts)
 
 
 if __name__ == "__main__":

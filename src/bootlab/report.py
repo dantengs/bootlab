@@ -12,8 +12,9 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import execute, jump
+from . import solver_io, trajectory
 from .numbers import decimal_text, frac
+from .solver_modes import DualMu
 
 X_DIGITS = 12                       # a coordinate's significant digits in the log
 CLOCK = len("11-15 20:41:55 ")      # the line prefix: month-day and time
@@ -24,8 +25,16 @@ PROGRAMS = (("dive", "solver"), ("pmp", "generator"), ("sdp", "pmp2sdp"))
 
 # ------------------------------------------------------------ lines
 
+def describe_call(n, state):
+    ref_name, tighten, phase = (state[k] for k in ("gap_limit_reference", "gap_threshold_tightened", "gap_phase"))
+    return (f"step {n}: gap upper limit {state['gap_upper_limit']} (kappa term: {ref_name}), gap "
+            f"threshold {state['gap_threshold']} ({'tightened with |N|' if tighten else 'not tightened'}), "
+            f"boundary {'on' if state['boundary_direction'] else 'off'}, phase {phase}, "
+            f"{state['precision']} bits")
+
+
 def read_journal(run_dir: Path, repair_tail: bool = False, *, parse_float=float, allow_torn=True,
-                 complete=None, keep=None, terminate_last=True) -> tuple:
+                 complete=None, keep=None, terminate_last=True, before_truncate=None) -> tuple:
     """Read the journal. A final JSON object counts without a newline; keep the bytes of a torn append."""
     path = run_dir / "solves.jsonl"
     try:
@@ -34,9 +43,14 @@ def read_journal(run_dir: Path, repair_tail: bool = False, *, parse_float=float,
         return [], False
     lines = []
     with f:
+        def truncate(offset):
+            if before_truncate:
+                before_truncate()
+            f.truncate(offset)
+
         for number, raw in enumerate(f, 1):
             if repair_tail and keep == len(lines):
-                f.truncate(f.tell() - len(raw))
+                truncate(f.tell() - len(raw))
                 break
             if raw.strip():
                 try:
@@ -47,7 +61,7 @@ def read_journal(run_dir: Path, repair_tail: bool = False, *, parse_float=float,
                     if repair_tail:
                         with path.with_suffix(".jsonl.tail").open("ab") as tail:
                             tail.write(raw + b"\n")
-                        f.truncate(f.tell() - len(raw))
+                        truncate(f.tell() - len(raw))
                     return lines, True
                 if not isinstance(line, dict):
                     raise SystemExit(f"{path}:{number}: expected a JSON object")
@@ -56,7 +70,7 @@ def read_journal(run_dir: Path, repair_tail: bool = False, *, parse_float=float,
                     if any(rest.strip() for rest in f):
                         raise SystemExit(f"{path}:{number}: incomplete physical solve record")
                     if repair_tail:
-                        f.truncate(offset)
+                        truncate(offset)
                     return lines, True
                 lines.append(line)
             if repair_tail and terminate_last and not raw.endswith(b"\n"):
@@ -144,14 +158,14 @@ def watched(coords: list, direction: list) -> list:
 
 
 def direction_text(coords: list, direction: list) -> str:
-    parts = [("-" if Decimal(str(d)) < 0 else "+") + (c if abs(Decimal(str(d))) == 1 else f"{d} {c}")
+    parts = [("-" if Decimal(str(d)) < 0 else "+") + (c if Decimal(str(d)).copy_abs() == 1 else f"{str(d).strip().lstrip('+-')} {c}")
              for c, d in zip(coords, direction or []) if Decimal(str(d)) != 0]
     return " ".join(parts) if parts else "none"
 
 
 def max_dx(line: dict):
     """The largest |m dx_i| proposed by the driver, before the next point is tried."""
-    if not jump.accepted_step(line) or not line.get("ext_step"):
+    if not trajectory.accepted_step(line) or not line.get("ext_step"):
         return None
     return max(abs(Decimal(s)) for s in line["ext_step"]) * line.get("jump", 1)
 
@@ -181,7 +195,7 @@ def step_row(line: dict, watch: list, it=None) -> str:
     return (f"{line['step']:>5} {line.get('precision', ''):>4} {verdict:<7} "
             f"{num(n, sign=True):>11} {num(line.get('gap')):>10} {num(line.get('gap_threshold'), 3):>9} "
             f"{'' if it is None else it:>4} {line.get('jump', '') if stepped else '':>2} "
-            f"{num(max_dx(line), 2) if jump.accepted_step(line) else '':>8}"
+            f"{num(max_dx(line), 2) if trajectory.accepted_step(line) else '':>8}"
             + "".join(f" {sig(line['x'][i]):>{X_DIGITS + 3}}" for i in watch)
             + f" {t('pmp'):>5} {t('sdp'):>5} {t('dive'):>6}")
 
@@ -215,11 +229,18 @@ def problem_items(problem, x: dict, n: int, watch: list) -> list:
         f"tracked (track {c}" + (f", floor {o['gap_upper_limit_track_floor']}" if "gap_upper_limit_track_floor" in o
                                  else "") + ")" if c is not None else
         "0 (first call only)" if o.get("gap_upper_limit_first_only", True) else "the same at every call")
+    if mode := DualMu.configured(o):
+        lead = f"single mu ({limit}) until upper <= {mode.start_upper}, then " if mode.start_upper else ""
+        limit = lead + f"dual mu, fixed limit {mode.upper}, targets {mode.high} and {mode.low}, {mode.settings()['cache']} cache"
+        if mode.adaptive:
+            limit += ", adaptive traces with single-mu finish"
+        if mode.profile != "legacy":
+            limit += f", paired profile {mode.profile}"
     rows = ("rows: " + ", ".join(coords[i] for i in watch) if watch else "rows: max|dx| only")
     return [item("problem", f"{problem.run['inputs']['model']}, Lambda {problem.numerics['lambda']}; "
                             f"{len(coords)} coordinates: {' '.join(coords)}"),
             item("x", f"step {n + 1} at {xs(x[k] for k in coords)}"),
-            item("skydive", f"max {o['max_steps']} steps; boundary direction {direction_text(coords, o.get('find_boundary_direction'))}; "
+            item("skydive", f"max {o['max_steps']} steps; boundary direction {direction_text(coords, inputs.boundary_direction(problem.run))}; "
                             + (f"mixed precision (full {full} bits)" if o.get("mixed_precision") else f"{full} bits")
                             + ("; large steps" if o.get("large_steps") else "")
                             + ("; threshold tightened with |N|" if o.get("gap_threshold_tighten", True) else
@@ -231,7 +252,7 @@ def problem_items(problem, x: dict, n: int, watch: list) -> list:
 
 def accepted_records(lines: list) -> list[int]:
     """One-based journal records of the accepted points, one per step, including the final optimal point."""
-    accepted = {line["step"]: record for record, line in enumerate(lines, 1) if jump.accepted_step(line)}
+    accepted = {line["step"]: record for record, line in enumerate(lines, 1) if trajectory.accepted_step(line)}
     if lines:
         last = lines[-1]
         bits, next_bits = last.get("precision"), last.get("precision_next")
@@ -250,10 +271,10 @@ def end_position(lines: list, end_x: list, run_dir: Path = None) -> dict:
         raw = start.get("ext_step_plus")
         if run_dir is not None and "ext_step_plus" not in start and start.get("find_minimum") is False:
             calls = [line for line in lines if line["step"] == start["step"]]
-            fields = execute.step_stdout_fields(start)
-            if calls[-1] is start and all(execute.step_stdout_fields(line) != fields for line in calls[:-1]):
+            fields = solver_io.step_stdout_fields(start)
+            if calls[-1] is start and all(solver_io.step_stdout_fields(line) != fields for line in calls[:-1]):
                 stdout = run_dir / "steps" / str(start["step"]) / "dynamical_sdp.out"
-                raw = execute.read_ext_step_plus(stdout, len(start["x"]), expected=fields)
+                raw = solver_io.read_ext_step_plus(stdout, len(start["x"]), expected=fields)
         moves.append({"from_record": before, "to_record": after, "from_step": start["step"], "to_step": end["step"],
                       "ext_step_plus": raw,
                       "displacement": [decimal_text(frac(stop) - frac(origin))
@@ -263,16 +284,37 @@ def end_position(lines: list, end_x: list, run_dir: Path = None) -> dict:
     return {"last_record": last, "at_result": at_result, "moves": moves}
 
 
+def _last_solve_reason(result: dict, records: list):
+    return result.get("solver_reason") or (records[-1].get("reason") if records else None)
+
+
+def _unilateral_bounds_text(reason, result: dict, digits: int = None) -> str:
+    n_digits = 4 if digits is None else digits
+    primal = num(result.get("primal"), n_digits)
+    dual = num(result.get("dual"), n_digits)
+    gap = num(result.get("gap"), n_digits)
+    if reason == solver_io.PRIMAL_FEASIBLE:
+        return f"primal feasible only: N <= {primal} (dual {dual} is not a valid lower bound), gap {gap}"
+    if reason == solver_io.DUAL_FEASIBLE:
+        return f"dual feasible only: N >= {dual} (primal {primal} is not a valid upper bound), gap {gap}"
+    if reason is not None and reason != solver_io.PRIMAL_DUAL_OPTIMAL:
+        return f"{reason}: bounds not certified (primal {primal}, dual {dual}), gap {gap}"
+    if digits is None:
+        return f"N in [dual, primal] = [{dual}, {primal}], gap {gap}"
+    return f"N not computed (optimal): N in [dual, primal], primal {primal}, dual {dual}, gap {gap}"
+
+
 def end_items(result: dict, records: list, coords: list, watch: list, ending: str, job_seconds: float = None) -> list:
     """The end block: where, the last solve, the records, the large steps and the time."""
+    if "replay" in result or any("replay" in row for row in records):
+        return ["== Replay only. No physical certification. See solves.jsonl for the recorded calls. =="]
     out = [f"== end: {ending}, after {result['steps']} steps =="]
     show = watch or range(len(coords))
     out.append(item("end point", " ".join(f"{coords[i]} {sig(result['x'][i])}" for i in show)
                     + " (every digit: result.json, summary.md)"))
     if result.get("gap") is not None:
         if result.get("navigator") is None:
-            out.append(item("last solve", f"N in [dual, primal] = [{num(result['dual'])}, {num(result['primal'])}], "
-                                          f"gap {num(result['gap'])}"))
+            out.append(item("last solve", _unilateral_bounds_text(_last_solve_reason(result, records), result)))
         else:
             out.append(item("last solve", f"N {num(result['navigator'], sign=True)}"
                             + (f" (|N| <= {num(result['n_bound'])})" if result.get("n_bound") else "")
@@ -293,7 +335,7 @@ def end_items(result: dict, records: list, coords: list, watch: list, ending: st
         out.append(item("records", f"{len(records)}: " + ", ".join(f"{v} {k}" for k, v in verdicts.items())
                         + ("; " + ", ".join(f"{b} bits {v}" for b, v in sorted(bits.items(), key=lambda kv: kv[0] or 0))
                            + f"; {changes} precision changes" if len(bits) > 1 else "")))
-        m = Counter(l["jump"] for l in records if jump.accepted_step(l) and l.get("jump", 1) > 1)
+        m = Counter(l["jump"] for l in records if trajectory.accepted_step(l) and l.get("jump", 1) > 1)
         if m:
             out.append(item("large steps", ", ".join(f"m = {k}: {v}" for k, v in sorted(m.items()))))
         out.append(item("time", ((f"this job {duration(job_seconds)}; " if job_seconds is not None else "")
@@ -340,18 +382,23 @@ def position_md(coords: list, position: dict) -> list:
 
 def summary_md(name: str, run: dict, lines: list, result: dict, ending: str) -> list:
     """Summary of the accepted trajectory, with events and time from every call."""
+    from . import inputs
+    if (result and "replay" in result) or any("replay" in row for row in lines):
+        return [f"# {name} (replay)", "", "No physical certification. See `solves.jsonl` for the recorded calls."]
     coords = run["coords"]["names"]
     o = run["skydive"]
     out = [f"# {name}", "",
            f"- model: {run['inputs']['model']}, Lambda = {run['numerics']['lambda']}; coordinates {', '.join(coords)}",
            f"- start: {xs(o['start'])} (every digit: run.toml)",
-           f"- boundary direction: {direction_text(coords, o.get('find_boundary_direction'))}",
+           f"- boundary direction: {direction_text(coords, inputs.boundary_direction(run))}",
            f"- result: {ending}"]
     if result and result.get("gap") is not None:
         n = result.get("navigator")
-        out.append(f"- last solve: " + (f"N {num(n, 8, True)}" if n is not None else "N not computed (optimal): N in "
-                                         "[dual, primal]")
-                   + f", primal {num(result['primal'], 8)}, dual {num(result['dual'], 8)}, gap {num(result['gap'], 8)}")
+        if n is not None:
+            out.append(f"- last solve: N {num(n, 8, True)}, primal {num(result['primal'], 8)}, "
+                       f"dual {num(result['dual'], 8)}, gap {num(result['gap'], 8)}")
+        else:
+            out.append(f"- last solve: {_unilateral_bounds_text(_last_solve_reason(result, lines), result, 8)}")
     out.append("")
     if result:
         out += ["| coordinate | end point |", "|---|---|"] + [f"| {c} | {v} |" for c, v in zip(coords, result["x"])] + [""]
@@ -379,7 +426,7 @@ def summary_md(name: str, run: dict, lines: list, result: dict, ending: str) -> 
                *[round(s[k]) if k in s else "" for k in ("pmp", "sdp", "dive")]]
         out.append("| " + " | ".join(map(str, row)) + " |")
     ev = [f"- step {l['step']}: {e}" for l in lines for e in events(l)]
-    first_travel = next((l for l, _ in path if jump.accepted_step(l) and l.get("find_minimum") is False), None)
+    first_travel = next((l for l, _ in path if trajectory.accepted_step(l) and l.get("find_minimum") is False), None)
     if first_travel:
         ev.append(f"- step {first_travel['step']}: findMinimumQ false for the first time "
                   f"(N {num(first_travel['navigator'], sign=True)})")

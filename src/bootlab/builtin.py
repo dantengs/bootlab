@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import execute, inputs, pmp, skydive
 from .numbers import Expr, Num, decimal_text, dumps, frac
+from .solver_modes import DualMu, option_errors
 
 CARD = "bootlab-builtin/1"
 NUMERICS = ["lambda", "order", "num_poles", "max_spin", "block_precision"]
@@ -78,14 +79,15 @@ def check_skydive(run, objective) -> list:
     if objective.get("kind") != "ope_bound":
         errors.append(f"objective: a built-in model's Skydive minimizes the SDP's objective; kind {objective.get('kind')!r} "
                       "has none (use ope_bound)")
-    if o.get("find_boundary_direction"):
+    if o.get("find_boundary_direction") or any("findBoundaryDirection" in run.get(k, {}) for k in ("solver", "dynamical")):
         errors.append("run.toml [skydive] find_boundary_direction: with an ope_bound objective N is the bound, it has "
                       "no boundary at N = 0")
     if o.get("stop_on_negative"):
         errors.append("run.toml [skydive] stop_on_negative: with an ope_bound objective the sign of N is the bound's")
     t = run.get("solver", {}).get("dualityGapThreshold")
-    if t is not None and "gap_upper_limit" in o and inputs._exact(t) and 0 < frac(o["gap_upper_limit"]) <= frac(t):
-        errors.append(f"run.toml [skydive] gap_upper_limit {o['gap_upper_limit']} is not above [solver] "
+    limit = inputs.skydive_gap_limit(o)
+    if t is not None and inputs._exact(t) and inputs._exact(limit) and 0 < frac(limit) <= frac(t):
+        errors.append(f"run.toml [skydive] gap_upper_limit {limit} is not above [solver] "
                       f"dualityGapThreshold {t}: dynamical_sdp would stop as primal-dual optimal before taking a step")
     return errors
 
@@ -135,7 +137,8 @@ def load(run_toml: Path, run: dict, card: dict, spectrum: dict, objective: dict)
     given = run["coords"]["names"]
     if given != coords:
         errors.append(f"run.toml coords.names is {given}; this model, spectrum and objective give {coords}")
-    errors += inputs.check_run_numbers(run, coords)
+    errors += inputs.check_run_numbers(run, coords, builtin=True)
+    errors += inputs.check_efm(run)
     if ("scan" in run) == ("skydive" in run):
         errors.append("run.toml: a built-in model has either [scan] (one solve per point) or [skydive], one of them")
     elif "scan" in run:
@@ -411,12 +414,13 @@ class Skydive(skydive.Run):
     byte the same). Each step takes its points' pmp.nsv from there. pmp_dir is in the scratch: a resume
     on another node or in another job starts without it and the generator builds everything once more."""
 
-    def __init__(self, problem, site, node, run_dir: Path, scratch: Path = None):
-        super().__init__(problem, site, node, run_dir, scratch)
+    def __init__(self, problem, site, node, run_dir: Path, scratch: Path = None, **backend_options):
+        super().__init__(problem, site, node, run_dir, scratch, **backend_options)
         self.pmp_dir = self.scratch / "pmp"
         self.gen = site.generators[problem.model["generator"]]
         self.pmp2sdp = self.gen["pmp2sdp"]
-        self.dynamical_sdp = self.gen.get("dynamical_sdp", site.dynamical_sdp)
+        if not self.opts.get("dual_mu"):
+            self.dynamical_sdp = self.gen.get("dynamical_sdp", site.dynamical_sdp)
         self.bound_solver = None    # the bound's options: the same at every point (make_pmps checks)
         self.ahead = None           # (step, x, bits, its PMPs or the generator's failure), made by threshold_setting
 
@@ -438,6 +442,16 @@ class Skydive(skydive.Run):
         args = pmp_dir / "c" / "sdpb.args.json"
         shutil.copy(args, logs / "sdpb.args.json")
         opts = solver_options(args, pmp_bits)
+        threshold = self.p.run.get("solver", {}).get("dualityGapThreshold", opts.get("dualityGapThreshold"))
+        if threshold is None or not inputs._exact(threshold) or frac(threshold) <= 0:
+            raise execute.StepFailed("generator: missing or invalid dualityGapThreshold")
+        mode = DualMu.configured(self.opts)
+        if mode and self.bound_solver is None:
+            errors = option_errors(self.p.run, generated=opts)
+            if errors:
+                raise execute.StepFailed("generator: " + ", ".join(errors))
+        if 0 < frac(inputs.skydive_gap_limit(self.opts)) <= frac(threshold):
+            raise execute.StepFailed(f"gap_upper_limit must exceed the active dualityGapThreshold {threshold}")
         same = {**opts, "precision": None} == {**(self.bound_solver or opts), "precision": None}
         if not same:            # the bound's options but the precision are the same at every point and step
             raise execute.StepFailed(f"generator: the bound's solver options at step {n} are not those of the "
@@ -462,9 +476,6 @@ class Skydive(skydive.Run):
         if isinstance(made, execute.StepFailed):
             return skydive.GAP_FLOOR
         return {**self.bound_solver, **self.p.run.get("solver", {})}["dualityGapThreshold"]
-
-    def optimal(self, dive, boundary: bool) -> tuple:
-        return "converged", "optimum"
 
     def versions(self) -> dict:
         """The image's sha256, and the generator's: in the image (container = true), or its own sha256 on the host."""

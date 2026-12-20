@@ -404,6 +404,13 @@ class SkydiveStep(unittest.TestCase):
         self.assertEqual(seen["dynamical"]["externalParamInfinitestimal"], "1e-20")
         self.assertEqual((self.dir / "steps" / "1" / "sdpb.args.json").read_text(), json.dumps(BOUND_ARGS))
 
+    def test_generated_gap_threshold_checked_before_conversion(self):
+        from bootlab import execute
+        args = list(BOUND_ARGS)
+        args[args.index("--dualityGapThreshold") + 1] = "0.2"
+        with self.assertRaisesRegex(execute.StepFailed, "gap_upper_limit"):
+            self.step(args=args)
+
     def test_parts_kept_between_steps(self):
         """At the same precision the scheduler reuses parts that are independent of x. At another precision the
         same point needs fresh parts and block tables."""

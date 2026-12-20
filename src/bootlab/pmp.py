@@ -41,20 +41,22 @@ def model_section(problem: Problem, model_file: Path, bits=None) -> dict:
     return out
 
 
-def write_request(problem: Problem, model_file: Path, points: dict, out: Path, blocks: Path, cores: int,
-                  bits=None) -> Path:
+def request_data(problem: Problem, model_file: Path, points: dict, bits=None) -> dict:
     """points: name -> {coordinate: decimal string}, in problem.coords; bits: the call's precision (model_section)."""
-    req = {
+    return {
         "model": model_section(problem, model_file, bits),
         "objective": problem.objective["kind"],
         "points": [{"name": name,
                     "coords": [Num(problem.fixed_coords[c] if c in problem.fixed_coords else p[c]) for c in problem.model_coords],
                     "spectrum": resolve_spectrum(problem, p)}
                    for name, p in points.items()],
-        "out": str(out),
-        "blocks": str(blocks),
-        "cores": cores,
     }
+
+
+def write_request(problem: Problem, model_file: Path, points: dict, out: Path, blocks: Path, cores: int,
+                  bits=None) -> Path:
+    req = request_data(problem, model_file, points, bits)
+    req.update(out=str(out), blocks=str(blocks), cores=cores)
     out.mkdir(parents=True, exist_ok=True)
     path = out / "request.json"
     path.write_text(dumps(req) + "\n")

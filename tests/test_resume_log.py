@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from bootlab import benchrun, cli, execute, inputs, skydive  # noqa: E402
+from test_precision import marked_rank
 
 EXAMPLE = ROOT / "examples" / "ising"
 STEPS = json.loads((ROOT / "tests" / "reference" / "ising-l11" / "bt-steps.json").read_text())["steps"]
@@ -50,11 +51,11 @@ class ResumeLog(unittest.TestCase):
         sdir = r.scratch / f"step_{n}"
         sdir.mkdir(parents=True)  # the interrupted call's directory must have been cleared
         g = execute.generation(r.ck) if (r.ck / "checkpoint.json").exists() else 0
-        rank = (r.ck / f"checkpoint_{g}_0").read_text() if g else None
+        rank = (r.ck / f"checkpoint_{g}_0").read_bytes() if g else None
         self.calls.append((n, x, state, procs, g, rank))
         r.ck.mkdir(exist_ok=True)
         (r.ck / "checkpoint.json").write_text(json.dumps({"current": g + 1, "backup": g}))
-        (r.ck / f"checkpoint_{g + 1}_0").write_text(f"step {n} at {x}")
+        (r.ck / f"checkpoint_{g + 1}_0").write_bytes(marked_rank(f"step {n} at {x}", state["precision"]))
         (r.ck / "block_timings").write_text("1\n")
         r.keep_generation(1, state["precision"])
         dive = execute.Dive("stepped", **{k: v for k, v in STEPS[n - 1].items() if k not in ("step", "x")})
@@ -119,6 +120,66 @@ class ResumeLog(unittest.TestCase):
                 self.assertEqual(log.read_bytes(), full_log)
                 self.assertEqual(execute.kept_for(ck, 2).name, "2")
 
+    def test_resume_never_truncates_a_concurrent_legacy_append(self):
+        d = self.run_dir("concurrent")
+        self.loop(d)
+        journal, result = d / "solves.jsonl", d / "result.json"
+        first, second = journal.read_bytes().splitlines(keepends=True)
+        journal.write_bytes(first)
+        saved = result.read_bytes()
+        kept = d / "checkpoint" / "kept" / "2"
+        self.assertTrue(kept.is_dir())
+
+        def older_driver_commits(*args):
+            with journal.open("ab") as f:
+                f.write(second)
+            self.assertEqual(len(skydive.read_records(d, problem=inputs.load(d / "run.toml"))), 2)
+
+        with mock.patch.object(cli, "log_run_toml", side_effect=older_driver_commits), \
+                mock.patch.object(skydive.Run, "loop", side_effect=AssertionError("stale resume")):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.invoke("resume", d)
+        self.assertEqual(journal.read_bytes(), first + second)
+        self.assertEqual(result.read_bytes(), saved)
+        self.assertTrue(kept.is_dir())
+
+    def test_resume_detects_append_in_the_final_repair_read(self):
+        d = self.run_dir("late")
+        self.loop(d)
+        journal = d / "solves.jsonl"
+        first, second = journal.read_bytes().splitlines(keepends=True)
+        journal.write_bytes(first)
+        read = skydive.read_records
+
+        def interleave(*args, **kwargs):
+            if kwargs.get("repair_tail"):
+                with journal.open("ab") as stream:
+                    stream.write(second)
+            return read(*args, **kwargs)
+
+        with mock.patch.object(skydive, "read_records", side_effect=interleave), \
+                mock.patch.object(skydive.Run, "loop", side_effect=AssertionError("stale resume")):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.invoke("resume", d)
+        self.assertEqual(journal.read_bytes(), first + second)
+        self.assertTrue((d / "result.json").is_file())
+
+    def test_stale_history_stops_before_checkpoint_placement(self):
+        d = self.run_dir("overlap")
+        self.loop(d)
+        original = cli.resume_call
+
+        def publish_result(*args, **kwargs):
+            pending = original(*args, **kwargs)
+            with (d / "result.json").open("a") as f:
+                f.write("\n")
+            return pending
+
+        with mock.patch.object(cli, "resume_call", side_effect=publish_result), \
+                mock.patch.object(cli, "place_checkpoint", side_effect=AssertionError("stale checkpoint")):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.invoke("resume", d)
+
     def test_bad_complete_line_fails(self):
         d = self.run_dir("bad-log")
         log = d / "solves.jsonl"
@@ -136,6 +197,30 @@ class ResumeLog(unittest.TestCase):
                     self.assertEqual(log.read_bytes(), raw)
         self.assertEqual(self.calls, [])
 
+    def test_broken_checkpoint_never_becomes_a_cold_start(self):
+        d = self.run_dir("layout")
+        self.loop(d)
+        ck = d / "checkpoint"
+        layout = ck / "kept/2/layout.json"
+        saved = json.loads(layout.read_text())
+        rank = ck / "kept/2/checkpoint_2_0"
+
+        def snapshot():
+            return {p: p.read_bytes() for p in ck.rglob("*") if p.is_file()} | {
+                f: f.read_bytes() for f in (d / "solves.jsonl", d / "result.json")}
+
+        for change in ({"nodes": []}, {"nodes": "x"}, {"node_type": "damaged"}, {"ppn": True}, {"precision": 384},
+                       {"generation": 3}, {"rank_bytes": []}, {}):
+            with self.subTest(change=change):
+                layout.write_text(json.dumps({**saved, **change}))
+                if not change:
+                    rank.write_bytes(rank.read_bytes()[:-4])
+                before = snapshot()
+                for action in (lambda: self.submit_dry(d), lambda: self.invoke("resume", d)):
+                    with self.assertRaisesRegex(SystemExit, "invalid checkpoint"):
+                        action()
+                    self.assertEqual(snapshot(), before)
+
     def test_local_dry_does_not_write(self):
         d = self.run_dir("local")
         log = d / "solves.jsonl"
@@ -147,6 +232,7 @@ class ResumeLog(unittest.TestCase):
     def use_solver_outputs(self):
         self.solved = []
         self.reason = None
+        self.objectives = ("-1e-9", "-2e-9", "1e-9")
 
         def make_pmps(r, n, x, bits):
             sdir, logs = r.work / f"step_{n}", r.dir / "steps" / str(n)
@@ -163,13 +249,14 @@ class ResumeLog(unittest.TestCase):
             self.solved.append((n, g, state["total_iterations"]))
             ck.mkdir(exist_ok=True)
             (ck / "checkpoint.json").write_text(json.dumps({"current": g + 1, "backup": g}))
-            (ck / f"checkpoint_{g + 1}_0").write_text(f"step {n}")
+            (ck / f"checkpoint_{g + 1}_0").write_bytes(marked_rank(f"step {n}", int(solver["precision"])))
             (ck / "block_timings").write_text("1\n")
             ref = STEPS[min(n, len(STEPS)) - 1]
             reason = self.reason or ref["reason"]
             out.mkdir()
-            (out / "out.txt").write_text(f"terminateReason = {reason}\nprimalObjective = -1e-9\n"
-                                        "dualObjective = -2e-9\ndualityGap = 1e-9\n")
+            fields = zip(("primalObjective", "dualObjective", "dualityGap"), self.objectives)
+            (out / "out.txt").write_text(f"terminateReason = {reason}\nprimalError = 1e-40\ndualError = 1e-40\n" +
+                                        "".join(f"{key} = {v}\n" for key, v in fields if v is not None))
             (out / "skydiving_out.txt").write_text(f"NavigatorValue = {ref['navigator']}\n"
                                                   f"dualStepSize = {ref['alpha_d']}\n")
             for filename, values, cols in (("externalParamStep.txt", ref["ext_step"], 1),
@@ -276,6 +363,91 @@ class ResumeLog(unittest.TestCase):
                 self.invoke("resume", d)
                 self.assertEqual(self.solved, [(1, 0, 0), (2, 1, STEPS[0]["iterations"])])
 
+    def boundary_card(self):
+        self.use_solver_outputs()
+        card = self.run_dir("boundary") / "run.toml"
+        text = card.read_text().replace("find_boundary_direction    = []", 'find_boundary_direction = ["0", "1", "0"]')
+        card.write_text(text
+                        .replace("find_boundary_when_allowed = true", "find_boundary_when_allowed = false")
+                        + "\n[efm]\nlow = false\nhigh = false\n")
+        self.reason = "found primal-dual optimal solution"
+        self.objectives = ("0.001", "-0.001", "0.002")
+        return card
+
+    def test_rejected_boundary_recovers_record_then_retries_hot(self):
+        card = self.boundary_card()
+        # Interrupt after the record is committed but before the terminal decision.
+        with mock.patch.object(skydive.Run, "show", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.invoke("run", card)
+        run, = Path(self.site.runs).iterdir()
+        ck = run / "checkpoint"
+        receipt = json.loads((ck / "kept" / "1" / "solve.json").read_text())
+        Path(receipt["pmp"]).unlink()  # An uncertified point needs no endpoint PMP.
+        self.check_boundary_resume(run)
+
+    def test_resume_retracts_an_old_over_gap_endpoint(self):
+        card = self.boundary_card()
+        with mock.patch.object(skydive.Run, "optimal", return_value=("converged", "boundary")):
+            self.invoke("run", card)
+        run, = Path(self.site.runs).iterdir()
+        self.assertTrue((run / "endpoint" / "checkpoint" / "checkpoint_1_0").is_file())
+        self.assertFalse((run / "checkpoint").exists())
+        self.check_boundary_resume(run)
+
+    def check_boundary_resume(self, run):
+        ck = run / "checkpoint"
+        log = (run / "solves.jsonl").read_bytes()
+        self.invoke("resume", run)
+        result = json.loads((run / "result.json").read_text())
+        self.assertEqual((result["status"], result["gap"]), ("stopped", "0.002"))
+        self.assertIsNone(result["navigator"])
+        self.assertNotIn("n_bound", result)
+        self.assertFalse((run / "endpoint").exists())
+        self.assertEqual((run / "solves.jsonl").read_bytes(), log)
+        self.assertEqual(self.solved, [(1, 0, 0)])
+        self.assertEqual((ck / "checkpoint_1_0").read_bytes(), marked_rank("step 1"))
+
+        self.check_hot_boundary_certification(run, result["x"])
+
+    def check_hot_boundary_certification(self, run, point):
+        self.objectives = ("1e-9", "-1e-9", "2e-9")
+        self.invoke("resume", run)
+        self.assertEqual(self.solved[-1], (1, 1, STEPS[0]["iterations"]))
+        self.assertEqual([r["x"] for r in cli.records(run)], [point, point])
+        certified = json.loads((run / "result.json").read_text())
+        self.assertEqual((certified["reason"], certified["n_bound"]), ("boundary", "2e-9"))
+        self.assertTrue((run / "endpoint" / "out" / "out.txt").is_file())
+        self.assertFalse((run / "checkpoint").exists())
+
+    def test_missing_boundary_gap_resumes_from_the_rejected_solve(self):
+        card = self.boundary_card()
+        self.objectives = ("0.001", "-0.001", None)
+        self.invoke("run", card)
+        run, = Path(self.site.runs).iterdir()
+        result = json.loads((run / "result.json").read_text())
+        self.assertEqual((result["status"], result["gap"]), ("stopped", None))
+        self.assertFalse((run / "endpoint").exists())
+        self.assertEqual(execute.generation(run / "checkpoint"), 1)
+        self.check_hot_boundary_certification(run, result["x"])
+
+    def test_resume_recognizes_a_certificate_with_only_the_proven_objective(self):
+        self.use_solver_outputs()
+        for side, objectives, expected in (("primal", ("-0.5", None, "0.25"), "allowed"),
+                                           ("dual", (None, "0.25", "0.25"), "excluded")):
+            with self.subTest(side=side):
+                run = self.run_dir(side)
+                self.solved.clear()
+                self.reason = f"found {side} feasible solution"
+                self.objectives = objectives
+                self.loop(run)
+                log = (run / "solves.jsonl").read_bytes()
+                self.invoke("resume", run)
+                result = json.loads((run / "result.json").read_text())
+                self.assertEqual((result["reason"], result["primal"], result["dual"]), (expected, *objectives[:2]))
+                self.assertEqual(self.solved, [(1, 0, 0)])
+                self.assertEqual((run / "solves.jsonl").read_bytes(), log)
+                self.assertTrue((run / "endpoint" / "out" / "out.txt").is_file())
+
     def test_recover_an_optimal_solve_and_finish(self):
         self.use_solver_outputs()
         d = self.run_dir("optimal")
@@ -318,6 +490,8 @@ class ResumeLog(unittest.TestCase):
                 kept.mkdir()
                 (kept / "checkpoint.json").write_text('{"current":1,"backup":0}\n')
                 before = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
+                # Even a rejected resume leaves the shared, empty lock inode in place.
+                before[run / ".run.lock"] = b""
                 for command in (("resume",), ("submit", "--resume", "--dry")):
                     with self.assertRaisesRegex(SystemExit, "lack generator provenance.*start a new run"):
                         self.invoke(*command, run)
@@ -349,6 +523,8 @@ class ResumeLog(unittest.TestCase):
 
     def test_wide_without_a_wrapper_fails_run_resume_and_bench(self):
         config = self.run_dir("input", "1e-40") / "run.toml"
+        # Test the missing wide generator on the original single-mu site.
+        config.write_text(config.read_text().replace("[skydive]", "[skydive]\ndual_mu = false"))
         missing = SimpleNamespace(poll=lambda: 127, wait=lambda: 127)
         with mock.patch.object(skydive.Run, "step", STEP), \
                 mock.patch.object(execute, "start", return_value=missing) as start, \
@@ -374,7 +550,8 @@ class ResumeLog(unittest.TestCase):
     def test_recorded_optimum_and_retained_endpoint(self):
         self.use_solver_outputs()
         self.reason = "found primal-dual optimal solution"
-        for cut in ("record", "endpoint", "finish", "missing-x", "missing-y", "short-pmp", "other-pmp", "no-receipt", "short-result"):
+        for cut in ("record", "endpoint", "finish", "missing-x", "missing-y", "short-pmp", "other-pmp",
+                    "no-receipt", "short-result", "bad-residual"):
             with self.subTest(cut=cut):
                 d = self.run_dir(cut)
                 with (d / "run.toml").open("a") as f:
@@ -389,6 +566,9 @@ class ResumeLog(unittest.TestCase):
                 step = Path(self.site.scratch) / d.name / "step_1"
                 if cut.startswith("missing-"):
                     (step / "out" / ("x_0.txt" if cut == "missing-x" else "y.txt")).unlink()
+                if cut == "bad-residual":
+                    path = step / "out" / "out.txt"
+                    path.write_text(path.read_text().replace("primalError = 1e-40", "primalError = 5"))
                 if cut == "short-pmp":
                     next(step.glob("*.json")).write_bytes(b"{")
                 if cut == "other-pmp":
@@ -405,7 +585,7 @@ class ResumeLog(unittest.TestCase):
                 self.invoke("resume", d)
                 self.assertEqual(len(cli.records(d)), 1)
                 self.assertEqual(json.loads((d / "result.json").read_text())["status"], "converged")
-                if cut in ("missing-x", "missing-y", "short-pmp", "other-pmp", "no-receipt"):
+                if cut in ("missing-x", "missing-y", "short-pmp", "other-pmp", "no-receipt", "bad-residual"):
                     self.assertEqual(self.solved, [(1, 0, 0)])
                 else:
                     self.assertEqual(self.solved, [])
@@ -414,18 +594,47 @@ class ResumeLog(unittest.TestCase):
     def test_finish_keeps_only_the_registered_spectra(self):
         self.use_solver_outputs()
         self.reason = "found primal-dual optimal solution"
-        refs = [{"stage": "high-1024bits", "solve": {"x": STEPS[0]["x"], "precision": 1024}}]
+        refs = [{"stage": "high-1024bits", "solve": {"coords": ["deltaSig", "deltaEps", "theta"],
+                                                    "x": STEPS[0]["x"], "precision": 1024, "gap": "1e-40"}}]
         for spectra in (refs, []):
             d = self.run_dir(f"registered-{len(spectra)}")
             with mock.patch.object(skydive.Run, "efm_at_end", return_value=spectra), \
                     mock.patch.object(skydive.Run, "finish", side_effect=InterruptedError), self.assertRaises(InterruptedError):
                 self.loop(d)
+            for ref in spectra:
+                stage = d / "efm" / ref["stage"]
+                stage.mkdir(parents=True)
+                doc = {"meta": {"solve": ref["solve"], "stage": ref["stage"], "precision (bits)": 1024},
+                       "gap": "1e-40", "rows": [], "class": "final", "thresholds_agree": True}
+                (stage / "spectrum.json").write_text(json.dumps(doc))
             shutil.rmtree(Path(self.site.scratch) / d.name)
             self.solved.clear()
             with mock.patch.object(skydive.Run, "efm_at_end", side_effect=AssertionError):
                 self.invoke("resume", d)
             self.assertEqual(self.solved, [])
             self.assertEqual(json.loads((d / "result.json").read_text())["endpoint_efm"], spectra)
+
+    def test_resume_retries_an_unfinished_or_missing_spectrum_without_repeating_the_optimum(self):
+        self.use_solver_outputs()
+        self.reason = "found primal-dual optimal solution"
+        for case in ("incomplete", "missing"):
+            with self.subTest(case=case):
+                d = self.run_dir(case)
+
+                def fail(run, *args):
+                    if case == "missing":
+                        return [{"stage": "high-1024bits", "solve": {"gap": "1e-40"}}]
+                    run._efm_had_error = True
+                    return []
+
+                with mock.patch.object(skydive.Run, "efm_at_end", fail):
+                    self.loop(d)
+                self.solved.clear()
+                with mock.patch.object(skydive.Run, "efm_at_end", return_value=[]) as retry:
+                    self.invoke("resume", d)
+                retry.assert_called_once()
+                self.assertEqual(self.solved, [])
+                self.assertEqual(json.loads((d / "result.json").read_text())["status"], "converged")
 
     def test_short_bfgs_is_not_a_step(self):
         self.use_solver_outputs()

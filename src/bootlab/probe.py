@@ -21,6 +21,7 @@ over each transport, the connection errors counted. It writes only its own direc
 Every step has --kill-on-bad-exit and a time limit that ends its process group.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import getpass
 import hashlib
@@ -36,8 +37,11 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+from .probe_pairs import select_pairs, successful_copies
 
 FORMAT = "bootlab-probe/1"
 # bootlab writes files of a few MB (blocks about 3.4 MB, SDP 5.8 MB, PMP parts 6 MB, checkpoint 5 MB
@@ -549,7 +553,7 @@ def scratch_options(rec: dict, pair: dict = None) -> dict:
     tp, out = rec["throughput"], {}
     copy = None
     if pair:
-        done = [c for c in pair.get("copies", []) if c.get("seconds")]
+        done = successful_copies(pair)
         if done:
             best = min(done, key=lambda c: statistics.median(c["seconds"]))
             copy = (best["variant"], statistics.median(best["seconds"]))
@@ -567,11 +571,13 @@ def scratch_options(rec: dict, pair: dict = None) -> dict:
         elif copy:
             parts["copy"] = round(copy[1], 3)
             parts["copy_is"] = copy[0]
+        elif pair:
+            continue  # a multi-node run cannot use a local disk without a working copy
         sigma = (mad(v["bootlab"]["write"]) ** 2 + (0 if parts.get("read_is") else mad(v["bootlab"]["read"]) ** 2)) ** 0.5
         found = spikes("write", v["bootlab"]["write"]) + ([] if parts.get("read_is") else spikes("read", v["bootlab"]["read"]))
         if found:
             parts["spikes"] = found
-        out[path] = {"seconds": round(sum(x for x in parts.values() if isinstance(x, float)), 3), "parts": parts,
+        out[path] = {"seconds": round(parts["write"] + parts["read"] + parts.get("copy", 0), 3), "parts": parts,
                      "sigma": sigma, "source": src}
     return out
 
@@ -593,11 +599,12 @@ def hardlink(base: str) -> dict:
 def server_clock(base: str) -> dict:
     """The shared file system's clock against this node's: a new file's mtime (set by the server for NFS) minus
     the middle of the local times around its creation."""
-    p = os.path.join(base, f"{getpass.getuser()}-bootlab-probe-{os.environ.get('SLURM_JOB_ID', 'x')}-clock")
     t0 = time.time()
-    Path(p).write_text("x")
-    t1 = time.time()
+    fd, p = tempfile.mkstemp(dir=base, prefix=".bootlab-clock-")
     try:
+        with os.fdopen(fd, "w") as f:
+            f.write("x")
+        t1 = time.time()
         return {"offset_s": round(os.stat(p).st_mtime - (t0 + t1) / 2, 3), "uncertainty_s": round((t1 - t0) / 2, 3)}
     finally:
         os.unlink(p)
@@ -838,19 +845,22 @@ def mpi_local(args, cpus: list, logs: Path) -> dict:
         rf = execute.write_rankfile(logs / f"mpi-full-r{rep}.rankfile", cpus)
         r = limited(execute.local_argv(site, show, cpus, True, rf), STARTUP_LIMIT, log, env)
         chk = binding_check(log.read_text(errors="replace").splitlines(), cpus, threads)
-        out["full"].append({**r, **chk, "ok": chk["ok"] and r["exit"] == 0})
+        out["full"].append({**r, **chk, "ok": chk["ok"] and r["exit"] == 0 and not r["timed_out"]})
     half = len(cpus) // 2
     for rep in range(REPEATS):
         parts = [cpus[:half], cpus[half:2 * half]]
         rfs = [execute.write_rankfile(logs / f"mpi-half{k}-r{rep}.rankfile", p) for k, p in enumerate(parts)]
-        procs = [subprocess.Popen(execute.local_argv(site, show, p, True, rf), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, env=env, start_new_session=True) for p, rf in zip(parts, rfs)]
-        texts = [p.communicate(timeout=STARTUP_LIMIT)[0].decode(errors="replace") for p in procs]
-        for k, t in enumerate(texts):
-            (logs / f"mpi-half{k}-r{rep}.log").write_text(t)
-        checks = [binding_check(t.splitlines(), p, threads) for t, p in zip(texts, parts)]
-        out["halves"].append({"exit": [p.returncode for p in procs], "checks": checks,
-                              "ok": all(c["ok"] for c in checks) and all(p.returncode == 0 for p in procs)})
+        paths = [logs / f"mpi-half{k}-r{rep}.log" for k in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(limited, execute.local_argv(site, show, p, True, rf), STARTUP_LIMIT, log, env)
+                    for p, rf, log in zip(parts, rfs, paths)]
+            results = [job.result() for job in jobs]
+        checks = [binding_check(log.read_text(errors="replace").splitlines(), p, threads)
+                  for log, p in zip(paths, parts)]
+        passed = all(r["exit"] == 0 and not r["timed_out"] for r in results)
+        out["halves"].append({"exit": [r["exit"] for r in results], "checks": checks,
+                              "timed_out": any(r["timed_out"] for r in results),
+                              "ok": passed and all(c["ok"] for c in checks)})
     if args.sdp:
         out["sdpb"] = []
         for rep in range(REPEATS):
@@ -866,7 +876,7 @@ def mpi_local(args, cpus: list, logs: Path) -> dict:
             out["sdpb"].append({**r, **count_errors(log.read_text(errors="replace"))})
             shutil.rmtree(w, ignore_errors=True)
     out["ok"] = all(x["ok"] for x in out["full"] + out["halves"]) and \
-        all(x["exit"] == 0 for x in out.get("sdpb", []))
+        all(x["exit"] == 0 and not x["timed_out"] for x in out.get("sdpb", []))
     return out
 
 
@@ -1063,7 +1073,6 @@ def copies(args, hosts: list, nets: list, logs: Path) -> list:
     8 streams, sha256 of every file checked) REPEATS times over each network with transfer srun (receive.py), and
     with transfer ssh over IPoIB when ssh into the other node works. Times only; the cost
     against a step is worked out with the bench."""
-    from . import execute
     mounts = parse_mountinfo(read("/proc/self/mountinfo", ""))
     shared_dev = (mount_of(args.shared, mounts) or {}).get("dev")
     cands = [c for c in local_candidates(mounts, shared_dev, args.local) if c["local_block_device"] and c["writable"]
@@ -1071,8 +1080,13 @@ def copies(args, hosts: list, nets: list, logs: Path) -> list:
     if not cands:
         return [{"error": "no local scratch candidate on node 0"}]
     base = max(cands, key=lambda c: c["free_gb"])["path"]
-    src = Path(base) / f"{getpass.getuser()}-bootlab-probe-{os.environ.get('SLURM_JOB_ID', 'x')}-copy"
-    src.mkdir()
+    prefix = f"{getpass.getuser()}-bootlab-probe-{os.environ.get('SLURM_JOB_ID', 'x')}-copy-"
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=base) as src:
+        return _measure_copies(args, hosts, nets, Path(src))
+
+
+def _measure_copies(args, hosts, nets, src):
+    from . import execute
     count, size = PATTERNS["bootlab"]
     names = [f"f{i:04d}" for i in range(count)]
     with multiprocessing.get_context("fork").Pool(WRITERS) as pool:
@@ -1096,8 +1110,12 @@ def copies(args, hosts: list, nets: list, logs: Path) -> list:
             secs, err = [], None
             for _ in range(REPEATS):
                 try:
-                    execute.on_hosts(site, node, f"rm -rf {shlex.quote(str(src))}", hosts[1:])
-                    d = execute.distribute(site, node, src)
+                    claim = execute.scratch_guard(node, src) + f"mkdir -m 700 -- {shlex.quote(str(src))}"
+                    execute.on_hosts(site, node, claim, hosts[1:])
+                    try:
+                        d = execute.distribute(site, node, src)
+                    finally:
+                        execute.clear_remote(site, node, src, hosts[1:])
                     secs.append(d["seconds"])
                 except Exception as e:      # recorded; the next variant goes on
                     err = f"{type(e).__name__}: {str(e)[-400:]}"
@@ -1107,12 +1125,6 @@ def copies(args, hosts: list, nets: list, logs: Path) -> list:
     finally:
         os.environ.clear()
         os.environ.update(env0)
-        try:
-            execute.on_hosts(execute.Site(**base_site, multinode={"transfer": "srun"}), node,
-                             f"rm -rf {shlex.quote(str(src))}", hosts[1:])
-        except Exception:
-            pass
-        shutil.rmtree(src, ignore_errors=True)
     return out
 
 
@@ -1142,7 +1154,7 @@ def shared_pair(args, hosts: list) -> dict:
     node reads what the first wrote (never read there: no page cache)."""
     py = shlex.quote(sys.executable)
     src = shlex.quote(str(Path(__file__).resolve().parents[1]))
-    base = Path(args.shared) / f"{getpass.getuser()}-bootlab-probe-{os.environ.get('SLURM_JOB_ID', 'x')}-pair"
+    base = Path(tempfile.mkdtemp(prefix=".bootlab-pair-", dir=args.shared))
     out = {"together": []}
     try:
         for rep in range(REPEATS):
@@ -1226,7 +1238,7 @@ def cmd_pair(args):
         transports.append({"name": "rc", "tls": "rc,self,sm", "devices": " ".join(f"{h}={p}" for h, p in ports.items())})
     for n in nets:
         transports.append({"name": f"tcp-{n['kind']}", "tls": "tcp,self,sm", "devices": f"subnet:{n['prefix']}"})
-    work = Path(args.shared) / f"{getpass.getuser()}-bootlab-probe-{job}-startup"
+    work = Path(tempfile.mkdtemp(prefix=".bootlab-startup-", dir=args.shared))
     rec["startup"] = []
     try:
         for rep in range(STARTUP_REPEATS):
@@ -1251,13 +1263,12 @@ def cmd_merge(args):
         r = json.loads(f.read_text())
         nodes.setdefault(r["host"], []).append(r)
     pairs = [json.loads(f.read_text()) for f in sorted(d.glob("pair-*.json"))]
-    type_of = {h: t for t, v in plan["types"].items() for h in v["hosts"]}
-    pair_of = {type_of.get(p["hosts"][0]): p for p in pairs}
     probe = {"format": FORMAT, "created": now(), "plan": plan, "nodes": nodes, "pairs": pairs,
              "types": {name: {"hosts": t["hosts"], "physical_cores": t["physical_cores"], "mem_mb": t["mem_mb"],
                               "probed": [h for h in t["hosts"] if h in nodes]}
-                       for name, t in plan["types"].items()},
-             "scratch_options": {h: scratch_options(rs[-1], pair_of.get(type_of.get(h))) for h, rs in nodes.items()}}
+                       for name, t in plan["types"].items()}}
+    pairs_plan = select_pairs(probe, [rs[-1] for rs in nodes.values()], set(), {})
+    probe["scratch_options"] = {h: scratch_options(rs[-1], pairs_plan.pair_of.get(h)) for h, rs in nodes.items()}
     (d / "probe.json").write_text(json.dumps(probe, indent=1) + "\n")
     print(d / "probe.json")
 

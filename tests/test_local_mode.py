@@ -226,6 +226,10 @@ class ProbeAndSite(unittest.TestCase):
         p = {"plan": {"what": "local", "apptainer_setup": ""}, "nodes": {"ws1": [rec]}, "pairs": [],
              "types": {"local": {"hosts": ["ws1"], "physical_cores": 4, "mem_mb": 64000}}}
         site, notes, report = sitegen.generate_local(p, {"generator_wide": "/g/scalar-wide"})
+        extra, _, _ = sitegen.generate_local(p, {"dual_mu_solver": "/external/kernel/solver"})
+        self.assertEqual(extra["binds"], site["binds"] + ["/external/kernel"])
+        nested, _, _ = sitegen.generate_local(p, {"dual_mu_solver": "/scratch/kernel/solver"})
+        self.assertEqual(nested["binds"], site["binds"])
         self.assertEqual(site["generator_wide"], "/g/scalar-wide")
         self.assertEqual((site["launcher"], site["memory_guard"], site["scratch"]), ("local", "rss", "/scratch/$USER-bootlab"))
         self.assertEqual(site["env"]["UCX_TLS"], "self,sm")

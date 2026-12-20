@@ -1,0 +1,144 @@
+Elemental precision = 785
+Start Dynamical SDP
+SDPB version: reference
+MPI processes: 128, nodes: 1
+centering SDP directory   : "/scratch/run/stepped/step_2/sdp/c"
+out directory   : "/scratch/run/stepped/step_2/out"
+
+Parameters:
+stepSizeAlpha                = 1e-20
+updateSdpThresholdMax        = 1
+updateSdpThresholdMin        = 0
+numExternalParams            = 3
+shiftedSDPsDir               = "/scratch/run/stepped/step_2/new_sdp_dirs.nsv"
+findBoundary                 = 0
+findBoundaryObjThreshold     = 0
+useExactHessian            = 0
+maxIterations                = 1000
+maxRuntime                   = 2509
+checkpointInterval           = 3600
+maxSharedMemory              = 0 B
+findPrimalFeasible           = false
+findDualFeasible             = false
+detectPrimalFeasibleJump     = false
+detectDualFeasibleJump       = false
+precision(actual)            = 785(832)
+dualityGapThreshold          = 1e-06
+primalErrorThreshold         = 1e-12
+dualErrorThreshold           = 1e-12
+initialMatrixScalePrimal     = 1e+20
+initialMatrixScaleDual       = 1e+20
+feasibleCenteringParameter   = 0.3
+infeasibleCenteringParameter = 0.3
+stepLengthReduction          = 0.7
+maxComplementarity           = 1e+100
+initialCheckpointDir         = "/shared/runs/stepped/checkpoint"
+checkpointDir                = "/shared/runs/stepped/checkpoint"
+
+noFinalCheckpoint            = false
+writeSolution                = y,x
+procGranularity              = 1
+verbosity                    = 1
+search_direction             = 
+
+
+Loading binary checkpoint from : "/shared/runs/stepped/checkpoint"
+
+          time    mu     P-obj       D-obj      gap         P-err       p-err        D-err        R-err      P-step   D-step   beta   ext-step-size
+------------------------------------------------------------------------------------------------------------------------------------------
+ duality_gap=0.0415831 dGap_current=0.0415832
+R_error : 2471.56 
+ finite_dGap_target=0 abs(current-target)=0.0415832 dualityGap_upper_limit=0.1 bool1=true bool2=true
+run centering steps with beta=1 
+R=0.0221107 mu=2.32178e-05
+R=0.00285791 mu=2.32178e-05
+R=0.000555934 mu=2.32178e-05
+R=0.000117426 mu=2.32178e-05
+dxyXY_last : R_error = 0.000117426
+last coit : primal_step_length = 1 dual_step_length = 1
+final R error after corrector iteration : 0.000117426
+1            1 2.3e-05  +0.0404     -0.00114    0.0416     +4.98e-212  +8.05       +3.18e-09   +2.47e+03   1.00     1.00     1.00   0.00      
+ duality_gap=0.0416 dGap_current=0.0416
+R_error : 0.000117 
+ finite_dGap_target=0.00 abs(current-target)=0.0416 dualityGap_upper_limit=0.10 bool1=true bool2=true
+run centering steps with beta=1 
+R=4.62e-16 mu=2.32e-05
+R=1.68e-21 mu=2.32e-05
+dxyXY_last : R_error = 1.68e-21
+last coit : primal_step_length = 1.00 dual_step_length = 1.00
+final R error after corrector iteration : 1.68e-21
+2            2 2.3e-05  +0.0404     -0.00116    0.0416     +2.98e-212  +2.43e-220  +2.23e-228  +0.000117   1.00     1.00     1.00   0.00      
+ duality_gap=0.0416 dGap_current=0.0416
+R_error : 1.68e-21 
+ finite_dGap_target=0.00 abs(current-target)=0.0416 dualityGap_upper_limit=0.10 bool1=true bool2=false
+compute_primalobj_gradient_V2 :-5.74e-23
+compute_primalobj_gradient_V3 :-5.74e-23
+compute_primalobj_gradient_V2 :-1.26e-23
+compute_primalobj_gradient_V3 :-1.26e-23
+compute_primalobj_gradient_V2 :-3.42e-24
+compute_primalobj_gradient_V3 :-3.42e-24
+read_sdp_grid : 0[s]
+eplus[0]=-6.31e-23 grad_withoutlog=-0.00574 Lpu(0)=-24.8
+the gradient N_p is computed with mu*log(detX) term. grad_p=-0.00631 0.00646 -0.000596 
+using BFGS: 
+Use BFGS to update Htotal
+mulogdetX = 2.15e+04
+BFGS hess =
+9.74e+05 1.46e+04 -1.77e+03 
+1.46e+04 4.17e+03 1.21e+03 
+-1.77e+03 1.21e+03 901. 
+ext-step=1.07e-08 -1.72e-07 8.69e-07 
+grad_corrected= -0.00634 -0.00049 -0.000557 
+scan beta : 0.1000000000000000000
+P/D-step-len-ext = 0.52344422821835068698 , 0.52344422821835068698
+scan beta : 0.10
+P/D-step-len-ext = 0.523 , 0.523
+the gradient N_p is computed with mu*log(detX) term. grad_p=-0.00631 0.00646 -0.000596 
+using BFGS: 
+Use BFGS to update Htotal
+mulogdetX = 2.15e+04
+BFGS hess =
+9.74e+05 1.46e+04 -1.77e+03 
+1.46e+04 4.17e+03 1.21e+03 
+-1.77e+03 1.21e+03 901. 
+ext-step=1.64e-08 -5.05e-07 1.31e-06 
+grad_corrected= -0.00628 0.000282 -0.000543 
+scan beta : 0.2000000000000000000
+P/D-step-len-ext = 0.57824052295684708707 , 0.57824052295684708707
+scan beta : 0.20
+P/D-step-len-ext = 0.578 , 0.578
+the gradient N_p is computed with mu*log(detX) term. grad_p=-0.00631 0.00646 -0.000596 
+using BFGS: 
+Use BFGS to update Htotal
+mulogdetX = 2.15e+04
+BFGS hess =
+9.74e+05 1.46e+04 -1.77e+03 
+1.46e+04 4.17e+03 1.21e+03 
+-1.77e+03 1.21e+03 901. 
+ext-step=2.22e-08 -8.42e-07 1.76e-06 
+grad_corrected= -0.00624 0.00105 -0.000533 
+scan beta : 0.3000000000000000000
+P/D-step-len-ext = 0.64845563456363043132 , 0.64845563456363043132
+scan beta : 0.30
+P/D-step-len-ext = 0.648 , 0.648
+best scan result : best beta = 0.30 step-len : (0.648, 0.648)
+dualityGap_upper_limit=0.10 prev_grad_step_validQ=true use_Hmixed_for_BFGS=false beta_for_mu_logdetX=0.00
+before hopping step, R_err(X)=1.68e-21 mu=2.32e-05 R_err(X+dX)=1.89e+03 mu=6.97e-06
+after hopping step, R_err = 1.05e+03 mu=1.27e-05
+grad_mixed : 7.33e-05 -0.0054 6.33e-05 
+3            4 2.3e-05  +0.0404     -0.00116    0.0416     +3.04e-212  +1.95e-220  +2.14e-235  +1.68e-21   0.648    0.648    0.300   1.27e-06  
+hess_BFGS_updateQ = true
+-----met criteria to update sdp input files-----
+
+primalObjective        = 0.0404185353168504459545574581422852598447018937908075406417553397113522204983413973394661489600439086727932129822687073916562182816020257406603907502429112729100046114097809674710070764403286836882987907555011536571854172230467748439345463182335014101166
+dualObjective          = -0.00116461496631213279286644111948613459077347482320949656829634232725228362485650033123965025761654497449420840710030110951386462904517412850018839085667304521922031972913114683629446287721644892671866672282139979096512893388375178629572982235318223871915
+dualityGap             = 0.0415831502831625787474238992617713944354753686140170372100516820386045041231978976707057992176604536472874213893690085011700829106471998691605791410995843181292249311389121143073015393175451326150174574783225534481505461569305266302302761405866836488358
+primalError            = 3.03901158777108715203039770240758119897664185538709838665658618936551551288448762716430221593634421004271213038968667778296030436790222930902959421796998068637532464088650194609800353102856439160974872410454410300814579282858401894546405613594005557904e-212
+dualError              = 2.14043451305977661157486383405792469530622717354073304373168920814448180964767399068325069718526603883487396904483157759068574907080291906649478092882344724669996267164531316522606303825587211659878277142123047079994459611995950114818224451810179233199e-235
+extStepSize            = 1.26801518054992294404551559807204630745316356812847116387552196612632685263102564479949782444595237420127347979560291641380932177880583426716966949226711213041180889288288886484833267275839049794407973408361708752296762633821951807906305024596133412383e-06
+totalIteration so far  = 147
+BFGSHessianUpdated     = true
+
+Saving checkpoint to    : "/shared/runs/stepped/checkpoint"
+Saving solution to      : "/scratch/run/stepped/step_2/out"
+Saving solution to      : "/scratch/run/stepped/step_2/out"

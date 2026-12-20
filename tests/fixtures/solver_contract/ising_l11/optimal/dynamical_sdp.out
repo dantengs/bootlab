@@ -1,0 +1,75 @@
+Elemental precision = 785
+Start Dynamical SDP
+SDPB version: reference
+MPI processes: 128, nodes: 1
+centering SDP directory   : "/scratch/run/optimal/step_157/sdp/c"
+out directory   : "/scratch/run/optimal/step_157/out"
+
+Parameters:
+stepSizeAlpha                = 1e-20
+updateSdpThresholdMax        = 1
+updateSdpThresholdMin        = 0
+numExternalParams            = 3
+shiftedSDPsDir               = "/scratch/run/optimal/step_157/new_sdp_dirs.nsv"
+findBoundary                 = 0
+findBoundaryObjThreshold     = 0
+useExactHessian            = 0
+maxIterations                = 1000
+maxRuntime                   = 21310
+checkpointInterval           = 3600
+maxSharedMemory              = 0 B
+findPrimalFeasible           = false
+findDualFeasible             = false
+detectPrimalFeasibleJump     = false
+detectDualFeasibleJump       = false
+precision(actual)            = 785(832)
+dualityGapThreshold          = 1e-15
+primalErrorThreshold         = 1e-12
+dualErrorThreshold           = 1e-12
+initialMatrixScalePrimal     = 1e+20
+initialMatrixScaleDual       = 1e+20
+feasibleCenteringParameter   = 0.3
+infeasibleCenteringParameter = 0.3
+stepLengthReduction          = 0.7
+maxComplementarity           = 1e+100
+initialCheckpointDir         = "/shared/runs/optimal/checkpoint"
+checkpointDir                = "/shared/runs/optimal/checkpoint"
+
+noFinalCheckpoint            = false
+writeSolution                = y,x
+procGranularity              = 1
+verbosity                    = 1
+search_direction             = 
+
+
+Loading binary checkpoint from : "/shared/runs/optimal/checkpoint"
+
+          time    mu     P-obj       D-obj      gap         P-err       p-err        D-err        R-err      P-step   D-step   beta   ext-step-size
+------------------------------------------------------------------------------------------------------------------------------------------
+ duality_gap=7.983e-16 dGap_current=8.06908e-16
+R_error : 632.25 
+ finite_dGap_target=0 abs(current-target)=8.06908e-16 dualityGap_upper_limit=0.1 bool1=true bool2=true
+run centering steps with beta=1 
+R=1.84402 mu=4.50535e-19
+R=0.119574 mu=4.50535e-19
+R=0.0110152 mu=4.50535e-19
+R=0.000638866 mu=4.50535e-19
+dxyXY_last : R_error = 0.000638866
+last coit : primal_step_length = 1 dual_step_length = 1
+final R error after corrector iteration : 0.000638866
+1            1 4.5e-19  -1.12e-11   -1.12e-11   7.98e-16   +4.77e-212  +6.15e-07   +2.52e-13   +632.       1.00     1.00     1.00   0.00      
+hess_BFGS_updateQ = false
+-----found primal-dual optimal solution-----
+
+primalObjective        = -1.11543624221567868295941203147388663732607014028867089140837895318256098561832630668881476928699326473978414857251196231039510802727191201095087193143439332526463561379962089834521364868056646722241196675573004958565330137652256307589666551906559962365e-11
+dualObjective          = -1.11551693297828848696259789469071582713860011042268359975789944266237582090871528102788224877336138596228728604271571898488964324473739599749702393233720126882061928335778492788365153921784266464743373326920333464536805832761077324263779043147586119747e-11
+dualityGap             = 8.06907626098040031858632168291898125299701340127083495204894798148352903889743390674794863681212225031374702037566744945352174654839865461520009028079435559836695581640295384378905372761974250217665134732850597147569510882101667411249124102615738183942e-16
+primalError            = 5.94091114467237444848460126823469721645272251991724697638045642989329452899210063611625467828944332250815821719780683960868207013683944844857695182453914993183702212822417060285111779807748525106930036954700064929494425062176205047351723569945830620084e-212
+dualError              = 4.33285604246512928038343177012178607913764845014123059123906283733069772024576745738210669899285495132824467424753514769818236781645078723398022638679391209436445773023870895404601168748383625065647278755912734471409599407990816994373740441012175537528e-225
+extStepSize            = 0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+totalIteration so far  = 679
+BFGSHessianUpdated     = false
+
+Saving checkpoint to    : "/shared/runs/optimal/checkpoint"
+Saving solution to      : "/scratch/run/optimal/step_157/out"
+Saving solution to      : "/scratch/run/optimal/step_157/out"

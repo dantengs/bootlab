@@ -104,7 +104,8 @@ class Pieces(unittest.TestCase):
         scaled = [[2, 0], [0, 0], [1, mpf("1e-4")]]
         fit = efm.fit([0], [0, 1], scaled, 2, pairs, mp.norm(mp.matrix(scaled)), 1e6)
         self.assertEqual(fit["roots"][0]["component_status"], ["kept", "below significance threshold"])
-        self.assertEqual((mpf(fit["err_full"]), mpf(fit["err_spectrum"])), (mpf("1e-4"), 1))
+        self.assertEqual(mpf(fit["err_full"]), mpf("1e-4"))
+        self.assertTrue(mp.almosteq(mpf(fit["err_spectrum"]), mp.sqrt(1 + mpf("1e-8"))))
 
 
 class Options(unittest.TestCase):
@@ -130,14 +131,19 @@ class Manual(unittest.TestCase):
         out.mkdir(parents=True)
         pmp.mkdir()
         self.out = out
-        (out / "out.txt").write_text('terminateReason = "found primal-dual optimal solution";\n')
+        (out / "out.txt").write_text('terminateReason = "found primal-dual optimal solution";\n'
+                                     "primalError = 1e-40;\ndualError = 1e-40;\n"
+                                     "primalObjective = 0;\ndualObjective = -1e-40;\ndualityGap = 1e-40;\n")
         (out / "y.txt").write_text("0 1\n")
         part = pmp / "objective.json"
         part.write_text('{"objective": ["0"], "normalization": ["1"]}')
         (pmp / "pmp.nsv").write_text(f"{part}\0")
         site = SimpleNamespace(node_types={}, mem_gb=None, driver_reserve_mb=0)
         node = execute.Node("h", "h", 4, 1000, launcher="local")
-        self.enterContext(mock.patch.object(inputs, "load", return_value=SimpleNamespace(run={})))
+        from bootlab import run_identity
+        problem = inputs.load(ROOT / "examples" / "ising" / "run.toml")
+        run_identity.bind(problem, self.dir, [])
+        self.enterContext(mock.patch.object(inputs, "load", return_value=problem))
         self.enterContext(mock.patch.object(execute, "load_site", return_value=site))
         self.enterContext(mock.patch.object(execute, "apply_env"))
         self.enterContext(mock.patch.object(execute, "site_launcher", return_value=("local", "test")))
@@ -151,6 +157,16 @@ class Manual(unittest.TestCase):
                 cli.main(self.argv)
         launch.assert_called_once()
         self.assertFalse((self.dest / "spectrum.json").exists())
+
+    def test_unsupported_sampling_rejected_before_spectrum(self):
+        pmp = self.dir / "endpoint" / "pmp"
+        for field in ("prefactor", "reducedPrefactor"):
+            (pmp / "objective.json").write_text(json.dumps({"objective": ["0"], "normalization": ["1"],
+                "PositiveMatrixWithPrefactorArray": [{field: {}}]}))
+            with mock.patch.object(efm, "check_available"), mock.patch.object(execute, "launch") as launch:
+                with self.assertRaisesRegex(SystemExit, "sampling is unsupported"):
+                    cli.main(self.argv[:-1] + [str(self.dest / field)])
+                launch.assert_not_called()
 
     def test_missing_mpmath_before_continue(self):
         with mock.patch.object(efm, "mpmath", None), mock.patch.object(skydive, "continue_endpoint") as continued:
@@ -214,7 +230,8 @@ class OneBlock(unittest.TestCase):
                                                                  "delta": "1.0", "relative_to_unitarity": False}]))
             (d / "pmp" / "precision").write_text("320\n")
             (d / "out" / "out.txt").write_text('terminateReason = "found primal-dual optimal solution";\n'
-                                               "primalObjective = 0;\ndualObjective = 0;\ndualityGap = 1e-40;\n")
+                                               "primalError = 1e-40;\ndualError = 1e-40;\n"
+                                               "primalObjective = 0;\ndualObjective = -1e-40;\ndualityGap = 1e-40;\n")
             (d / "out" / "y.txt").write_text(f"1 1\n{mp.nstr(y, 70)}\n")
             (d / "out" / "x_0.txt").write_text("3 1\n" + "".join(mp.nstr(v, 70) + "\n" for v in xs))
             def spectrum(site, node, argv, procs, cpus, mem_mb, mpi, log, hosts):
@@ -271,7 +288,8 @@ class OneBlock(unittest.TestCase):
             (d / "pmp" / "pmp.nsv").write_text("".join(n + "\0" for n in names))
             (d / "pmp" / "precision").write_text("320\n")
             (d / "out" / "out.txt").write_text('terminateReason = "found primal-dual optimal solution";\n'
-                                               "primalObjective = 0;\ndualObjective = 0;\ndualityGap = 1e-40;\n")
+                                               "primalError = 1e-40;\ndualError = 1e-40;\n"
+                                               "primalObjective = 0;\ndualObjective = -1e-40;\ndualityGap = 1e-40;\n")
             (d / "out" / "y.txt").write_text("1 1\n0\n")
             for idx in (0, 1):
                 (d / "out" / f"x_{idx}.txt").write_text("1 1\n1\n")
@@ -285,7 +303,7 @@ class BlockSupport(unittest.TestCase):
     def setUp(self):
         mp.dps = 80
 
-    def spectrum(self, blocks, prefactor="1", gap="1e-40", model=None, coords=None):
+    def spectrum(self, blocks, prefactor="1", gap="1e-40", model=None, coords=None, bits=320):
         d = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pmp, out, dest = d / "pmp", d / "out", d / "efm"
         for path in (pmp, out, dest):
@@ -306,8 +324,9 @@ class BlockSupport(unittest.TestCase):
                   for s in range(len(Q)) for r in range(s + 1) for k in range(len(pts))]
             (out / f"x_{j}.txt").write_text(f"{len(xs)} 1\n" + "".join(f"{v}\n" for v in xs))
         (pmp / "pmp.nsv").write_text("".join(f"{part}\0" for part in parts))
-        (pmp / "precision").write_text("320\n")
+        (pmp / "precision").write_text(f"{bits}\n")
         (out / "out.txt").write_text('terminateReason = "found primal-dual optimal solution";\n'
+                                     "primalError = 1e-40;\ndualError = 1e-40;\n"
                                      f"primalObjective = 0;\ndualObjective = -{gap};\ndualityGap = {gap};\n")
         (out / "y.txt").write_text("1 1\n0\n")
         (dest / "minima.json").write_text(json.dumps([{"zeros": []} for _ in blocks]))
@@ -343,18 +362,18 @@ class BlockSupport(unittest.TestCase):
         self.assertEqual(mpf(fit["err_spectrum"]), 18)
 
     def test_fixed_boundary_and_unlocalized(self):
-        """Fixed scalar: contracted dual slack and x_273 from the L27 minS endpoint, step 109."""
+        """Synthetic fixed scalar with tiny positive dual slack and a near-unit weight."""
         blocks = [
-            ("isolated_fixed_external", [[["6.31408012690539640239e-36"]]], [[mpf("1.21251087523726393213713333004")]], 0),
+            ("isolated_fixed_external", [[["1e-36"]]], [[mpf("1.000125")]], 0),
             ("isolated_unused_l0_d1.0", [[[1], [0]], [[0], [2]]], [[0, 0], [0, 0]], 0),
             ("continuum_c_l0_d3.0", [[[0, 1]]], [[mpf("0.75")]], 0),
             ("continuum_c_l0_d5.0", [[[0], [0]], [[0], [1, 1]]], [[1, 0], [0, 0]], mpf("0.2")),
             ("continuum_c_l0_d6.0", [[[0, 0, 1]]], [[mpf("0.5")]], 0),
             ("continuum_c_l0_d7.0", [[[1]]], [[0]], 0),
         ]
-        t, markdown = self.spectrum(blocks, gap="2.3333624044220261e-31")
+        t, markdown = self.spectrum(blocks, gap="1e-31")
         fixed, = t["fixed"]
-        self.assertEqual(fixed["roots"][0]["matrix"], [["1.21251087523726393213713333004"]])
+        self.assertEqual(fixed["roots"][0]["matrix"], [["1.000125"]])
         for rows in t["rows_by_z"].values():
             self.assertEqual([(r["delta"], r["flags"], r["M"]) for r in rows],
                              [("3.0", ["x=0"], [["0.75"]]), ("6.0", ["x=0"], [["0.5"]])])

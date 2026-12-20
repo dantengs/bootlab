@@ -1,14 +1,21 @@
 # bootlab
 
-**bootlab** is a lightweight framework for the numerical conformal bootstrap on Slurm clusters.
+**bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
+The public examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables for the three-dimensional Ising model.
 
-This is **version 1, a deliberately small release: it has one search algorithm, Skydive** (the "skydiving"
-algorithm of Liu, Simmons-Duffin, Su and van Rees, [arXiv:2307.13046](https://arxiv.org/abs/2307.13046)),
-for 3d CFTs with external scalars, with SDPB's `dynamical_sdp` as the solver. Other algorithms (Navigator,
-feasibility scans and bisection, Delaunay, OPE scans, spinning external operators) are planned; see
-[Roadmap](#roadmap).
+[中文说明](README.zh-CN.md) · [What's new](CHANGELOG.md) · [Quick start](#quick-start)
 
-[中文说明](README.zh-CN.md)
+**First run with the standard image** — use the [single-μ card](examples/ising/run-single-mu.toml).
+The adaptive dual-μ, low-μ β proposal and sparse paths require separately installed and registered solver binaries.
+
+**Check the dual μ kernel before starting.** New scalar navigator minimizations use a single μ lead
+and adaptive dual μ by default. With Apptainer loaded, run `bootlab check-dual-mu --site <site> --optimized`.
+Missing or incompatible kernels fail preflight. Set `dual_mu = false` in `[skydive]` to use the original
+single μ solver and defaults. Resumes use the saved card. See [deployment and scope](docs/en/interfaces.md#dual-mu-minimization).
+
+This branch also provides opt-in [sparse perturbations](docs/zh/sparse-perturbations.md) for single-node
+scalar minimization. The option requires the pinned sparse solver. Check it with
+`bootlab check-dual-mu --site <site> --sparse` before setting `sparse_perturbations = true` in `[skydive]`.
 
 ## How it works
 
@@ -49,8 +56,8 @@ automatically. A run is resumed by hand from the last kept solver checkpoint.
 - **Portable.** A cluster probe (`bootlab probe`) measures the node types, InfiniBand ports, local and shared
   disks and the network, and `bootlab site gen` writes the site configuration from it. The host needs only
   Slurm and Apptainer: the driver's Python 3.12 is copied out of the image.
-- **Restartable.** The solver's checkpoint lives in the run directory; for each record bootlab keeps that
-  solve's checkpoint generation with hard links, so a job killed at any moment resumes from the last record.
+- **Restartable.** BootLab manages checkpoint generations according to the retention policy.
+  On resume it verifies the inputs, journal and selected generation.
 - **Plain records.** One JSON line per solve (`solves.jsonl`), the outcome in `result.json`, every command
   and the tail of every program's errors in `driver.log`.
 
@@ -89,7 +96,7 @@ sha256sum bootlab-exec-2026.11-r8.sif       # cfd59e85b0aefbf1c5f4585f5bf5460015
 ## Quick start
 
 ```bash
-git clone <this repository> bootlab && cd bootlab
+git clone https://github.com/dantengs/bootlab.git && cd bootlab
 module load apptainer                     # or however your cluster puts apptainer on PATH
 ./install.sh --image /path/to/bootlab-exec-2026.11-r8.sif --sha256 cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
 
@@ -104,7 +111,7 @@ bin/bootlab site gen --probe probe/probe.json --hand mysite.hand.toml --out site
 echo 'site = "mysite"' >> bootlab.toml
 
 bin/bootlab regress                        # Ising Lambda 11, three steps, against the reference: PASS / FAIL
-bin/bootlab submit examples/ising/run.toml # a run
+bin/bootlab submit examples/ising/run-single-mu.toml # a run
 ```
 
 The [tutorial](docs/en/tutorial.md) goes through every step with its expected output.
@@ -135,7 +142,7 @@ bin/bootlab site gen --probe probe/probe.json --hand ws.hand.toml --out sites/ws
 echo 'site = "ws"' >> bootlab.toml
 
 bin/bootlab regress --wait                 # here, in the foreground: PASS / FAIL
-bin/bootlab submit examples/ising/run.toml # in the background (setsid nohup); the log under runs/
+bin/bootlab submit examples/ising/run-single-mu.toml # in the background (setsid nohup); the log under runs/
 bin/bootlab stop runs/<run>                # the solver writes its checkpoint; later:
 bin/bootlab submit --resume runs/<run>
 ```
@@ -160,25 +167,17 @@ How bootlab chooses:
 | Interfaces for developers: every layer, file format and configuration key | [docs/en/interfaces.md](docs/en/interfaces.md) | [docs/zh/interfaces.md](docs/zh/interfaces.md) |
 | bootlab compared with simpleboot and Hyperion | [docs/en/comparison.md](docs/en/comparison.md) | [docs/zh/comparison.md](docs/zh/comparison.md) |
 | Writing a new model with an AI assistant | [docs/en/writing-models-with-ai.md](docs/en/writing-models-with-ai.md) | [docs/zh/writing-models-with-ai.md](docs/zh/writing-models-with-ai.md) |
-| Design (not implemented yet): feasibility, bisection, Delaunay search and the navigator | [docs/en/design-search-algorithms.md](docs/en/design-search-algorithms.md) | [docs/zh/design-search-algorithms.md](docs/zh/design-search-algorithms.md) |
+| Search algorithms and design directions | [docs/en/design-search-algorithms.md](docs/en/design-search-algorithms.md) | [docs/zh/design-search-algorithms.md](docs/zh/design-search-algorithms.md) |
 
 ## Roadmap
 
-v1 is Skydive only, on purpose: the three layers were built and checked against a reference with one
-algorithm before anything else was added. Each later item adds to the same skeleton without changing the two
-fixed interfaces. The order is not fixed.
-
-- **Navigator** (minimising the navigator function with `sdpb` and `approx_objective`).
-- **Feasibility scans and bisection**, as Slurm job arrays of independent points.
-- **Delaunay region search, OPE scans, extremal functional (EFM) spectrum extraction.**
-- **The rest of `bootlab bench`**: it measures the solver's processes on one node now; block tables,
-  `pmp2sdp` instances and several nodes are still to come.
-- **Spinning external operators** (current and stress-tensor bootstrap), with a second PMP generator that
-  writes the same PMP format.
+The point table already classifies supplied coordinates. Further work includes automatic bisection,
+Delaunay region searches and support for more external operators. See the [design notes](docs/en/design-search-algorithms.md).
 
 ## Known limitations
 
-- Only d = 3 and external scalars (the generator's `bt-model/2` format and scalar_blocks).
+- The public cards cover three-dimensional Ising scalars. Validate the generator, solver and normalization before using other models.
+
 - A converter from simpleboot's AutoEqu/VBlock files to `bt-model/2` exists in the authors' toolchain and is
   not part of this release; models are written by hand or with an AI assistant
   ([guide](docs/en/writing-models-with-ai.md)).

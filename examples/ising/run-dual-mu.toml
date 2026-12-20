@@ -1,0 +1,34 @@
+# Ten finite-gap minimization steps. The site must declare dual_mu_solver.
+format = "bootlab-run/1"
+name = "ising-l11-dual-mu"
+
+[inputs]
+model = "model.json"
+spectrum = "spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda = 11
+block_preset = "simpleboot"
+
+[coords]
+names = ["deltaSig", "deltaEps", "theta"]
+
+[skydive]
+start = ["0.519", "1.4", "0.956"]
+box_min = ["0.517", "1.2", "0.90"]
+box_max = ["0.530", "1.5", "0.99"]
+hessian_guess = ["1000000", "10000", "1000"]
+infinitesimal = "1e-20"
+max_steps = 10
+stop_on_negative = false
+dual_mu = true
+dual_mu_high_gap = "1e-10"
+dual_mu_low_gap = "1e-12"
+# dual_mu_cache_dir = "cache"  # omit to keep the high state in memory
+gap_threshold_tighten = false
+gap_upper_limit = "1e-3"
+gap_upper_limit_track = "off"
+
+[solver]
+dualityGapThreshold = "1e-15"

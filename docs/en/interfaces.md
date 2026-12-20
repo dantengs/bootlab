@@ -14,7 +14,8 @@ Contents: [1 Layers](#1-layers-and-the-two-fixed-interfaces) ·
 [11 Checkpoints and resume](#11-checkpoints-kept-generations-resume) · [12 Records](#12-records) ·
 [13 Installation and sites](#13-installation-bootlabtoml-and-sites) · [14 Multi-node](#multi-node-solves) ·
 [15 Probe and site generation](#15-probe-and-site-generation) · [16 Regression](#16-regression) ·
-[17 Extending bootlab](#17-extending-bootlab) · [18 Local mode](#local-mode)
+[17 Extending bootlab](#17-extending-bootlab) · [18 Local mode](#local-mode) ·
+[21 Point tables](#21-bt-model2-point-tables-current-scope)
 
 ## Principles
 
@@ -353,8 +354,10 @@ Each of the three stages (generator → `pmp2sdp` → solver) has the whole node
 | Stage | Parallelism | How bootlab chooses |
 |---|---|---|
 | `dynamical_sdp` | MPI, once per step | from the bench rows of this node type on one node: the problem nearest in size (distance \|ln(N/Nᵢ)\| + \|ln(blocks/blocksᵢ)\|), its fastest process count, among counts with a non-degenerate grid; no rows: all physical cores. Fixed for the run (the warm-start chain needs it) |
-| `pmp2sdp` | MPI, scales poorly | p = min(31, ⌊cores ÷ points⌋) processes per instance. The first step (unless a bench `sdp_build` row of `bootlab bench` gives P) converts the centre alone and reads the srun step's cgroup (memory.current − file + shmem, every 0.2 s) for the peak P; then k = ⌊(node memory − driver_reserve) ÷ (1.15 P)⌋ instances at once. Each step's `--mem` = node memory ÷ instances. A **watchdog** cancels a wave whose step holds more than 95 % of its `--mem` (pmp2sdp does not fail but stalls when memory is short); the step fails. Without cgroup v2 the watchdog is off and the node's MemTotal − MemAvailable is used |
+| `pmp2sdp` | MPI, scales poorly | p = max(1, min(31, ⌊cores ÷ points⌋)) processes per instance. Unless a valid bench row gives peak P, convert the centre alone and sample the cgroup every 0.2 s (memory.current − file + shmem). Without cgroup data use the rise in MemTotal − MemAvailable. With M = allocated memory − driver_reserve and k = ⌊M ÷ (1.15 P)⌋, run at most min(k, ⌊cores ÷ p⌋, points left) instances at once. Split M evenly across that limit. Recheck resources on resume. Use one instance if no positive sample was obtained. The cgroup watchdog cancels the wave and fails the step if any instance exceeds 95% of its share. |
 | block tables | scalar_blocks threads, inside the generator | k = min(tables, cores ÷ 4) tables at once, cores ÷ k threads each |
+
+The generator watchdog checks progress at most 30 seconds apart and wakes when the process exits. The solver scheduler uses only positive finite timings. Bench measurements discard nonzero exits, iteration resets, decreasing times and intervals below clock resolution.
 
 **Non-degenerate grid**: Elemental's default process grid takes rows = the first divisor of p from ⌊√p⌋ up;
 p = 127 gives 127 × 1 (slow), 128 gives 16 × 8. Powers of two always qualify.
@@ -388,6 +391,148 @@ sockets, CPU model, physical cores and memory), appended to `<site bench>/<node 
 
 <a id="skydive-loop"></a>
 ## 10. The Skydive loop
+
+### Dual-mu minimization
+
+New `run` and ordinary `submit` calls select the staged controller by default for fixed-precision
+scalar Sigma and GFF navigator minimization. The single μ lead uses the card's gap cap. At a primal
+upper bound of `1e-6` or less the next stage uses adaptive, stable centering, relative entry, a warm
+low state with a shift limit of 10 and a low handoff factor of 1. A centered feasible interval entirely
+below zero allows a fixed-coordinate finish subject to the usual optimality tests. The default
+`dualityGapThreshold` for this profile is `"1e-15"` with threshold tightening off. Explicit tolerances
+are preserved. Set `dual_mu = false` under `[skydive]` to retain the single μ default of `"1e-6"`.
+
+Boundary directions, mixed precision, large steps, early stopping on a negative value, explicit
+tightening, explicit fixed-target or climbing controls, `freezeOnNegative`, and tolerances at or above
+`1e-12` keep their own settings. Explicit dual-μ cards keep their chosen mode. The driver saves resolved
+defaults in the run directory. Resume, replay and regression read literal cards. Python clients can
+request new-run selection with `inputs.load(path, fresh=True)`.
+
+Set `dual_mu_optimized_solver` to the absolute path of the pinned executable in a shared directory
+in `site.toml`'s `binds`. Keep `dynamical_sdp` for single μ and `dual_mu_solver` for older cards.
+The [deployment checks](../../src/bootlab/dual_mu_deploy.py) pin the revision and binary digest.
+New eligible staged runs use `[skydive] dual_mu_profile = "optimized"` with kernel `0e93033`.
+This reuses one response per direction, shares products within a Newton iteration and screens
+blocks before the high-precision spectrum calculation. Set `"batched"` to combine response
+columns, `"reference"` to disable these optimizations on the same binary, or `"legacy"` to use
+the earlier `ca0ff57` binary. Saved cards without a profile retain their previous solver.
+Low-μ beta proposals use a separate `dual_mu_beta_solver` with no optimized profile.
+Optional sparse perturbations use `sparse_solver` at revision `8fc440a` in either single μ
+or staged dual μ. Check this binary with `bootlab check-dual-mu --site <site> --sparse`.
+The external executables ship separately. With the site's environment loaded, run
+`bootlab check-dual-mu --site <site> --optimized` on a compute node. Omit the switch to
+check the original binary or use `--beta-proposals` for proposal runs. Submission checks the host file.
+Run and resume also verify the visible file, solver version and flags inside the site image before
+using run state. A different build requires separate validation and an updated pin.
+
+For an ordinary single-μ run, set `dual_mu = false` and omit dual-only controls.
+Saved cards without a dual setting retain single μ. A dedicated single-μ site may set
+`dynamical_sdp_sha256` to the lowercase digest of its absolute `dynamical_sdp` under
+a shared bind, with no generator override. Use explicit single μ on that site.
+The lead and post-handoff steps of a dual-μ run keep its pinned binary, omitting
+paired-only flags. Use distinct run directories when comparing kernels or profiles.
+
+Run `bootlab run examples/ising/run-dual-mu.toml` on a configured site for a ten-step check.
+Set `[skydive] dual_mu = true` for minimization with no boundary direction. The two raw trace targets
+`dual_mu_high_gap` and `dual_mu_low_gap` default to `1e-10` and `1e-12`. The solver divides tr(XY) by the
+total PSD row count to get μ. The entry limit stays at `1e-3` in this mode. The high target must be at
+most this limit. Give the targets disjoint windows of radius `centeringRThreshold` and keep both this
+radius and `[solver] dualityGapThreshold` below the low target. Large objectives can still lead to early
+termination on the normalized gap. Use quoted decimals and `0 < stepLengthReduction < 1`.
+
+Each call saves the high state, proposes an external move at low μ, restores the high state and
+applies `dualStepSize × raw_dp`. Mixed precision starts from the low target and uses the smaller of
+that target and the reported gap on later calls. Straight, near-full steps use
+`large_steps_dual_mu_growth` (default 2) when large steps are enabled.
+The cache lives in memory unless `dual_mu_cache_dir` points to a directory outside the checkpoint.
+Relative paths start in the run directory. Multi-node calls require a path under that shared directory.
+Every call creates its own private cache. Resume, retry and precision changes rebuild it.
+The journal records `solver_mode`, the effective entry limit and the solved coordinates. At the step
+limit, the point in `result.json` may be the proposed next point.
+
+### Adaptive dual μ and single μ finish
+
+For an explicit fixed-mode card, add `dual_mu_adaptive = true` under `[skydive]`.
+The kernel must emit `finite-mu low_state` before restoring the high state. Both configured
+trace targets serve as starting values and floors, with `100 × low ≤ high ≤ 1e-4`.
+The controller changes only the next call.
+
+* For the smaller of the two step lengths, multiply the high target by 4 below 0.01, by 2
+  from 0.01 to below 0.1, and by 0.5 above 0.8. Otherwise keep it. Clamp to its floor and 1e-4.
+* At the current point use the low primal objective P, dual objective D and trace T. For positive D,
+  round `0.01 × D × T / max(T, P-D)` down to a power of ten. Clamp between the low floor and
+  the new high target divided by 100. The relative width at the next point can differ.
+* Switch to single μ at the actual next point if P is negative or if the low target has reached
+  its floor and D is at most 100 times that floor. Otherwise a nonpositive D requests the low
+  floor first. A high interval enclosing zero alone cannot trigger the switch.
+
+The `dual_feedback` in `solves.jsonl` records low diagnostics and the next choice. Resume and
+retry follow the accepted source step, including its displacement, gradient and Hessian.
+The switch is permanent and keeps the same executable and checkpoint. Endpoint certification
+still requires the objective interval, residuals and gap.
+
+### Stable centering for adaptive dual μ
+
+For a dual μ executable supporting `--stableDualCentering True`, enable all three options under
+`[skydive]` in the minimization card.
+
+```toml
+[skydive]
+dual_mu = true
+dual_mu_adaptive = true
+dual_mu_stable_centering = true
+```
+
+Staged search enables stable centering. Only the active adaptive dual stage receives the kernel flag.
+Fixed dual μ, single μ finishing and EFM calls keep their original arguments. The same switching
+rules apply. Without relative entry a new run keeps the low target at its configured floor.
+A warm restart first honors both targets selected by the last
+accepted call. An inherited wider low target may subsequently stay fixed or tighten.
+
+Before increasing the high target, check progress against the low interval. The first-order estimate
+`−g·Δp` uses the low gradient and the actual, already damped displacement. Hold the high target
+if this estimate reaches 5% of D or the previous accepted lower bound minus P reaches 5% of that
+previous lower bound (`hold_progress`). Also hold it if D exceeds the previous upper bound
+(`hold_rebound`) or a zero crossing requires tightening the low target. The 5% rule is a search
+heuristic. A dual call using these rules records `dual_mu_stable_centering` in the journal.
+
+### Optional beta scan controls
+
+The pinned kernel keeps the original grid by
+default and restores the winning direction and step together. In dual-mu mode the low state still proposes
+the direction, the high state sets the safe step and damping is applied once. Historical trajectories may change.
+
+In the top level of `site.toml` list only executables supporting all four options. Use exact names or
+paths as selected by the site or generator. This example enables scanning for the optimized binary.
+Register other verified programs separately. The site generator preserves this list.
+
+```toml
+dual_mu_optimized_solver = "/shared/kernels/optimized/dynamical_sdp_dual_mu_3.0sky"
+beta_scan_solvers = ["/shared/kernels/optimized/dynamical_sdp_dual_mu_3.0sky"]
+```
+
+Add the desired options to the existing `[dynamical]` section in the run card.
+
+```toml
+betaRefineSteps = 4
+betaRefineThreshold = true
+betaScanFloor = "0.01"
+betaPrune = true
+```
+
+`betaRefineSteps` sets a nonnegative integer budget of extra probes, default 0. After a failed threshold
+search the solver can bisect both sides of an interior winner, keeping the first candidate on ties.
+`betaRefineThreshold` lets an early success spend that budget trying smaller betas with steps still
+strictly above `stepMaxThreshold`, provided this threshold is at least `stepMinThreshold`. A positive
+`betaScanFloor` permits halving below the grid and cannot exceed a nonnegative `betaScanMin`.
+`betaPrune` can skip an eigenvalue test only for a common step equal to the minimum of both sides.
+
+Single-point scans and positive `finiteDualityGapTarget` calls skip refinement. Dual-mu calls use beta 1.
+Refinement can start after a hot switch to single mu. If these options remain in the card, list the new
+executable too. Omit all four for older builds since even zero and false are passed to the solver.
+Offline replay needs no executable declaration. Endpoint checks still use the active step's thresholds.
+
+### Single-mu defaults and common steps
 
 Semantics follow the reference program's Skydive loop (and simpleboot's driver), with the differences below.
 Each step:
@@ -823,8 +968,7 @@ README's known limitations.
 <a id="current-bootstrap"></a>
 ## 19. Spinning operators: built-in models, the scan and Skydive (current bootstrap)
 
-DSD's Haskell code for spinning external operators (stress-tensors-3d, branch `jt-z2-charge-conjugation-invariant`
-478a3fd, on hyp-1.3.36) plugs in as a second PMP generator. Its physics (three-point structures, conservation,
+DSD's Haskell code for spinning external operators (stress-tensors-3d, on hyp-1.3.36) plugs in as a second PMP generator. Its physics (three-point structures, conservation,
 Ward identities, crossing) stays in upstream's Haskell, unchanged; what can be swapped stays data.
 
 **Built-in models.** A model card `bootlab-builtin/1` (JSON) replaces `bt-model/2` for these models: `generator`
@@ -1022,3 +1166,73 @@ linked when its saved paths, precision and gap identify the retained endpoint.
 When repeating the finish, `endpoint.new/` receives the whole new copy before `endpoint/` changes. If the job
 dies between the two renames, the old copy is in `endpoint.previous/`; the next copy restores it first.
 Repeated EFM stages use fresh directories. The summary sees a stage's `spectrum.json` only after both tables are written.
+
+## 21. bt-model/2 point tables: current scope
+
+`[feasibility] points` accepts a nonempty table of points in `[coords] names` order, with exact decimal
+strings for coordinates. `examples/ising/run-feasibility.toml` provides two example inputs, not precomputed
+physical classifications. Start with `bin/bootlab run <run.toml>` and continue the table with
+`bin/bootlab resume <run dir>`. The example runs `jump`. For a sign comparison, copy the card and set
+`[inputs] objective = "objective.toml"` and `[point] decide = "sign"` together.
+The built-in `[scan]` and Skydive keep their existing entry points.
+
+New point tables use `pmp2sdp_3.1.0` and `sdpb_3.1.0` by default for both decision modes.
+For a cross-check, copy the input card, set `sdpb_version = "3.0sky"` under `[feasibility]` and start a separate
+`run`. This selects both 3.0sky programs. Only `"3.1.0"` and `"3.0sky"` are accepted. Missing programs fail the
+run without a fallback. `feasibility-inputs.json` pins the pair, image and inputs, including the original pair
+for older runs without a version field. Local `stop` targets the selected solver. Each version uses its own
+SDP and checkpoints.
+
+- Coordinate names must be unique. Loading evaluates the spectrum at every point. For Sigma in `sign`,
+  `coeff` and `step` must be positive, and `shift` and `width` nonnegative. Use full supported option names
+  and Boolean switches in `[solver]`. The driver manages input, output and checkpoint paths. Skydive's
+  `bench`, `regress` and `efm` commands do not accept point tables.
+- Terminal decisions require a unique termination reason, primal and dual objectives, gap, both errors and
+  runtime in `out.txt`, with finite numbers. A jump requires the matching detection flag. Its residual need
+  not meet the feasibility threshold. An optimal solution requires a gap strictly below `dualityGapThreshold`.
+- Each new attempt and receipt stores `inputs_sha256` covering the `run_id`, inputs, image, programs and
+  site settings. Job-specific temporary mounts are excluded. Replay reconstructs the coordinates, spectrum,
+  objective and model settings and checks the exit code, output hash and restart chain back to a cold solve. Inconsistent
+  completed results block replay. An interrupted point without trusted checkpoint evidence starts cold.
+  Exit 15 qualifies for restart only with complete SIGTERM output. Journals and their tail backups must be
+  private regular files with a single link.
+- Only one node and one slot are currently supported, with cold starts between points: `[slots] count = 1` and
+  `[point] warm_start = "cold"`. Multi-node or concurrent slots, nearest-point warm starts and `[files]` budgets
+  are not implemented; their configurations are rejected. Completed points are recovered from the journal;
+  a controlled interruption can continue the same point from its checkpoint when the checks below pass.
+- `decide = "jump"` requires an empty `feasibility` objective normalized by the identity;
+  `decide = "sign"` requires the identity objective with Sigma navigator normalization. Decisions are numerical
+  results reported by the solver at the configured precision and thresholds, not independent rigorous proofs.
+- Primal and dual jumps yield `allowed` and `excluded`, respectively. Sign decisions require complete primal and
+  dual objectives, a consistent gap and residual evidence; matching signs decide the point, while a bound crossing
+  or touching zero gives `undecided` and stops. A cold point reaching the iteration limit or stalling is `skipped`;
+  timeout, abnormal exit or missing evidence stops the run without an allowed/excluded conclusion.
+- `queue.jsonl` and `points.jsonl` retain the table and attempts, including the program pair, coordinates, precision, solver
+  options, start provenance and raw output. Resume checks inputs and terminal results against their output.
+  New receipts bind each solve to per-file SDP hashes and its layout. After a solver exits with raw SIGTERM or
+  timeout evidence, they also save hashes of the current checkpoint generation and all rank files.
+  Multi-rank restarts also require a matching hash for `block_timings`, which determines block assignment.
+  The solver restarts from the interior-point state with a fresh iteration count. Same-point
+  continuation checks the output, options, coordinates, every file of the original SDP, node type, rank count,
+  precision, complete generation and hashes, then uses that original SDP. Missing or mismatched evidence,
+  including old receipts without those fields, causes a cold
+  retry. `start`, `source_attempt`, `source_generation` and `sdp_source_attempt` identify the checkpoint and SDP
+  sources; `warm_from` remains distinct for cross-point warm starts.
+
+Local Ising smoke test at Λ=5 with spins 0/1/2 and one rank, using `(0.5181, 1.4126, 0.956)` in
+`deltaSig, deltaEps, theta` order. Both versions ran `jump` and `sign` cold and resumed through the CLI after
+SIGTERM. All four combinations loaded the original SDP and checkpoint, preserved the source hashes and gave
+`excluded`. Within each combination, termination reason, primal and dual objectives, gap and both residuals
+matched the cold run as raw strings. The numerical trajectories differed between versions. This test covers
+the execution and decision paths at one spin truncation. It does not establish a boundary at higher spins or
+Λ=11.
+
+The local Λ=11 check used 16 MPI ranks and requested 785 bits. In the same coordinate order, A was
+`(0.518149, 1.412625, 0.96926)` and B was `(0.517075, 1.396575, 0.964)`. Both 3.1.0 and 3.0sky
+gave `allowed` for A and `excluded` for B with both `jump` and `sign`. All four runs used local `stop`
+during B and `resume` from its saved generation. The source hashes did not change. A was solved once,
+and resuming a completed table left the journal unchanged. Decisions and termination reasons agreed with
+earlier independent cold runs. The `sign` check set `dualityGapThreshold = "1e-20"`. A previous 3.1.0
+solve at the default `1e-6` returned an interval crossing zero for A and remains `undecided`. These two
+points cover regression only. A point-by-point comparison using Hyperion reference settings remains open.
+See [`design-search-algorithms.md`](design-search-algorithms.md) for the design.

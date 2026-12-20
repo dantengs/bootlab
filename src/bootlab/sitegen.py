@@ -15,12 +15,12 @@ import argparse
 import fnmatch
 import json
 import re
-import statistics
 import tomllib
 from datetime import date, time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .probe import MPI_ENV, scratch_options
+from .probe_pairs import STARTUP_PASS, multinode, select_pairs
 
 # The image's programs (not the cluster's)
 IMAGE_PROGRAMS = {"generator": "/opt/bootlab/bin/generator", "pmp2sdp": "pmp2sdp_3.0sky",
@@ -29,7 +29,6 @@ DRIVER_RESERVE_MB = 4096
 # layout.py: a second node only for a gain the bench shows
 MULTINODE_RULES = {"max_nodes": 3, "min_efficiency": 0.8, "min_gain": 1.15}
 COPY_STREAMS = 8
-STARTUP_PASS = 3          # every full-scale start-up of a transport passed
 
 
 def node_records(probe: dict) -> list:
@@ -108,30 +107,6 @@ def ib_ports_seen(records: list, pairs: list) -> dict:
     return ports
 
 
-def multinode(pairs: list, mask: set, local_types: set = None) -> tuple:
-    """(allowed, refused): type -> hosts that may solve together, and type -> (hosts, why not) for the pair-probed
-    types that are one node by default (several nodes only when the pair probe's rc start-ups all passed and the
-    type has a writable node-local disk; TCP or no local disk: one node unless run.toml says
-    allow_multinode). local_types: the types with a local disk (None: all)."""
-    ok, no = {}, {}
-    for p in pairs:
-        t = p["type"] if "type" in p else p["hosts"][0]
-        runs = [s for s in p.get("startup", []) if s.get("name") == "rc" and not s.get("skipped")]
-        passed = sum(1 for s in runs if s["exit"] == 0)
-        if "ib" in mask:
-            why = f"no IB (masked): MPI over TCP (pair probe {p.get('job')})"
-        elif len(runs) < STARTUP_PASS or passed < len(runs):
-            why = f"IB rc start-up passed {passed} of {len(runs)}, {STARTUP_PASS} needed (pair probe {p.get('job')})"
-        elif local_types is not None and t not in local_types:
-            why = f"no writable node-local disk (pair probe {p.get('job')})"
-        else:
-            ok.setdefault(t, set()).update(p["hosts"])
-            continue
-        hosts, whys = no.get(t, (set(), []))
-        no[t] = (hosts | set(p["hosts"]), whys + [why])
-    return ok, {t: (h, "; ".join(w)) for t, (h, w) in no.items() if t not in ok}
-
-
 def copy_network(pairs: list, mask: set):
     """The IPoIB network the pairs share (the copies' network), else Ethernet; None without a pair."""
     nets = [n for p in pairs for n in p.get("networks", []) if not ("ib" in mask and n["kind"] == "ipoib")]
@@ -181,25 +156,45 @@ def write_toml(d: dict, notes: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+def _site_paths(hand, binds):
+    paths = {k: hand[k] for k in ("sif", "python", "runs", "generator_wide") if k in hand}
+    if "beta_scan_solvers" in hand:
+        programs = hand["beta_scan_solvers"]
+        if not isinstance(programs, list) or not all(isinstance(p, str) and p.strip() for p in programs):
+            raise SystemExit("beta_scan_solvers must be a list of program names or paths")
+        paths["beta_scan_solvers"] = list(programs)
+    keys = ["dual_mu_solver", "dual_mu_beta_solver", "dual_mu_optimized_solver", "sparse_solver"]
+    if "dynamical_sdp_sha256" in hand:
+        if not hand.get("dynamical_sdp"):
+            raise SystemExit("dynamical_sdp_sha256 requires an explicit dynamical_sdp path")
+        paths["dynamical_sdp_sha256"] = hand["dynamical_sdp_sha256"]
+        keys.append("dynamical_sdp")
+    for key in keys:
+        if key not in hand:
+            continue
+        paths[key] = hand[key]
+        binary = PurePosixPath(paths[key])
+        if not binary.is_absolute() or ".." in binary.parts or len(binary.parts) < 3:
+            raise SystemExit(f"{key} must be an absolute path inside a shared kernel directory")
+        if not any(b and binary.is_relative_to(b) for b in binds):
+            binds.append(str(binary.parent))
+    return {**paths, "binds": binds}
+
+
 def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, known_hosts: str = None) -> tuple:
     """(site dict, notes, report lines)."""
     records = [masked(r, mask) for r in node_records(probe)]
-    pairs = probe.get("pairs", [])
     types = probe["types"]
-    for p in pairs:
-        p["type"] = next((t for t, v in types.items() if p["hosts"][0] in v["hosts"]), None)
+    plan = select_pairs(probe, records, mask, hand.get("multinode", {}))
+    allowed, refused = plan.allowed, plan.refused
     jobs = ", ".join(sorted({str(r["job"]) for r in records}))
-    report = [f"node probes: {jobs}; pair probes: {', '.join(str(p['job']) for p in pairs) or 'none'}"
+    report = [f"node probes: {jobs}; pair probes: {', '.join(str(p['job']) for p in plan.pairs) or 'none'}"
               + (f"; masked: {', '.join(sorted(mask))}" if mask else "")]
-    local_types = {t for t, v in types.items() for r in records if r["host"] in v["hosts"]
-                   and any(c.get("writable") and c.get("local_block_device") for c in r["local"])}
-    allowed, refused = multinode(pairs, mask, local_types)
-    # the copy and the cold read count only where a type solves on several nodes by default (one node by
-    # default copies nothing; IB masked: local scratch, one node)
-    pair_of = {h: p for p in pairs for t in [p.get("type")] if t in allowed for h in types.get(t, {}).get("hosts", [])}
-    report += [f"pair probe {p.get('job')} ({p.get('type')}) not in the scratch choice: one node by default"
-               for p in pairs if p.get("type") not in allowed]
-    scratch, basis, lines = choose_scratch(records, pair_of)
+    if plan.selected and not plan.route:
+        report.append("no common successful copy route among accepted pairs: shared scratch")
+    report += [f"pair probe {p.get('job')} ({p['type']}) not in the scratch choice: outside the accepted peers"
+               for p in plan.pairs if not set(p["hosts"]) <= allowed.get(p["type"], set())]
+    scratch, basis, lines = choose_scratch(records, plan.pair_of)
     measured = sorted({(r["shared"].get("where") or {}).get("realpath") or r["shared"]["path"] for r in records
                        if r["shared"].get("path")})
     pw = probe.get("plan", {}).get("shared_where") or {}
@@ -210,19 +205,18 @@ def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, 
     report += lines + [basis]
     shared_mp = records[0]["shared"].get("mountpoint")
     binds = [shared_mp] + ([scratch.split("/$USER")[0]] if scratch != "shared" else [])
-    seen = {} if "ib" in mask else ib_ports_seen(records, pairs)
+    seen = {} if "ib" in mask else ib_ports_seen(records, plan.selected or plan.pairs)
     ib = bool(seen)
-    prefix = copy_network(pairs, mask)
     eth = next((n for n in records[0]["nics"] if n["type"] == "ethernet" and n["ipv4"]
                 and not n["ipv4"][0].startswith("169.254.")), None)
-    paths = {k: hand[k] for k in ("sif", "python", "runs", "generator_wide") if k in hand}
+    paths = _site_paths(hand, binds)
     # a probe of one partition (probe plan --partition): its jobs go there, and the site has the probed types only
     partition = probe.get("plan", {}).get("partition")
     slurm = {**({"partition": partition} if partition else {}), **hand.get("slurm", {})}
     site_types = {t: v for t, v in types.items()
                   if not partition or any(r["host"] in v["hosts"] for r in records)}
-    site = {**paths, "binds": binds, "setup": "setup.sh",
-            **IMAGE_PROGRAMS, "scratch": scratch, "scratch_basis": basis, "driver_reserve_mb": DRIVER_RESERVE_MB,
+    site = {**IMAGE_PROGRAMS, **paths, "setup": "setup.sh",
+            "scratch": scratch, "scratch_basis": basis, "driver_reserve_mb": DRIVER_RESERVE_MB,
             "env_unset": ["OMPI_MCA_plm", "UCX_NET_DEVICES"],
             "slurm": slurm,
             "env": {**MPI_ENV, "UCX_TLS": "rc,self,sm" if ib else "tcp,self,sm"},
@@ -259,7 +253,11 @@ def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, 
         tail = "left out: another type is allowed" if allowed else "run.toml allow_multinode = true overrides it"
         for t, (_, w) in sorted(refused.items()):
             report.append(f"{t}: one node by default: {w}; {tail}")
-        if prefix:
+        method, prefix = plan.route or ("srun", None if plan.selected else copy_network(plan.pairs, mask))
+        if method == "ssh":
+            mn.update(transfer="ssh", ipoib_prefix=prefix, ssh=["ssh", "-o", "BatchMode=yes"],
+                      remote_setup=probe.get("plan", {}).get("apptainer_setup", "") or ":")
+        elif prefix:
             mn["copy_network"] = prefix
         mn.update(hand.get("multinode", {}))
         site["multinode"] = mn
@@ -310,9 +308,9 @@ def generate_local(probe: dict, hand: dict) -> tuple:
                   + (f", sdpb {sum(x['exit'] == 0 for x in m['sdpb'])} of {len(m['sdpb'])}" if "sdpb" in m else "")
                   + ")")
     report.append(f"memory guard: {'systemd' if g['available'] else 'rss'} ({g['why']})")
-    paths = {k: hand[k] for k in ("sif", "python", "runs", "generator_wide") if k in hand}
-    site = {**paths, "launcher": "local", "binds": [scratch.split("/$USER")[0]] if scratch != "shared" else [],
-            "setup": "setup.sh", **IMAGE_PROGRAMS, "scratch": scratch, "scratch_basis": basis,
+    paths = _site_paths(hand, [scratch.split("/$USER")[0]] if scratch != "shared" else [])
+    site = {**IMAGE_PROGRAMS, **paths, "launcher": "local",
+            "setup": "setup.sh", "scratch": scratch, "scratch_basis": basis,
             "driver_reserve_mb": DRIVER_RESERVE_MB, "memory_guard": "systemd" if g["available"] else "rss",
             "shared_measured_at": measured, "env_unset": ["OMPI_MCA_plm", "UCX_NET_DEVICES"],
             "env": {**MPI_ENV, "UCX_TLS": "self,sm"}, "mpi": {"transport": "local"},

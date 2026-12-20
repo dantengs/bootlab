@@ -22,12 +22,27 @@ EXACT = ["reason", "iterations", "climbed", "find_minimum"]
 CTX = decimal.Context(prec=500)
 
 
+def raw_digits(a: str, b: str):
+    """Preserve the input digits and keep the unrounded comparison separate from its display."""
+    if any(type(v) not in (str, int, decimal.Decimal) for v in (a, b)):
+        return f"invalid number ({a} vs {b})"
+    try:
+        x, y = decimal.Decimal(a), decimal.Decimal(b)
+        if not x.is_finite() or not y.is_finite():
+            return f"non-finite ({a} vs {b})"
+        if x == y:
+            return "all"
+        with decimal.localcontext(CTX) as ctx:
+            ctx.prec = max(ctx.prec, len(x.as_tuple().digits) + 20, len(y.as_tuple().digits) + 20)
+            rel = abs(x - y) / max(abs(x), abs(y))
+            return -rel.log10()
+    except (decimal.DecimalException, TypeError, ValueError):
+        return f"invalid number ({a} vs {b})"
+
+
 def digits(a: str, b: str):
-    a, b = CTX.create_decimal(a), CTX.create_decimal(b)
-    if a == b:
-        return "all"
-    rel = CTX.divide(abs(CTX.subtract(a, b)), max(abs(a), abs(b)))
-    return round(float(-rel.log10(CTX)), 1)
+    value = raw_digits(a, b)
+    return value if isinstance(value, str) else round(float(value), 1)
 
 
 def least(ds):
@@ -50,24 +65,26 @@ def row_lengths(matrix):
         return [len(row) if isinstance(row, list) else None for row in matrix]
 
 
-def compare(ours: dict, ref: dict) -> dict:
+def compare(ours: dict, ref: dict, *, measure=digits) -> dict:
     row = {"step": ours["step"]}
     for key in EXACT:
         row[key] = "same" if ours.get(key) == ref.get(key) else f"{ours.get(key)} != {ref.get(key)}"
-    if ours["verdict"] == "aborted":      # nothing else is read from a step the solver gave up on
+    if ours["verdict"] != ref.get("verdict", "stepped"):
+        row["verdict"] = f"{ours['verdict']} != {ref.get('verdict', 'stepped')}"
+    if ours["verdict"] == "aborted":
         return row
     for key in NUMBERS:
-        row[key] = digits(ours[key], ref[key])
+        row[key] = measure(ours.get(key), ref[key])
     for key in VECTORS:
         a, b = ours.get(key), ref[key]
         n = len(a) if isinstance(a, list) else None
-        row[key] = least([digits(x, y) for x, y in zip(a, b)]) if n == len(b) else f"length {n} != {len(b)}"
+        row[key] = least([measure(x, y) for x, y in zip(a, b)]) if n == len(b) else f"length {n} != {len(b)}"
     a, b = ours.get("hessian"), ref["hessian"]
     shape, expected = row_lengths(a), row_lengths(b)
     if shape != expected:
         row["hessian"] = f"row lengths {shape} != {expected}"
     else:
-        row["hessian"] = least([digits(x, y) for ra, rb in zip(a, b) for x, y in zip(ra, rb)])
+        row["hessian"] = least([measure(x, y) for ra, rb in zip(a, b) for x, y in zip(ra, rb)])
     return row
 
 
@@ -76,6 +93,8 @@ def check(run: Path, reference: Path = REFERENCE, min_digits: float = MIN_DIGITS
     stopped and resumed has the stopped call's record too); a call whose iterations are unknown is named, and
     so is an iteration count that differs after it."""
     every = run_steps(run)
+    if any("replay" in row for row in every):
+        raise ValueError("a replay cannot certify a solver regression")
     last = {}
     for r in every:
         last[r["step"]] = r
@@ -84,7 +103,23 @@ def check(run: Path, reference: Path = REFERENCE, min_digits: float = MIN_DIGITS
     unknown = [r for r in every if r.get("iterations_unknown")]
     ref = json.loads(Path(reference).read_text())["steps"]
     by_step = {r["step"]: r for r in ref}
-    rows = [compare(o, by_step[o["step"]]) for o in ours if o["step"] in by_step]
+    threshold = decimal.Decimal(str(min_digits))
+    if not threshold.is_finite() or threshold < 0:
+        raise ValueError("min_digits must be finite and nonnegative")
+    rows = [compare(o, by_step[o["step"]], measure=raw_digits) for o in ours if o["step"] in by_step]
+    bad = []
+    for row in rows:
+        for key, value in row.items():
+            if key == "step":
+                continue
+            if isinstance(value, decimal.Decimal):
+                failed = value < threshold
+                display = round(float(value), 1)
+                row[key] = f"{value:.12f} (below {threshold})" if failed and display >= threshold else display
+            else:
+                failed = value != ("same" if key in EXACT else "all")
+            if failed:
+                bad.append(f"step {row['step']} {key}: {row[key]}")
     cols = ["step", "x", "navigator", "ext_step", "gradient", "hessian", "primal", "dual", "gap", "alpha_p", "beta",
             *EXACT]
     lines = [f"bootlab {len(ours)} steps ({run}), reference {len(ref)} steps ({reference}); compared {len(rows)}",
@@ -95,8 +130,6 @@ def check(run: Path, reference: Path = REFERENCE, min_digits: float = MIN_DIGITS
     lines += [f"step {r['step']}: a call ended ({r['reason']}) and the step was done again; its iterations "
               + (f"unknown: {r['iterations_unknown']}" if r.get("iterations_unknown") else f"counted: {r.get('iterations')}")
               for r in stopped]
-    bad = [f"step {r['step']} {k}: {v}" for r in rows for k, v in r.items() if k != "step"
-           and (v != "same" if k in EXACT else v != "all" and (isinstance(v, str) or v < min_digits))]
     if unknown:
         first = min(r["step"] for r in unknown)
         bad = [b + (f" (step {first} has a call with its iterations unknown: the counts from there leave it out)"

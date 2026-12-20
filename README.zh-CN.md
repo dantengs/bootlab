@@ -1,12 +1,19 @@
 # bootlab
 
-**bootlab** 是在 Slurm 集群上做数值共形自举（conformal bootstrap）的轻量框架。
+**bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
+公开示例使用三维 Ising 模型，包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
 
-当前是**第一版，有意只做一种搜索算法：Skydive**（Liu、Simmons-Duffin、Su、van Rees 提出的 skydiving 算法，
-[arXiv:2307.13046](https://arxiv.org/abs/2307.13046)），适用于外部算符都是标量的三维 CFT，求解器是 SDPB 的
-`dynamical_sdp`。Navigator、可行性扫描与二分、Delaunay、OPE 扫描、带自旋的外部算符等以后再加，见[路线图](#路线图)。
+[English](README.md) · [更新记录](CHANGELOG.zh-CN.md) · [快速开始](#快速开始)
 
-[English](README.md)
+**首次运行**可用 [单 μ 示例](examples/ising/run-single-mu.toml)。它显式选择普通求解器。
+自适应双 μ、低 μ 多 β 提议与稀疏扰动需要另行安装并登记相应内核。
+
+**运行前请检查双 μ 内核。** 新建的标量 Navigator 最小化默认分阶段搜索，先用单 μ，再进入自适应双 μ。
+在已加载 Apptainer 的环境运行 `bootlab check-dual-mu --site <站点> --optimized`。新建适用卡默认使用统一回代、矩阵积复用和逐块筛查。[档位说明](docs/zh/hybrid-mu.md)包括批量求解、原算法对照和旧版续算。缺少指定内核时会提前报错。
+在 `[skydive]` 中写 `dual_mu = false` 可沿用原单 μ 程序和默认阈值。续算读取原卡。
+参见[部署与适用范围](docs/zh/interfaces.md#dual-mu)和[分阶段参数](docs/zh/hybrid-mu.md)。
+
+可显式启用[稀疏扰动后端](docs/zh/sparse-perturbations.md)。它需要独立内核，普通卡默认关闭。
 
 ## 工作方式
 
@@ -38,8 +45,7 @@ Skydive 每一步算当前点 `x` 及其 `k` 个邻点 `x + ε eᵢ`，求解一
   或运行第一步的实测来定；只用物理核，不用超线程。
 - **可移植**：集群探测（`bootlab probe`）测出节点型号、InfiniBand 端口、本地盘与共享盘、网络，`bootlab site gen`
   据此写出站点配置。主机上只要 Slurm 和 Apptainer，驱动用的 Python 3.12 从镜像里拷出。
-- **可续算**：求解器的检查点就在运行目录里；每写一条记录，bootlab 用硬链接留住那次求解的检查点，作业在任何时刻被杀，
-  都能从最后一条记录接着算。
+- **可续算**。BootLab 按保留策略管理检查点代次，续算前核对输入、日志和所选检查点。
 - **记录直白**：每次求解一行 JSON（`solves.jsonl`），结局在 `result.json`，每条命令和每个程序错误输出的末尾在 `driver.log`。
 
 与 simpleboot、Hyperion 的比较见 [docs/zh/comparison.md](docs/zh/comparison.md)。
@@ -73,7 +79,7 @@ sha256sum bootlab-exec-2026.11-r8.sif       # cfd59e85b0aefbf1c5f4585f5bf5460015
 ## 快速开始
 
 ```bash
-git clone <本仓库> bootlab && cd bootlab
+git clone https://github.com/dantengs/bootlab.git && cd bootlab
 module load apptainer                     # 或者用你的集群自己的办法让 apptainer 进 PATH
 ./install.sh --image /path/to/bootlab-exec-2026.11-r8.sif --sha256 cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
 
@@ -87,7 +93,7 @@ bin/bootlab site gen --probe probe/probe.json --hand mysite.hand.toml --out site
 echo 'site = "mysite"' >> bootlab.toml
 
 bin/bootlab regress                        # Ising Λ=11 三步，与参考值对照：PASS / FAIL
-bin/bootlab submit examples/ising/run.toml # 正式运行
+bin/bootlab submit examples/ising/run-single-mu.toml # 正式运行
 ```
 
 [用户教程](docs/zh/tutorial.md)逐步讲解，并给出每一步的期望输出。
@@ -115,7 +121,7 @@ bin/bootlab site gen --probe probe/probe.json --hand ws.hand.toml --out sites/ws
 echo 'site = "ws"' >> bootlab.toml
 
 bin/bootlab regress --wait                 # 在前台跑完：PASS / FAIL
-bin/bootlab submit examples/ising/run.toml # 后台运行（setsid nohup），日志在 runs/ 下
+bin/bootlab submit examples/ising/run-single-mu.toml # 后台运行（setsid nohup），日志在 runs/ 下
 bin/bootlab stop runs/<运行目录>            # 求解器先写好检查点；之后续算：
 bin/bootlab submit --resume runs/<运行目录>
 ```
@@ -135,24 +141,21 @@ bootlab 怎样选择：
 |---|---|---|
 | 用户教程：安装、探测、站点、运行、续算、读结果、回归 | [docs/en/tutorial.md](docs/en/tutorial.md) | [docs/zh/tutorial.md](docs/zh/tutorial.md) |
 | 开发者接口：每一层、每种文件格式、每个配置项 | [docs/en/interfaces.md](docs/en/interfaces.md) | [docs/zh/interfaces.md](docs/zh/interfaces.md) |
+| Skydive 驱动、执行模块和兼容入口 | — | [docs/zh/runtime-modules.md](docs/zh/runtime-modules.md) |
+| 双 μ、β 扫描、逐块筛查的原理、复用边界和性能验收 | — | [docs/zh/optimization.md](docs/zh/optimization.md) |
 | 与 simpleboot、Hyperion 的比较 | [docs/en/comparison.md](docs/en/comparison.md) | [docs/zh/comparison.md](docs/zh/comparison.md) |
 | 用 AI 助手写新模型 | [docs/en/writing-models-with-ai.md](docs/en/writing-models-with-ai.md) | [docs/zh/writing-models-with-ai.md](docs/zh/writing-models-with-ai.md) |
-| 设计稿（尚未实现）：可行性判定、二分、Delaunay 搜索与 navigator | [docs/en/design-search-algorithms.md](docs/en/design-search-algorithms.md) | [docs/zh/design-search-algorithms.md](docs/zh/design-search-algorithms.md) |
+| 搜索算法设计与扩展方向 | [docs/en/design-search-algorithms.md](docs/en/design-search-algorithms.md) | [docs/zh/design-search-algorithms.md](docs/zh/design-search-algorithms.md) |
 
 ## 路线图
 
-第一版只做 Skydive 是有意的：先用一种算法把三层搭起来、与参考程序逐步对照通过，再加别的。以后每一项都只往同一个骨架上加东西，
-不改两个固定接口。先后顺序不定。
-
-- **Navigator**（用 `sdpb` 和 `approx_objective` 极小化 navigator 函数）。
-- **可行性扫描与二分**：互相独立的点用 Slurm 作业数组。
-- **Delaunay 区域搜索、OPE 扫描、极值泛函（EFM）谱提取。**
-- **`bootlab bench` 的其余部分**：现在它测单节点上求解器的进程数；block 表、`pmp2sdp` 的实例数和多节点以后再加。
-- **带自旋的外部算符**（守恒流、应力张量的自举）：另写一个 PMP 生成器，输出同一种 PMP 格式。
+现有点表支持给定坐标的可行性判定。后续工作可扩展到自动二分、Delaunay 区域搜索和更多外部算符。
+[搜索算法设计](docs/zh/design-search-algorithms.md)记录了这些方向的设计取舍。
 
 ## 已知限制
 
-- 只支持 d = 3、外部算符全是标量（生成器的 `bt-model/2` 格式和 scalar_blocks 的限制）。
+- 公开运行卡覆盖三维 Ising 标量模型。其他模型需独立验证生成器、求解器和归一化约定。
+
 - 把 simpleboot 的 AutoEqu/VBlock 文件转成 `bt-model/2` 的转换器在作者的工具链里，不在这次发布里；模型要手写或者借助 AI
   助手来写（[指南](docs/zh/writing-models-with-ai.md)）。
 - 只在一个集群上开发和测试过（四种节点型号、InfiniBand、经 IPoIB 的 NFS）。探测和生成站点就是为别的集群准备的，但还没在别的

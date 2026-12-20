@@ -8,8 +8,8 @@ Features:
   - Endpoint: orange star (marker='*', color='orange').
   - Trajectory line: thin dashed line connecting steps in order.
 - Multi-dimensional projection:
-  - Auto-detects coordinates; supports --x and --y flags (names, aliases like s, v, t, or indices).
-  - Defaults to (Delta_s, Delta_v) if available.
+  - Auto-detects coordinates; supports --x and --y flags (names, aliases, or indices).
+  - Use explicit axes to override the default projection.
   - Supports --all to generate pairwise projection multi-subplot panel.
   - Supports --with-nvg to include a convergence diagnostic panel (N and gap vs step).
   - Supports --3d for 3D trajectory visualization.
@@ -21,7 +21,7 @@ Usage:
 
 Examples:
     python tools/plot_skydive.py ./run_dir
-    python tools/plot_skydive.py ./run_dir --x deltaS --y deltaV -o trajectory_sv.png
+    python tools/plot_skydive.py ./run_dir --x deltaSig --y deltaEps -o trajectory.png
     python tools/plot_skydive.py ./run_dir --all -o all_projections.png
     python tools/plot_skydive.py ./run_dir --with-nvg -o diag.png
 """
@@ -1190,13 +1190,13 @@ def print_summary(data: dict):
 
 
 def parse_pairs_arg(pairs_str: str, coords: List[str]) -> List[Tuple[int, int]]:
-    """Parse string specifying projection pairs, e.g. 's,v; s,t; v,t'."""
+    """Parse string specifying projection pairs, e.g. '0,1; 0,2; 1,2'."""
     raw_pairs = [p.strip() for p in pairs_str.split(";") if p.strip()]
     pairs = []
     for rp in raw_pairs:
         parts = [p.strip() for p in re.split(r"[,/\s]+", rp) if p.strip()]
         if len(parts) != 2:
-            raise ValueError(f"Pair '{rp}' must specify exactly two coordinates, e.g. 'deltaS,deltaV'")
+            raise ValueError(f"Pair '{rp}' must specify exactly two coordinates, e.g. 'deltaSig,deltaEps'")
         pairs.append((match_coord_index(parts[0], coords), match_coord_index(parts[1], coords)))
     return pairs
 
@@ -1210,11 +1210,11 @@ def main():
     parser.add_argument("--host", default=None,
                         help="Remote SSH host to fetch run data from (optional if path is host:/path)")
     parser.add_argument("--dims", "-d", "--coords", dest="dims",
-                        help="Comma- or space-separated list of dimensions to plot (e.g. 'deltaS,deltaV,deltaT', 's,v,t', or '0,1,2')")
+                        help="Comma- or space-separated list of dimensions to plot (e.g. 'deltaSig,deltaEps,theta' or '0,1,2')")
     parser.add_argument("--pairs",
-                        help="Explicit list of 2D projection pairs (e.g. 'deltaS,deltaV; deltaS,deltaT')")
-    parser.add_argument("--x", "-x", help="Coordinate name, alias, or index for horizontal axis (e.g. deltaS, s, 1)")
-    parser.add_argument("--y", "-y", help="Coordinate name, alias, or index for vertical axis (e.g. deltaV, v, 0)")
+                        help="Explicit list of 2D projection pairs (e.g. 'deltaSig,deltaEps; deltaSig,theta')")
+    parser.add_argument("--x", "-x", help="Coordinate name, alias, or index for horizontal axis (e.g. deltaSig or 0)")
+    parser.add_argument("--y", "-y", help="Coordinate name, alias, or index for vertical axis (e.g. deltaEps or 1)")
     parser.add_argument("--z", "-z", help="Coordinate name, alias, or index for 3D depth axis")
     parser.add_argument("--3d", dest="is_3d", action="store_true",
                         help="Plot 3D trajectory (uses --x,--y,--z or first 3 dimensions in --dims)")

@@ -18,6 +18,7 @@ FIXTURES = ROOT / "tests" / "fixtures"   # tools/make_test_fixture.py
 sys.path.insert(0, str(ROOT / "src"))
 
 from bootlab import cli, execute, inputs, layout  # noqa: E402
+from test_precision import marked_rank
 
 SITE = execute.load_site("lab", FIXTURES)
 L23 = ROOT / "tests" / "fixtures" / "runs" / "seven" / "run-l23.toml"
@@ -102,7 +103,7 @@ class Checkpoint(unittest.TestCase):
             for r in range(ranks):
                 (self.ck / f"checkpoint_{meta['backup']}_{r}").unlink(missing_ok=True)
         for r in range(ranks // 2 if partial else ranks):
-            (self.ck / f"checkpoint_{g}_{r}").write_text(f"{g} {r}")
+            (self.ck / f"checkpoint_{g}_{r}").write_bytes(marked_rank(f"{g} {r}"))
         if partial:
             return
         (self.ck / "checkpoint_new.json").write_text(json.dumps({"current": g, "backup": g - 1}))
@@ -122,14 +123,14 @@ class Checkpoint(unittest.TestCase):
         self.record(1)
         self.save(3), self.save(4), self.save(5, partial=True)
         self.assertFalse((self.ck / "checkpoint_2_0").exists())
-        self.assertEqual(cli.resume_layout(self.run_dir, SITE), {**self.LAY, "generation": 2})
+        self.assertEqual(cli.resume_layout(self.run_dir, SITE), {**self.LAY, "generation": 2, "rank_bytes": [148] * 4})
         self.assertTrue(cli.place_checkpoint(self.r, self.run_dir, 4))
         self.assertEqual(sorted(f.name for f in self.ck.iterdir()),
                          ["block_timings", "checkpoint.json"] + [f"checkpoint_2_{r}" for r in range(4)] + ["kept"])
         self.assertEqual(execute.generation(self.ck), 2)
-        self.assertEqual((self.ck / "checkpoint_2_3").read_text(), "2 3")
+        self.assertEqual((self.ck / "checkpoint_2_3").read_bytes(), marked_rank("2 3"))
         self.save(3)          # the resumed call saves over the killed one's names
-        self.assertEqual((self.ck / "checkpoint_2_3").read_text(), "2 3")
+        self.assertEqual((self.ck / "checkpoint_2_3").read_bytes(), marked_rank("2 3"))
         self.assertIn("generation 2 kept for record 1", self.logged[-1])
 
     def test_record_without_a_generation(self):
@@ -150,7 +151,7 @@ class Checkpoint(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (self.ck / "kept").iterdir()), ["2"])
 
     def test_checkpoint_from_before_kept(self):
-        """A run's checkpoint/ from 80f63f6 (its last call's generation, layout.json or none): hot, kept for
+        """A run's checkpoint/ from earlier releases (its last call's generation, layout.json or none): hot, kept for
         the last record."""
         self.save(6), self.save(7)
         self.record(1)
@@ -158,7 +159,7 @@ class Checkpoint(unittest.TestCase):
         self.assertEqual(execute.generation(self.ck), 7)
         self.assertEqual(len(list(self.ck.glob("checkpoint_6_*"))), 0)
         self.assertEqual(json.loads((self.ck / "kept" / "1" / "layout.json").read_text()),
-                         {**self.LAY, "generation": 7})
+                         {**self.LAY, "generation": 7, "rank_bytes": [148] * 4})
 
     def test_layout_changed_or_none(self):
         self.save(1)
@@ -171,7 +172,7 @@ class Checkpoint(unittest.TestCase):
         self.assertIsNone(cli.resume_layout(self.run_dir, SITE))
 
     def test_processes_changed(self):
-        """Same nodes and node type, other processes a node (80f63f6's resume_path: ppn 96 for 128 -> cold):
+        """Same nodes and node type, other processes a node (the old resume_path: ppn 96 for 128 -> cold):
         the kept generation has the other number of rank files, so cold."""
         self.save(1)
         execute.keep_generation(self.ck, 1, self.LAY), self.record(1)
@@ -249,7 +250,7 @@ class Checkpoint(unittest.TestCase):
         self.assertTrue(cli.place_checkpoint(self.r, self.run_dir, 4))
         self.assertEqual(execute.generation(self.ck), 2)
         self.assertEqual(self.kept(), [1, 2])
-        self.assertEqual((self.ck / "kept" / "1" / "checkpoint_1_0").read_text(), "1 0")
+        self.assertEqual((self.ck / "kept" / "1" / "checkpoint_1_0").read_bytes(), marked_rank("1 0"))
 
     def test_keep_checkpoints_checked(self):
         run = {"skydive": {}}

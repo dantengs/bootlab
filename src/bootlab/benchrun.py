@@ -12,10 +12,12 @@ import json
 import re
 import threading
 import time
+from itertools import pairwise
 from pathlib import Path
 
 from . import bench, execute, pmp, precision
 from .probe import cpu
+from .solver_modes import mode_settings
 
 ITERATIONS = 12
 SKIP = 3                  # the first iterations are not steady (the start, the first factorizations)
@@ -32,9 +34,12 @@ def procs_to_try(cores: int) -> list:
 def steady_seconds(text: str):
     """Seconds per iteration from an iteration table, after the first SKIP iterations: (t_last - t_first) /
     (n_last - n_first) over the rows from SKIP + 1 on. The table's seconds are whole, so the error is about
-    1 s over the iterations counted. None with fewer than two such rows."""
-    rows = [(int(n), int(t)) for n, t in _ROW.findall(text) if int(n) > SKIP]
-    if len(rows) < 2 or rows[-1][0] == rows[0][0]:
+    1 s over the iterations counted. Ignore resets and intervals below the clock's resolution."""
+    rows = [(int(n), int(t)) for n, t in _ROW.findall(text)]
+    if any(n2 <= n1 or t2 < t1 for (n1, t1), (n2, t2) in pairwise(rows)):
+        return None
+    rows = [(n, t) for n, t in rows if n > SKIP]
+    if len(rows) < 2 or rows[-1][1] <= rows[0][1]:
         return None
     return (rows[-1][1] - rows[0][1]) / (rows[-1][0] - rows[0][0])
 
@@ -51,25 +56,27 @@ def precisions(problem) -> list:
     ladder's choice at gap_upper_limit (the first call's, skydive's loop) before it."""
     full = problem.solver_precision()
     o = problem.run.get("skydive", {})
-    low = precision.choose(full, o["gap_upper_limit"]) if o.get("mixed_precision") else full
+    low = precision.choose(full, mode_settings(o).initial_sizing_gap) if o.get("mixed_precision") else full
     return list(dict.fromkeys([low, full]))
 
 
 class NodeRise:
     """The largest rise of the node's MemTotal - MemAvailable while the block runs, MB, sampled every 2 s."""
     def __enter__(self):
-        self.base, self.mb, self.on = execute.node_used_mb(), 0.0, True
+        self.base, self.mb = execute.node_used_mb(), 0.0
+        self.stop = threading.Event()
         self.thread = threading.Thread(target=self.watch, daemon=True)
         self.thread.start()
         return self
 
     def watch(self):
-        while self.on:
+        while True:
             self.mb = max(self.mb, execute.node_used_mb() - self.base)
-            time.sleep(2)
+            if self.stop.wait(2):
+                return
 
     def __exit__(self, *exc):
-        self.on = False
+        self.stop.set()
         self.thread.join()
 
 
@@ -87,7 +94,6 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
     full = problem.solver_precision()
     wide = problem.wide_scalar
     scratch = pmp.work_dir(scratch, wide)
-    program = f"{pmp.generator_program(site, wide)} pmp" if wide else "scalars-3d-exec pmp"
     for bits in precisions(problem):
         out = scratch / f"pmp-{bits}"
         req = pmp.write_request(problem, model_file, {"c": x}, out, scratch / f"blocks-{bits}", node.cores, bits)
@@ -95,13 +101,13 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
             t = pmp.generate(site, node, req, work / f"generator-{bits}", wide=wide)
         lists = pmp.pmp_lists(out, ["c"])
         rows["generator"].append({**what, "precision": bits, "points": 1, "cores": node.cores,
-                                  "program": program, "wall": round(t, 1),
+                                  "program": f"{pmp.generator_program(site, wide)} pmp", "wall": round(t, 1),
                                   "node_gb": round(rise.mb / 1024, 1), "source": source})
         t = time.time()
         sdps, (w,) = execute.build_sdps(site, node, lists, scratch / f"sdp-{bits}", bits, work / f"sdp-{bits}", 1, per)
         wall = round(time.time() - t, 1)
         n, blocks = execute.sdp_size(sdps["c"])
-        rows["sdp_build"].append({**what, "N": n, "blocks": blocks, "precision": bits, "program": "pmp2sdp 3.0sky",
+        rows["sdp_build"].append({**what, "N": n, "blocks": blocks, "precision": bits, "program": site.pmp2sdp,
                                   "instances": 1, "procs": per, "sdps": 1, "wall": wall, "per_sdp": wall,
                                   "peak_gb_per_instance": round(w["held_mb"] / 1024, 2), "held_mb": w["held_mb"],
                                   "cgroup_peak_mb": w["cgroup_peak_mb"], "source": source})
@@ -116,7 +122,8 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
         out_log = work / f"sdpb-{p}.out"
         code = execute.launch(site, node, argv, p, 1, node.mem_mb - site.driver_reserve_mb, True, out_log,
                               hosts=node.solo()).wait()
-        s = steady_seconds(out_log.read_text(errors="replace"))
+        # Reaching --maxIterations normally exits 0. A failed step may still have printed a table.
+        s = steady_seconds(out_log.read_text(errors="replace")) if code == 0 else None
         log(f"sdpb {p} processes: exit {code}, " + (f"{s:.3f} s/iter" if s is not None else "no steady time"))
         if s is None:
             continue

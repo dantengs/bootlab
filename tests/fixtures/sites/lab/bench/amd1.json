@@ -1059,7 +1059,7 @@
  "generator": [
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build 72bbd47a)",
+   "program": "scalars-3d-exec pmp (build 1)",
    "cores": 128,
    "pieces": 148,
    "wall": 1338.4,
@@ -1072,7 +1072,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "plans on workers only (BOOTLAB_PMP_FIRST=parts, PIECES=1, FIND=label)",
    "cores": 128,
    "pieces": 148,
@@ -1086,7 +1086,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "plans on workers, pieces first, 1 piece a core, find by label",
    "cores": 128,
    "pieces": 148,
@@ -1100,7 +1100,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "plans on workers, pieces first, 4 pieces a core, find by label",
    "cores": 128,
    "pieces": 560,
@@ -1114,7 +1114,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "plans on workers, pieces after the other parts, 1 piece a core, find by place",
    "cores": 128,
    "pieces": 148,
@@ -1128,7 +1128,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build f3065bee)",
+   "program": "scalars-3d-exec pmp (build 3)",
    "settings": "plans on workers, pieces first, 4 pieces a core, find by place",
    "cores": 128,
    "pieces": 560,
@@ -1142,7 +1142,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build 72bbd47a)",
+   "program": "scalars-3d-exec pmp (build 1)",
    "cores": 128,
    "pieces": 148,
    "wall": 1310.7,
@@ -1155,7 +1155,7 @@
   },
   {
    "problem": "seven L=23, one Skydive step: 8 points, 700 parts, 4 normalizations of 55776 terms",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 128,
    "pieces": 560,
    "wall": 670.6,
@@ -1168,7 +1168,7 @@
   },
   {
    "problem": "ising L=11, one Skydive step: 4 points",
-   "program": "scalars-3d-exec pmp (build 72bbd47a)",
+   "program": "scalars-3d-exec pmp (build 1)",
    "cores": 128,
    "pieces": 174,
    "wall": 15.4,
@@ -1180,7 +1180,7 @@
   },
   {
    "problem": "ising L=11, one Skydive step: 4 points",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 128,
    "pieces": 525,
    "wall": 10.3,
@@ -1192,7 +1192,7 @@
   },
   {
    "problem": "ising-l19 L=19, one Skydive step: 4 points",
-   "program": "scalars-3d-exec pmp (build 72bbd47a)",
+   "program": "scalars-3d-exec pmp (build 1)",
    "cores": 128,
    "pieces": 132,
    "wall": 41.8,
@@ -1204,7 +1204,7 @@
   },
   {
    "problem": "ising-l19 L=19, one Skydive step: 4 points",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 128,
    "pieces": 528,
    "wall": 34.6,
@@ -1216,7 +1216,7 @@
   },
   {
    "problem": "ising-gff, one Skydive step: 4 points",
-   "program": "scalars-3d-exec pmp (build 72bbd47a)",
+   "program": "scalars-3d-exec pmp (build 1)",
    "cores": 128,
    "pieces": 12,
    "wall": 7.2,
@@ -1228,7 +1228,7 @@
   },
   {
    "problem": "ising-gff, one Skydive step: 4 points",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 128,
    "pieces": 12,
    "wall": 8.5,
@@ -1240,14 +1240,14 @@
   },
   {
    "problem": "seven L=23, the centre only",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 128,
    "wall": 211.0,
    "source": "measured on a amd1 node (128 physical cores)"
   },
   {
    "problem": "seven L=27, the centre only",
-   "program": "scalars-3d-exec pmp (build 56ed4e70)",
+   "program": "scalars-3d-exec pmp (build 2)",
    "cores": 128,
    "wall": 459.3,
    "source": "measured on a amd1 node (128 physical cores)"

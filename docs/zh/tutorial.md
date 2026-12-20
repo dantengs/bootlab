@@ -291,10 +291,12 @@ infinitesimal   = "1e-20"
 - 谱里的值可以引用点参数：`delta = "deltaSig + 2"`。引用的参数如果不是模型坐标，就成为额外的搜索坐标，接在模型坐标后面。
 - `inputs.load` 把所有内容检查一遍，错误一次全部列出；没有错误才开跑。
 
+本教程用 [显式单 μ 运行卡](../../examples/ising/run-single-mu.toml) 演示标准镜像。默认卡 `run.toml` 在符合条件时会选择另行安装的双 μ 内核。
+
 不交作业、只检查输入：
 
 ```bash
-bin/bootlab submit --dry examples/ising/run.toml
+bin/bootlab submit --dry examples/ising/run-single-mu.toml
 ```
 
 它读入并检查输入、选节点，打印 `sbatch` 命令但不执行（命令已按 shell 规则加引号，可以直接复制执行）。
@@ -302,7 +304,7 @@ bin/bootlab submit --dry examples/ising/run.toml
 ## 6. 运行
 
 ```bash
-bin/bootlab submit examples/ising/run.toml
+bin/bootlab submit examples/ising/run-single-mu.toml
 ```
 
 `submit` 选节点（默认一台；多台见第 8 节），打印理由和 `sbatch` 命令，然后提交。作业输出在 `runs/slurm-<作业号>.out`；运行目录是

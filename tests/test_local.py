@@ -1,6 +1,7 @@
 """Tests that need no cluster: python -m unittest discover -s tests (from the repository root)."""
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -271,6 +272,23 @@ class SdpWaves(unittest.TestCase):
 
     MB = 2 ** 20
 
+    def test_scope_lookup_retries_startup_then_reuses_path(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        site = SimpleNamespace(pmp2sdp="converter", memory_guard="systemd", driver_reserve_mb=0)
+        node = execute.Node("h", "local", 1, 1000, launcher="local", cpus=[0])
+        proc = mock.Mock()
+        proc.poll.side_effect = [None, None] * 3 + [0]
+        proc.wait.side_effect = [subprocess.TimeoutExpired("converter", 0.2)] * 2 + [0, 0]
+        with mock.patch.object(execute, "launch", return_value=proc), \
+                mock.patch.object(execute, "node_used_mb", return_value=200), \
+                mock.patch.object(execute, "scope_cgroup", side_effect=[None, Path("scope")]) as lookup, \
+                mock.patch.object(execute, "scope_memory", side_effect=[(20, 25, 1000), (40, 45, 1000)]):
+            _, (wave,) = execute.build_sdps(site, node, {"c": "c.nsv"}, ROOT, 512, ROOT, 1, 1)
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(wave["held_mb"], 40)
+        self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=execute.SAMPLE_SECONDS)] * 3 + [mock.call()])
+
     def run_waves(self, count, instances, current_mb, file_mb=300, shmem_mb=100):
         from types import SimpleNamespace
         from unittest import mock
@@ -290,12 +308,18 @@ class SdpWaves(unittest.TestCase):
                 self.polls -= 1
                 return None if self.polls > 0 else 0
 
-            def wait(self):
+            def wait(self, timeout=None):
+                if timeout is not None and self.polls > 0:
+                    raise subprocess.TimeoutExpired("srun", timeout)
                 return 0
 
         def start(cmd, log, env=None):
             d = job / f"step_{len(started)}" / "user"       # where Slurm puts --mem
             d.mkdir(parents=True)
+            pid = str(100 + len(started))
+            (d / "cgroup.procs").write_text(pid)
+            (tmp / pid).mkdir()
+            (tmp / pid / "cmdline").write_bytes("\0".join(cmd[cmd.index("pmp2sdp"):]).encode() + b"\0")
             mem = next(int(str(c)[6:-1]) for c in cmd if str(c).startswith("--mem="))
             (d / "memory.current").write_text(str(current_mb * self.MB))
             (d / "memory.stat").write_text(f"anon 1\nfile {file_mb * self.MB}\nshmem {shmem_mb * self.MB}\n")
@@ -308,7 +332,9 @@ class SdpWaves(unittest.TestCase):
             cancelled.append(argv[1])
 
         pmps = {f"p{i}": tmp / f"p{i}.nsv" for i in range(count)}
+        observe = execute.conversion_step
         with mock.patch.object(execute, "job_cgroup", lambda: job), \
+                mock.patch.object(execute, "conversion_step", lambda d, argv: observe(d, argv, proc=tmp)), \
                 mock.patch.object(execute, "node_used_mb", lambda: 500.0), \
                 mock.patch.object(execute, "start", start), mock.patch.object(execute, "SAMPLE_SECONDS", 0), \
                 mock.patch.object(execute.subprocess, "run", scancel), \
