@@ -7,6 +7,10 @@
 （arXiv:2612.33256）并开源 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563)。
 论文第 4.6 节和附录 B 介绍了三维 Ising 的采样矩阵更新、热启动、切向预测与法向校正。这里的 O(2) 方程、参数和实测结果来自 BootLab 的适配。
 
+[BibTeX 文件](references.bib)分别收录了论文和[上游推荐的软件引用](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563#citation-and-attribution)。
+Σ-Navigator 方法见 [Reehorst 等](https://arxiv.org/abs/2104.09518)。补丁以[上游 Ising 算例](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/benchmarks/pmp_ising3d/ising3d_navigator_rs)为基础。
+求解器与算术库采用 [Apache-2.0](LICENSE-SDPX)，格式转换库 [`sdpx-pmp` 采用 MIT](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/pmp/LICENSE)。
+
 两条路径共用同一个有限模型，求解过程不同。
 
 - `bootlab navigator` 直接调用 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563) 的实验程序。每次参数求值都求解半正定规划（SDP）。搜索可以用上一个解热启动。每个 `point` 命令自行冷启动。

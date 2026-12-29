@@ -7,6 +7,12 @@
 (arXiv:2612.33256) and for releasing [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563).
 Section 4.6 and Appendix B describe the Ising benchmark with sampled updates, warm starts, tangent prediction and normal correction. The O(2) equations, parameters and measurements here belong to the BootLab adaptation.
 
+The [BibTeX file](references.bib) includes the paper and the [upstream software entry](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563#citation-and-attribution).
+The Σ-navigator method follows [Reehorst et al.](https://arxiv.org/abs/2104.09518).
+The patches target the [Ising benchmark](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/benchmarks/pmp_ising3d/ising3d_navigator_rs).
+The solver and arithmetic crates use [Apache-2.0](LICENSE-SDPX). The external converter crate
+[`sdpx-pmp` uses MIT](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/pmp/LICENSE).
+
 The same finite mixed-correlator problem supports two independent paths.
 
 - `bootlab navigator` calls the experimental [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563) benchmark. Each evaluation solves a semidefinite program (SDP). A search can warm-start from a previous solution. Each separate `point` command starts cold.

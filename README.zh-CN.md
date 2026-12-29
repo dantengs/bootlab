@@ -189,8 +189,16 @@ BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT �
 - **scalar_blocks**，作者 Walter Landry、David Simmons-Duffin、Petr Kravchuk
   （[gitlab.com/bootstrapcollaboration/scalar_blocks](https://gitlab.com/bootstrapcollaboration/scalar_blocks)），在生成器内部计算共形 block。
 
-在发表的工作中用到 bootlab 时，请引用它所运行的方法和程序：
+## 参考文献
 
+发表时请按实际使用的方法和程序引用。[O(2) 的 BibTeX 文件](tools/sdpx_navigator/references.bib)分别收录了 Yongjun Xu 的论文和 SDPX.rs 软件条目。
+
+- Yongjun Xu, *SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap* (2026)，
+  [arXiv:2612.33256](https://arxiv.org/abs/2612.33256)。另见 [SDPX.rs 1.0.0 的软件引用](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563#citation-and-attribution)。
+- F. Kos, D. Poland, D. Simmons-Duffin and A. Vichi, *Bootstrapping the O(N) Archipelago*,
+  JHEP 11 (2015) 106, [arXiv:1504.07997](https://arxiv.org/abs/1504.07997).
+- S. M. Chester et al., *Carving out OPE space and precise O(2) model critical exponents*,
+  JHEP 06 (2020) 142, [arXiv:1912.03324](https://arxiv.org/abs/1912.03324).
 - D. Simmons-Duffin, *A Semidefinite Program Solver for the Conformal Bootstrap*, JHEP 06 (2015) 174,
   [arXiv:1502.02033](https://arxiv.org/abs/1502.02033).
 - W. Landry and D. Simmons-Duffin, *Scaling the semidefinite program solver SDPB*,
@@ -210,6 +218,8 @@ BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT �
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。Copyright (c) 2026 dantengs。
+
+[O(2) Navigator](tools/sdpx_navigator/README.zh-CN.md) 保留了 SDPX.rs 的[许可证](tools/sdpx_navigator/LICENSE-SDPX)和[上游声明](tools/sdpx_navigator/NOTICE-SDPX)。
 
 可选的 [Skydive 内核](tools/sdpx_skydive/README.zh-CN.md) 改编了 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs) 的部分代码，保留 [Apache-2.0 许可](tools/sdpx_skydive/LICENSE-SDPX)和[原始声明](tools/sdpx_skydive/NOTICE-SDPX)。SDPB 补丁中的上游代码保留 [MIT 声明](tools/sdpx_skydive/LICENSE-SDPB)。
 
