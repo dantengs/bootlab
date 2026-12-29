@@ -2,7 +2,7 @@
 
 **bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
 三维 Ising 示例包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
-可选的 [O(2) Σ-Navigator 实验](tools/sdpx_navigator/README.zh-CN.md)支持独立 SDPX 求解、切片变号搜索和同一模型的单 μ Skydive。
+可选的 [O(2) Σ-Navigator 实验](tools/sdpx_navigator/README.zh-CN.md)支持独立 SDPX 求解、切片变号搜索、[边界追踪](tools/sdpx_navigator/README.zh-CN.md#追踪边界并复核)和同一模型的单 μ Skydive。
 
 [English](README.md) · [更新记录](CHANGELOG.zh-CN.md) · [快速开始](#快速开始)
 
@@ -167,6 +167,12 @@ bootlab 怎样选择：
   （经 systemd 用户 scope 做 pmp2sdp 的内存看门狗）和 `submit --systemd`（把驱动作为 systemd 用户 unit 启动）。
 
 ## 致谢
+
+**特别感谢 Yongjun Xu** 撰写论文
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+（arXiv:2612.33256）并开源 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563)。
+BootLab 将论文第 4.6 节图 8 的三维 Ising Σ-Navigator 示例适配到 O(2) 混合关联函数模型。
+[Skydive 内核](tools/sdpx_skydive/README.zh-CN.md#来源与许可)也改编了上游的精确点积和半正定锥步长估计算法。
 
 BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT 许可证运行它们的程序。[可选的 Skydive 构建工具](tools/sdpx_skydive/README.zh-CN.md)包含 SDPB 补丁和改编自 SDPX.rs 的代码。
 

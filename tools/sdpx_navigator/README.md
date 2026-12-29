@@ -2,6 +2,11 @@
 
 [中文](README.zh-CN.md) · [Results and checks](VALIDATION.md) · [Single-μ kernels](../sdpx_skydive/README.md)
 
+**Special thanks to Yongjun Xu** for the paper
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+(arXiv:2612.33256) and for releasing [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563).
+Section 4.6 and Appendix B describe the Ising benchmark with sampled updates, warm starts, tangent prediction and normal correction. The O(2) equations, parameters and measurements here belong to the BootLab adaptation.
+
 The same finite mixed-correlator problem supports two independent paths.
 
 - `bootlab navigator` calls the experimental [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563) benchmark. Each evaluation solves a semidefinite program (SDP). A search can warm-start from a previous solution. Each separate `point` command starts cold.

@@ -78,6 +78,10 @@ python3 "$tool/register.py" verify "$site" --binary "$binary" --sha256 "$digest"
 
 ## 来源与许可
 
+**特别感谢 Yongjun Xu** 撰写论文
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+（arXiv:2612.33256）并开源 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563)。
+
 [精确点积](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/arithmetic/src/exactdot.rs)
 和[半正定锥步长估计](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/solver/src/solver/cones/psdtrianglecone.rs)
 改编自 SDPX.rs 的 `7dc05f9`，面向 Elemental、GMP 和 MPI 用 C++ 实现。相关头文件标明了改编范围。

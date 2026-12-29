@@ -100,6 +100,10 @@ fixed-point benchmark, stage counts and a separate numerical audit.
 
 ## Sources and licensing
 
+**Special thanks to Yongjun Xu** for the paper
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+(arXiv:2612.33256) and for releasing [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563).
+
 BootLab adapts the [exact accumulator](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/arithmetic/src/exactdot.rs)
 and [PSD step estimates](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/solver/src/solver/cones/psdtrianglecone.rs)
 from SDPX.rs at `7dc05f9` in C++ for Elemental, GMP and MPI. The modified implementations

@@ -3,7 +3,7 @@
 **bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
 The three-dimensional Ising examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables.
 The optional [O(2) Σ-navigator experiment](tools/sdpx_navigator/README.md) supports direct SDPX solves,
-sign brackets on slices and single-μ Skydive on the same mixed model.
+sign brackets on slices, [boundary tracing](tools/sdpx_navigator/TRACE.md) and single-μ Skydive on the same mixed model.
 
 [中文说明](README.zh-CN.md) · [What's new](CHANGELOG.md) · [Quick start](#quick-start)
 
@@ -194,6 +194,12 @@ Delaunay region searches and support for more external operators. See the [desig
   watchdog through a systemd user scope) and `submit --systemd` (the driver as a systemd user unit).
 
 ## Acknowledgements
+
+**Special thanks to Yongjun Xu** for the paper
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+(arXiv:2612.33256) and for releasing [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563).
+BootLab adapts the paper's three-dimensional Ising Σ-navigator example (§4.6, Fig. 8) to the mixed O(2) model.
+The [Skydive kernels](tools/sdpx_skydive/README.md#sources-and-licensing) also adapt the upstream exact dot products and positive semidefinite step estimates.
 
 The BootLab driver draws on the projects below. The execution image runs their programs under
 their own MIT licenses. The [optional Skydive build](tools/sdpx_skydive/README.md) includes

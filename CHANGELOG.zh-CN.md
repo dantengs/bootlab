@@ -6,6 +6,9 @@
 
 ### 三维 O(2) 的 Σ-Navigator 实验
 
+- 特别感谢 **Yongjun Xu** 的[论文 SDPX.rs（arXiv:2612.33256）](https://arxiv.org/pdf/2612.33256)和开源求解器。
+- [边界追踪](tools/sdpx_navigator/README.zh-CN.md#追踪边界并复核)支持正反两个方向，逐点核验零线两侧的符号，保留开放曲线的停止原因。
+- 可选[内存传输](tools/sdpx_navigator/TRANSPORT.md)和[常驻 Skydive](tools/sdpx_navigator/RESIDENT.md)，在一次运行中复用采样生成器与求解器进程。
 - [独立 SDPX 命令](tools/sdpx_navigator/README.zh-CN.md)可复现单点、内点搜索、双向切片和梯度检查，支持离线复核。
 - [单 μ 算例](examples/o2-sdpx/run-left.toml)将同一模型的采样数据送入 Skydive。续算核对主机生成器和采样基底，收敛后保留中心 SDP 和解。
 - 单 μ 构建补丁初始化 `findMinimumQ`，防止求解器在尚未移动外参就达到最优时写出无效的布尔值。已有二进制需要重新构建并登记到新站点。
