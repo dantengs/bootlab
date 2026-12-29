@@ -104,6 +104,19 @@ For g = ∇N the stopping tests require gφ < 0, |gₛ| ≤ 10⁻¹⁰ and |gₛ
 
 In `run.json`, `summary.point` is a numerical `LeftBoundaryEstimate` and can have a tiny positive N. For a verified interior point use `summary.probes.inside.point`. The probe signs and local curvature test give evidence for a local minimum at this truncation. Other components or minima may exist. `summary.path` indexes accepted iterates in `result.json` from zero. Counts and `search_seconds` refer to the search. The four separate probe reports and the whole invocation's `wall_seconds` include the cost of verification.
 
+### Measured left searches
+
+Each run started at (0.519088, 1.51136) on a shared AMD EPYC 9755 node. The ranges span two runs per cutoff. Within each pair the trial coordinates, acceptance decisions, solve histories and four probe histories agreed after removing timings. Search evaluations include the initial solve and rejected trials. The last column includes all four probes and command overhead.
+
+| Λ | Cores | Δφ estimate | Free Δs | Steps / evaluations | Search iterations | Search (s) | Total (s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 11 | 24 | 0.516956844254 | 1.476536176946 | 14 / 22 | 1,251 | 137.89–155.45 | 224.16–251.10 |
+| 19 | 32 | 0.518315580505 | 1.499399878040 | 15 / 19 | 1,597 | 797.01–916.50 | 1,433.73–1,656.62 |
+
+The final (N, ∂N/∂Δs) was (−3.11 × 10⁻²⁸, −2.11 × 10⁻¹⁵) at Λ = 11 and (+1.69 × 10⁻²⁴, −3.75 × 10⁻¹⁴) at Λ = 19. At Λ = 11 the absolute differences from the independent [Skydive endpoint](VALIDATION.md#complete-single-μ-search) were 1.04 × 10⁻¹⁶ in Δφ and 1.71 × 10⁻¹⁵ in Δs.
+
+As a separate check we started cold at each estimate with gap and feasibility tolerances 10⁻²⁷ and 10⁻³⁴. Four additional solves per cutoff gave centered gradient differences at displacements 10⁻⁸ and 10⁻⁹ for Λ = 11 and 19 respectively. The relative errors were 5.11 × 10⁻⁷ and 6.23 × 10⁻⁸. The two singlet probes gave positive local curvature estimates for Δφ as a function of Δs in both cases. These checks measure numerical consistency at fixed truncation.
+
 ## Follow a boundary
 
 Use the same pinned program or a site's registered one. [Tracing and verification](TRACE.md) covers the prediction policies, tracing from a known point, open segments, independent cold sign comparisons and measurements.

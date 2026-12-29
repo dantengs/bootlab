@@ -1,5 +1,7 @@
 # O(2) validation at Λ = 11
 
+For the direct constrained search from one interior point, see the [Λ = 11 and 19 measurements](README.md#measured-left-searches). The single-μ results below use Skydive.
+
 [Commands and conventions](README.md) · [中文运行说明](README.zh-CN.md) · [Fixed-point benchmark](../sdpx_skydive/VALIDATION.md)
 
 在同一混合模型上，`off` 和 `next` 都用 83 次求解到达同一允许侧终点。两组交叉计时中，完整搜索的平均耗时从 487.25 秒降至 330.62 秒。另用 SDPX 独立冷启动复算终点与两侧的符号。以下结果针对有限截断和指定搜索方向。
