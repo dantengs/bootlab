@@ -1,5 +1,7 @@
 """Deployment boundary for standalone single μ and registered beta-capable solvers."""
 import hashlib
+import json
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -90,3 +92,56 @@ class MuCompatibility(RecordedSkydiveCase):
         self.site.dynamical_sdp_sha256 = None
         with self.assertRaisesRegex(SystemExit, "pin"):
             run_identity.single_solver(self.site, self.root)
+
+    def test_sdpx_mode_bound_to_marker_and_result(self):
+        switches = {"BOOTLAB_OPT_QWINDOW": "1", "BOOTLAB_SDPX_DOT": "1"}
+        self.site.env = {**switches, "UNRELATED": "private value"}
+        run = skydive.Run(self.problem, self.site, self.node, self.root)
+        versions = run.versions()
+        self.assertIn("sdpx_switches_sha256", versions)
+        self.assertNotIn("private value", json.dumps(versions))
+        run_identity.single_solver(self.site, self.root, bind=True)
+        marker = self.root / ".single-solver.sha256"
+        self.assertNotEqual(marker.read_text().strip(), self.site.dynamical_sdp_sha256)
+        for source in ("marker", "result"):
+            if source == "result":
+                marker.unlink()
+                (self.root / "result.json").write_text(json.dumps({"versions": versions}))
+            with self.subTest(source=source):
+                self.site.env = {"BOOTLAB_SDPX_DOT": 1, "BOOTLAB_OPT_QWINDOW": "1", "OMP_NUM_THREADS": "2"}
+                run_identity.single_solver(self.site, self.root)
+                for new in ({}, {"BOOTLAB_SDPX_DOT": "1"}, dict(switches, BOOTLAB_OPT_QWINDOW="0"),
+                            dict(switches, BOOTLAB_STEP_REFINE="1")):
+                    self.site.env = new
+                    with self.assertRaisesRegex(SystemExit, "pin"):
+                        run_identity.single_solver(self.site, self.root)
+
+    def test_legacy_pin_cannot_acquire_a_mode(self):
+        run_identity.single_solver(self.site, self.root, bind=True)
+        marker = self.root / ".single-solver.sha256"
+        self.assertEqual(marker.read_text(), self.site.dynamical_sdp_sha256 + "\n")
+        self.site.env = {"BOOTLAB_PC_MPI": "1"}
+        with self.assertRaisesRegex(SystemExit, "pin"):
+            run_identity.single_solver(self.site, self.root)
+
+    def test_no_inherited_switch_or_container_override(self):
+        for key in ("BOOTLAB_OPT_SKIP", "APPTAINERENV_BOOTLAB_SCHUR_Q", "SINGULARITYENV_BOOTLAB_X_IFMA"):
+            with self.subTest(key=key), mock.patch.dict(os.environ, {key: "1"}):
+                self.site.env_unset = []
+                with self.assertRaisesRegex(ValueError, key):
+                    deploy.verify_single(self.site)
+                self.site.env_unset = [key]
+                deploy.verify_single(self.site)
+        self.site.env = {"APPTAINERENV_BOOTLAB_SDPX_STEP": "1"}
+        with self.assertRaisesRegex(ValueError, "override"):
+            deploy.verify_single(self.site)
+
+    def test_sdpx_preflight_checks_container_values(self):
+        self.site.env = {"BOOTLAB_OPT_QWIDE": "1", "BOOTLAB_PAIR_IFMA": "0"}
+        def check(output):
+            answers = [SimpleNamespace(stdout=value) for value in (self.site.dynamical_sdp_sha256, output, "")]
+            with mock.patch.object(deploy.subprocess, "run", side_effect=answers):
+                return preflight_program(self.problem, self.site, probe=True)
+        self.assertEqual(check("1\n0\n"), str(self.binary))
+        with self.assertRaisesRegex(SystemExit, "switches"):
+            check("0\n0\n")

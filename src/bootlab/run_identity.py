@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import replace
 from pathlib import Path
 
+from .dual_mu_deploy import sdpx_switches
 from .numbers import decimal_text, frac
 from .report import CLOCK
 from .skydive_journal import KERNEL_KEYS, record_digest, save_json, solve_inputs
@@ -102,9 +103,26 @@ def _verified_legacy(problem, run_dir, history):
     return bool(saved and (card or not fixed))
 
 
+def single_versions(site):
+    versions = {"dynamical_sdp_sha256": site.dynamical_sdp_sha256}
+    if switches := sdpx_switches(site):
+        versions["sdpx_switches_sha256"] = _digest(switches)
+    return versions
+
+
+def _single_pin(versions):
+    if not isinstance(versions, dict):
+        return None
+    binary = versions.get("dynamical_sdp_sha256")
+    # Keep the original marker byte-for-byte for a plain single-mu site.
+    if "sdpx_switches_sha256" not in versions:
+        return binary
+    return _digest([binary, versions["sdpx_switches_sha256"]])
+
+
 def single_solver(site, run_dir, *, bind=False):
     """Keep an optional external solver pin separate from the physics identity."""
-    pin = getattr(site, "dynamical_sdp_sha256", None)
+    pin = _single_pin(single_versions(site)) if getattr(site, "dynamical_sdp_sha256", None) else None
     marker = run_dir / ".single-solver.sha256"
     result = run_dir / "result.json"
     if marker.exists():
@@ -118,7 +136,7 @@ def single_solver(site, run_dir, *, bind=False):
         except (ValueError, UnicodeError):
             payload = None
         versions = payload.get("versions") if isinstance(payload, dict) else None
-        previous = versions.get("dynamical_sdp_sha256") if isinstance(versions, dict) else None
+        previous = _single_pin(versions)
     elif (run_dir / "solves.jsonl").exists() or any(
             path.name != "block_timings" for path in (run_dir / "checkpoint").glob("*")):
         previous = None

@@ -2,6 +2,17 @@
 
 [中文更新说明](CHANGELOG.zh-CN.md) · [Installation](README.md#quick-start)
 
+## 2026-12-29
+
+### Optional single-μ Skydive kernels
+
+- Build [the SDPX kernels](tools/sdpx_skydive/README.md) from a pinned public SDPB checkout.
+  The tools include a reference build, MPI checks, per-stage timing and a decimal audit of sampled SDP solutions.
+- A registered single-μ run now binds its SDPX switches and executable digest to the checkpoint.
+  Use a fresh run directory to change modes. Sites without SDPX switches retain their original marker.
+- The separate `wide` and `window` modes extend 512-bit Schur products and optionally share normalization
+  reciprocals. The standard image and default solver selection are unchanged.
+
 ## 2026-12-20
 
 ### Choosing an Ising run

@@ -8,6 +8,10 @@ The public examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches a
 **First run with the standard image** — use the [single-μ card](examples/ising/run-single-mu.toml).
 The adaptive dual-μ, low-μ β proposal and sparse paths require separately installed and registered solver binaries.
 
+For an optional single-μ build, see [SDPX kernels for Skydive](tools/sdpx_skydive/README.md).
+It includes exact dot products, guarded step selection and single-node MPI optimizations.
+Existing sites and the standard image keep their current solvers.
+
 **Check the dual μ kernel before starting.** New scalar navigator minimizations use a single μ lead
 and adaptive dual μ by default. With Apptainer loaded, run `bootlab check-dual-mu --site <site> --optimized`.
 Missing or incompatible kernels fail preflight. Set `dual_mu = false` in `[skydive]` to use the original
@@ -189,8 +193,9 @@ Delaunay region searches and support for more external operators. See the [desig
 
 ## Acknowledgements
 
-bootlab is a new code base and contains no source code from the projects below. Its design borrows their
-ideas, and its execution image runs their programs under their own (MIT) licenses.
+The BootLab driver draws on the projects below. The execution image runs their programs under
+their own MIT licenses. The [optional Skydive build](tools/sdpx_skydive/README.md) includes
+patches against SDPB and adaptations from SDPX.rs.
 
 - **simpleboot** by Ning Su ([gitlab.com/bootstrapcollaboration/simpleboot](https://gitlab.com/bootstrapcollaboration/simpleboot)),
   a Mathematica framework for bootstrap calculations. bootlab follows simpleboot's Skydive driver semantics
@@ -234,6 +239,11 @@ If you use bootlab in published work, please cite the methods and programs it ru
 ## License
 
 MIT, see [LICENSE](LICENSE). Copyright (c) 2026 dantengs.
+
+The optional [Skydive kernels](tools/sdpx_skydive/README.md) adapt parts of
+[SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs) under
+[Apache-2.0](tools/sdpx_skydive/LICENSE-SDPX) with the [upstream notice](tools/sdpx_skydive/NOTICE-SDPX).
+The SDPB patch context retains its [MIT notice](tools/sdpx_skydive/LICENSE-SDPB).
 
 The programs in the execution image (SDPB, scalar_blocks, Hyperion and the libraries on it) keep their own
 MIT licenses and copyright notices.

@@ -55,10 +55,35 @@ def verify_binary(site, program, *, beta=False, optimized=False, sparse=False):
     _verify_file(site, program, key, revision, expected)
 
 
+def _sdpx_key(key):
+    return key.startswith(("BOOTLAB_SDPX_", "BOOTLAB_OPT_", "BOOTLAB_SCHUR_", "BOOTLAB_PC_")) or key in {
+        "BOOTLAB_STEP_REFINE", "BOOTLAB_PAIR_IFMA", "BOOTLAB_X_IFMA", "BOOTLAB_XY_VERIFY",
+    }
+
+
+def sdpx_switches(site):
+    """Only solver switches belong to the pin. Never record the full site environment."""
+    return {k: str(v) for k, v in getattr(site, "env", {}).items() if _sdpx_key(k)}
+
+
+def _check_switches(site):
+    # apply_env sets the unprefixed site values before the launch. A
+    # container override could silently select a different solver mode.
+    declared = sdpx_switches(site)
+    keys = (os.environ.keys() - set(getattr(site, "env_unset", ()))) | getattr(site, "env", {}).keys()
+    for key in sorted(keys):
+        if _sdpx_key(key) and key not in declared:
+            raise ValueError(f"undeclared solver switch {key} in the launch environment")
+        for prefix in ("APPTAINERENV_", "SINGULARITYENV_"):
+            if key.startswith(prefix) and _sdpx_key(key[len(prefix):]):
+                raise ValueError(f"container override of a pinned solver switch: {key}")
+
+
 def verify_single(site):
     """A dedicated single-mu site pins one shared executable without a generator override."""
     if any("dynamical_sdp" in gen for gen in site.generators.values()):
         raise ValueError("dynamical_sdp_sha256 cannot be combined with a generator override")
+    _check_switches(site)
     expected = site.dynamical_sdp_sha256
     if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
         raise ValueError("dynamical_sdp_sha256 requires a lowercase SHA-256 digest")
@@ -121,6 +146,9 @@ def _probe_image(site, program, expected, revision, required):
 
     if output("sha256sum", program).split()[:1] != [expected]:
         raise SystemExit(f"solver SHA256 mismatch inside {site.sif}: {program}")
+    switches = sdpx_switches(site) if revision is None else {}
+    if switches and output("printenv", *switches).splitlines() != list(switches.values()):
+        raise SystemExit(f"SDPX switches changed inside {site.sif}")
     help_text = output(program, "--help")
     if revision is not None and f"SDPB v{revision}" not in help_text.splitlines():
         raise SystemExit(f"solver must report SDPB v{revision} in {site.sif}")
