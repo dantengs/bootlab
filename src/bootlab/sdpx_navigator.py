@@ -27,7 +27,32 @@ def sign(row):
     else:
         require(proof["test"] in ("dual_gram", "bernstein_pmp") and number(proof["lower"]) > 0,
                 "invalid outside witness")
+    if any(k in proof for k in ("candidate_iterations", "functional", "support", "trace_penalty")):
+        require(type(proof.get("candidate_iterations")) is int and proof["candidate_iterations"] > 0
+                and proof["initial"]["certified"] is False, "invalid witness fallback")
+        if inside:
+            require(number(proof["trace_penalty"]) > 0 and "functional" not in proof and "support" not in proof,
+                    "invalid interior candidate")
+        else:
+            require(proof["test"] == "bernstein_pmp" and proof["support"] == "phi" and "trace_penalty" not in proof
+                    and proof["subintervals"] > 0, "invalid mixed polynomial witness")
+            check_functional(proof, row["sampled"])
     return side
+
+
+def check_functional(proof, sampled):
+    """Check the shape of a lifted functional. SDPX verifies positivity on the mixed polynomials."""
+    # At odd Lambda, each of the seven rows has the same triangular number of derivatives.
+    dimensions = {}
+    for cutoff, (_, spin) in o2.CUTOFFS.items():
+        k = (cutoff + 1) // 2
+        blocks = 5 * spin // 2 + 4
+        dimensions[2 * blocks - 1] = (blocks, k * (k + 1) // 2)
+    require(sampled in dimensions, "unknown mixed block count")
+    blocks, n = dimensions[sampled]
+    a = list(map(number, proof["functional"]))
+    require(proof["blocks"] == blocks and proof["components"] == 3 * n and len(a) == 7 * n
+            and any(a[:3 * n]) and not any(a[3 * n:]), "invalid lifted functional")
 
 
 def check_row(row, gap, feas, vector):
@@ -40,6 +65,7 @@ def check_row(row, gap, feas, vector):
 def check_solve(row, gap, feas, vector, *, trace=False):
     require(row["accepted"] is True and row["status"] == "Solved" and row["attempts"], "incomplete solve")
     o2.validate_point(row["point"], vector)
+    require(not vector or "candidate_iterations" not in (row.get("proof") or {}), "mixed candidate in vector run")
     require(len(row["gradient"]) == 2 and all(number(v).is_finite() for v in row["gradient"]), "invalid gradient")
     r = row["residuals"]
     attempts = row["attempts"]

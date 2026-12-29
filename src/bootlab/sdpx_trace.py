@@ -6,7 +6,9 @@ from decimal import Decimal as D, localcontext
 from . import sdpx_navigator as nav, sdpx_o2 as o2
 from .sdpx_o2 import number, require
 
-TRACE_OPTIONS = ("prediction", "cheb_nodes", "direction", "max_phi", "arc_steps")
+TRACE_OPTIONS = ("prediction", "cheb_nodes", "direction", "max_phi", "arc_steps", "wide")
+LOCAL_ARC = 0.36
+EDGE = 0.0005
 
 
 def add_options(parser):
@@ -15,7 +17,9 @@ def add_options(parser):
                        help="512-bit direct, looser 512-bit or 256-bit prediction. Correct and verify at 512 bits")
     group.add_argument("--cheb-nodes", type=int, help="Chebyshev nodes for prediction only (0 or 2..512)")
     group.add_argument("--direction", type=int, choices=(-1, 1), help="orientation in the scaled plane")
-    group.add_argument("--max-phi", help="stop after crossing this upper Delta_phi window, default 0.535")
+    group.add_argument("--wide", action="store_true", default=None,
+                       help="follow smooth arcs beyond the local window until closure or the scan domain edge")
+    group.add_argument("--max-phi", help="upper Delta_phi window, default 0.535 or 3 with --wide")
     group.add_argument("--arc-steps", type=int, help="request a segment with this many tangent advances")
 
 
@@ -32,11 +36,14 @@ def options(args):
     require(type(nodes) is int and (nodes == 0 or 2 <= nodes <= 512), "expected 0 or 2..512 Chebyshev nodes")
     require(args.arc_steps is None or (type(args.arc_steps) is int and args.arc_steps > 0),
             "expected positive --arc-steps")
-    limit = float(number(args.max_phi if args.max_phi is not None else "0.535"))
-    require(0.5 < limit < 3 and (seed is None or float(seed[0]) <= limit), "invalid upper Delta_phi window")
+    wide = getattr(args, "wide", None) is True
+    default = "3" if wide else "0.535"
+    limit = float(number(args.max_phi if args.max_phi is not None else default))
+    require((0.5 < limit < 3 or (wide and limit == 3)) and (seed is None or float(seed[0]) <= limit),
+            "invalid upper Delta_phi window")
     return dict(mode="trace", threads=args.threads, cutoff=args.cutoff, vector=args.vector_only, seed=seed,
                 prediction=args.prediction or "full", cheb_nodes=nodes, direction=args.direction or 1,
-                max_phi=limit, arc_steps=args.arc_steps)
+                max_phi=limit, arc_steps=args.arc_steps, **({"wide": True} if wide else {}))
 
 
 def command(program, cfg):
@@ -48,6 +55,10 @@ def command(program, cfg):
     args.extend(["--mode", "trace", "--certify", "--dir", str(cfg["direction"]), "--max-ds", str(cfg["max_phi"])])
     if cfg["arc_steps"] is not None:
         args += ["--max-steps", str(cfg["arc_steps"])]
+    if cfg.get("wide"):
+        args.append("--wide")
+        if cfg["arc_steps"] is None:
+            args += ["--max-steps", str(2**32 - 1)]
     if cfg["seed"]:
         args += ["--trace-only", "--start-ds", cfg["seed"][0], "--start-de", cfg["seed"][1]]
     return args
@@ -69,6 +80,62 @@ def normal(matrix, gradient):
     norm = math.hypot(*g)
     require(math.isfinite(norm) and norm > 0, "degenerate boundary normal")
     return [a / norm for a in g], norm
+
+
+def clearance(point):
+    phi, singlet = point[:2]
+    return min(phi - 0.5, singlet - phi, 3 - singlet)
+
+
+def approaching_edge(previous, point):
+    return clearance(point) <= EDGE and clearance(point) < clearance(previous)
+
+
+def check_step(cfg, roots, i, scaled, z, last, current):
+    u, v = scaled[-1]
+    dx, dy = z[0] - u, z[1] - v
+    advance = cfg["direction"] * (-last[1] * dx + last[0] * dy)
+    length = math.hypot(dx, dy)
+    require(advance > 0, "wrong direction")
+    if length < 2 * LOCAL_ARC:
+        return
+    before, after = roots[i - 1], roots[i]
+    growth = min(250 * (before[0] - 0.535), 0.4 * (math.dist(scaled[0], scaled[-1]) - 1))
+    cap = min(10., LOCAL_ARC + max(0., growth))
+    require(cfg.get("wide") and length <= 1.2 * cap and advance > 0.8 * length and
+            sum(a * b for a, b in zip(last, current)) > 0.95 and
+            abs(after[0] - before[0]) <= 0.015 and abs(after[1] - before[1]) <= 0.05,
+            "excessive or sharply turning step")
+
+
+def check_loop(points, normals, direction):
+    """Close only a simple polygon with one oriented winding about the search center."""
+    first, last = points[0], points[-1]
+    def turn(a, b):
+        return math.atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1])
+
+    angle = math.fsum(turn(a, b) for a, b in zip(points, points[1:]))
+    join = turn(last, first)
+    require(len(points) >= 6 and direction * angle > 1.75 * math.pi
+            and abs(direction * (angle + join) - math.tau) < 1e-8
+            and math.dist(first, last) <= 1.15 * LOCAL_ARC
+            and sum(a * b for a, b in zip(normals[0], normals[-1])) > 0.65, "closure criteria not met")
+    if first == last:
+        points = points[:-1]
+    require(len(set(map(tuple, points))) == len(points), "repeated point in loop")
+
+    def side(a, b, p):
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    edges = list(zip(points, points[1:] + points[:1]))
+    for i, (a, b) in enumerate(edges):
+        require(side(a, b, (0., 0.)) != 0 or a[0] * b[0] + a[1] * b[1] > 0, "loop touches center")
+        for j in range(i + 2, len(edges) - (i == 0)):
+            c, d = edges[j]
+            if any(max(a[k], b[k]) < min(c[k], d[k]) or max(c[k], d[k]) < min(a[k], b[k]) for k in (0, 1)):
+                continue
+            require(side(a, b, c) * side(a, b, d) > 0 or side(c, d, a) * side(c, d, b) > 0,
+                    "self-intersecting boundary")
 
 
 def check_evaluations(rows, cfg):
@@ -168,7 +235,6 @@ def check_arc(report, cfg, tol):
         require(first_ray and first_ray["tag"] == "0_0" and
                 [first_ray["ds"], first_ray["de"]] == [phi + offset, singlet], "wrong initial boundary ray")
     arc, normals, scaled = [], [], []
-    angle = 0.
     previous = -1
     for i, (point, pair) in enumerate(zip(roots, proofs)):
         j = certs["CERT", f"{i}_inside"]
@@ -201,18 +267,12 @@ def check_arc(report, cfg, tol):
             entry[side] = dict(evaluation=certs[key], **nav.summary(row))
         z = mv(inverse, [point[k] - center[k] for k in range(2)])
         if i:
-            u, v = scaled[-1]
-            dx, dy = z[0] - u, z[1] - v
-            require(cfg["direction"] * (-normals[-1][1] * dx + normals[-1][0] * dy) > 0
-                    and math.hypot(dx, dy) < 0.72, "wrong direction or excessive step")
-            angle += math.atan2(u * z[1] - v * z[0], u * z[0] + v * z[1])
+            check_step(cfg, roots, i, scaled, z, normals[-1], n)
         normals.append(n)
         scaled.append(z)
         arc.append(entry)
     if report["closed"]:
-        require(len(roots) >= 6 and cfg["direction"] * angle > 1.75 * math.pi
-                and math.dist(scaled[0], scaled[-1]) <= 1.15 * 0.36
-                and sum(a * b for a, b in zip(normals[0], normals[-1])) > 0.65, "closure criteria not met")
+        check_loop(scaled, normals, cfg["direction"])
     require(all(p[0] <= cfg["max_phi"] for p in roots[1:-1]), "trace crossed the window before the last step")
     return arc
 
@@ -231,11 +291,18 @@ def validate(report, cfg):
             and report["iterations"] == sum(r["iterations"] for r in rows)
             and report["cached"] == sum(r["cached"] for r in rows)
             and report["reused"] == sum(r["reused"] for r in rows), "wrong trace settings, status or totals")
-    require(2 <= count <= 1 + (limit or 96), "wrong boundary sample count")
-    last_phi = report["boundary_pts"][-1][0]
-    require(closed or (status == "WindowExit" and last_phi > cfg["max_phi"])
-            or (status == "StepLimit" and limit == count - 1 and last_phi <= cfg["max_phi"]),
-            "unexpected or incomplete boundary trace")
+    wide = cfg.get("wide", False)
+    require(report.get("wide", False) is wide, "wrong trace window mode")
+    require(2 <= count <= 1 + (limit or (2**32 - 1 if wide else 96)), "wrong boundary sample count")
+    roots = report["boundary_pts"]
+    if wide:
+        require(not any(approaching_edge(u, v) for u, v in zip(roots, roots[1:-1])), "passed domain edge")
+    if roots[-1][0] > cfg["max_phi"]:
+        require(status == "WindowExit", "wrong window exit status")
+    elif wide and approaching_edge(*roots[-2:]):
+        require(status == "DomainEdge", "wrong domain edge status")
+    else:
+        require(closed or (status == "StepLimit" and limit == count - 1), "unexpected or incomplete boundary trace")
     with localcontext() as ctx:
         ctx.prec = 185
         fallback = check_evaluations(rows, cfg)
@@ -252,7 +319,7 @@ def run(folder, program, cfg):
     args = command(program, cfg) + ["--result", str(path)]
     nav.write(folder / "argv.json", args)
     # Upstream returns 2 for an open arc. Accept only an independently
-    # checked window crossing or the exact segment explicitly requested.
+    # checked window or domain edge, or the exact segment explicitly requested.
     code = o2.launch(args, folder / "sdpx", exit_codes=(0, 2))
     report = json.loads(path.read_bytes())
     summary, arc = validate(report, cfg)

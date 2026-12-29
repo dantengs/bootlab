@@ -123,8 +123,202 @@ index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..1eb20eba85d53c569e1b4c966040dd14
 +        .all(|v| v.len() == n));
 +    (unit, blocks)
 +}
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
+index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265821581ad 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! Sign certificates for the finite, directly sampled navigator.
+ //!
+ //! An inside point needs a feasible primal upper bound < 0. Correct its
+@@ -15,9 +16,75 @@ use sdpx_solver::solver::{
+ };
+ use serde_json::{json, Value};
+
++// On a face where the s rows vanish, strict positive definiteness of the
++// full Gram matrices may be impossible. Seek a candidate supported on the
++// phi four-point equations, then check every block of the original mixed PMP.
++// Neither an auxiliary objective nor an auxiliary sign is a witness here.
++pub fn sign<S: Number>(
++    problem: &crate::model::Problem<S>,
++    solved: &mut sdpx_solver::solver::DefaultSolver<S>,
++    cfg: crate::NavConfig,
++    point: [S; 2],
++) -> Value {
++    let mut proof = direct_sign(problem, solved);
++    if !cfg.vector_only && proof["certified"] != true {
++        let value = problem.sdp.objective_constant + solved.solution.obj_val_dual;
++        let candidate = if value > S::zero() {
++            problem.phi_candidate(cfg, point)
++        } else {
++            interior_candidate(&problem.sdp)
++        };
++        match candidate {
++            Ok(mut candidate) if candidate["certified"] == true => {
++                candidate["initial"] = proof;
++                return candidate;
++            }
++            Ok(attempt) => proof["candidate"] = attempt,
++            Err(error) => proof["candidate_error"] = json!(error.to_string()),
++        }
++    }
++    proof
++}
++
++// Along nearly homogeneous directions the mixed primal variables can
++// grow by many orders of magnitude. Penalize trace only to find another x.
++// Recheck that candidate with the unmodified equalities, cones and objective.
++fn interior_candidate<S: Number>(sdp: &SampledJsonProblem<S>) -> crate::Result<Value> {
++    use sdpx_solver::io::ConfigurablePrintTarget;
++    use sdpx_solver::solver::{DefaultSolver, IPSolver};
++    let p = &sdp.problem;
++    let weight: S = crate::scalar("1e-32")?;
++    let mut z = vec![S::zero(); p.b.len()];
++    for block in &sdp.grams {
++        for j in 0..block.side {
++            z[block.row_start + j * (j + 1) / 2 + j] = -weight;
++        }
++    }
++    // With Ax + X = b, adding weight * tr(X) subtracts A' * (weight I).
++    let mut q = p.q.clone();
++    p.accumulate_products(&mut vec![S::zero(); z.len()], &mut q, &vec![S::zero(); p.q.len()], &z);
++    let mut solver = DefaultSolver::new_sampled(
++        &p.P, &q, &p.A, &p.b, &p.cones, p.sampled.clone(), p.settings.clone(),
++    )?;
++    solver.print_to_sink();
++    solver.solve();
++    if solver.solution.status != SolverStatus::Solved {
++        return Ok(json!({"certified":false,"reason":"candidate solve"}));
++    }
++    let mut result = certify(sdp, &solver.solution.x, &solver.solution.z, false);
++    if result["certified"] != true {
++        if let Some((x, z)) = solver.project_sampled_witness() {
++            result = certify(sdp, &x, &z, false);
++        }
++    }
++    result["trace_penalty"] = json!(weight);
++    result["candidate_iterations"] = json!(solver.solution.iterations);
++    Ok(result)
++}
++
+ // An optimum sits near a singular face. Use a correction in the local
+ // barrier metric when an unweighted Gram correction loses definiteness.
+-pub fn sign<S: Number>(
++fn direct_sign<S: Number>(
+     problem: &crate::model::Problem<S>,
+     solved: &mut sdpx_solver::solver::DefaultSolver<S>,
+ ) -> Value {
+@@ -316,6 +383,40 @@ fn subdivision<S: Number>(
+ }
+
+ impl<S: Number> crate::model::Problem<S> {
++    fn phi_candidate(&self, mut cfg: crate::NavConfig, point: [S; 2]) -> crate::Result<Value> {
++        use sdpx_solver::solver::IPSolver;
++        cfg.vector_only = true;
++        let mut model = crate::model::Model::<S>::new(cfg, 0);
++        model.build(cfg.probes().0.map(S::f), false)?;
++        let mut reduced = model.build(point, false)?;
++        reduced.sdp.problem.settings = self.sdp.problem.settings.clone();
++        let mut solver = crate::solve_new(&reduced.sdp.problem)?;
++        solver.solve();
++        if solver.solution.status != SolverStatus::Solved {
++            return Ok(json!({"certified":false,"reason":"candidate solve"}));
++        }
++        let lift = |z: &[S]| -> crate::Result<Value> {
++            // The phi rows come first in build_o2_blocks. Undo the auxiliary
++            // pivot scale, pad by exact zeros, and use the mixed pivot scale.
++            let mut a = reduced.objective.functional(z)?;
++            let k = a.len();
++            a[reduced.objective.pivot] *= S::i(100);
++            a.resize(self.unit.len(), S::zero());
++            a[self.objective.pivot] /= S::i(100);
++            Ok(self.check_polynomial(a, Some(k)))
++        };
++        let mut result = lift(&solver.solution.z)?;
++        if result["certified"] != true {
++            if let Some((_, z)) = solver.project_sampled_witness() {
++                result = lift(&z)?;
++            }
++        }
++        if !result.is_null() {
++            result["candidate_iterations"] = json!(solver.solution.iterations);
++        }
++        Ok(result)
++    }
++
+     // Check a in the physical functional coordinates, independently of
+     // the SOS basis and the normalization pivot. Divide by a·Σ > 0 only
+     // after all signs have been proved on the stored p-bit PMP.
+@@ -323,6 +424,10 @@ impl<S: Number> crate::model::Problem<S> {
+         let Ok(a) = self.objective.functional(z) else {
+             return Value::Null;
+         };
++        self.check_polynomial(a, None)
++    }
++
++    fn check_polynomial(&self, a: Vec<S>, keep: Option<usize>) -> Value {
+         let dot = |v: &[crate::jet::Jet<S>]| {
+             let mut sum = S::zero();
+             let mut mag = sum;
+@@ -371,11 +476,29 @@ impl<S: Number> crate::model::Problem<S> {
+                     for (&alpha, p) in a.iter().zip(&b.mat[i][j]) {
+                         for (t, coef) in v.iter_mut().zip(&p.0) {
+                             let term = alpha * coef.v;
++                            if term == S::zero() && alpha != S::zero() && coef.v != S::zero() {
++                                return (false, 0);
++                            }
+                             t.value[k] += term;
+                             t.mag[k] += term.abs();
+                         }
+                     }
+                 }
++                // A zero absolute-product sum means every term vanishes.
++                // No eigenvalue or small coefficient is rounded to zero.
++                let mut two = b.size == 2;
++                if keep.is_some() {
++                    while v.last().is_some_and(|t| t.mag == [S::zero(); 3]) {
++                        v.pop();
++                    }
++                    if v.is_empty() {
++                        return (true, 0);
++                    }
++                    if two && v.iter().all(|t| t.mag[1] == S::zero() && t.mag[2] == S::zero()) {
++                        two = false;
++                    }
++                }
++                let n = v.len();
+                 // For x >= 0, t=x/(1+x), evaluate (1-t)^(n-1) P(delta_min+x).
+                 for j in 0..n {
+                     for i in (j..n - 1).rev() {
+@@ -397,7 +520,7 @@ impl<S: Number> crate::model::Problem<S> {
+                     }
+                 }
+                 let mut count = 0;
+-                (subdivision(v, b.size == 2, gamma, depth, &mut count), count)
++                (subdivision(v, two, gamma, depth, &mut count), count)
+             })
+             .collect();
+         let failed: Vec<_> = results
+@@ -408,7 +531,14 @@ impl<S: Number> crate::model::Problem<S> {
+         if !failed.is_empty() {
+             return json!({"side":"unknown","certified":false,"reason":"polynomial margin","failed_blocks":failed});
+         }
+-        json!({"side":"outside","certified":true,"test":"bernstein_pmp","lower":lower,
+-            "subintervals":results.iter().map(|r|r.1).sum::<usize>()})
++        let mut proof = json!({"side":"outside","certified":true,"test":"bernstein_pmp","lower":lower,
++            "subintervals":results.iter().map(|r|r.1).sum::<usize>()});
++        if let Some(k) = keep {
++            proof["support"] = json!("phi");
++            proof["components"] = json!(k);
++            proof["blocks"] = json!(self.blocks.len());
++            proof["functional"] = json!(a);
++        }
++        proof
+     }
+ }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
-index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..ebd9f67587de7d8ceef75560c9d132b447f30ccd 100644
+index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..adf1627d9abac579be5646d0b5c7dc6a07900de5 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
 @@ -1,3 +1,4 @@
@@ -154,8 +348,17 @@ index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..ebd9f67587de7d8ceef75560c9d132b4
                          "bound":"navigator", "point":pt, "objective_offset":build.sdp.objective_constant,
                          "value_factor":1, "value_offset":0
                      }),
+@@ -205,7 +210,7 @@ impl<S: Number> Engine<S> {
+                     return Err("certificate requires direct target-precision input".into());
+                 }
+                 let t = Instant::now();
+-                row["proof"] = certificate::sign(&build, solver);
++                row["proof"] = certificate::sign(&build, solver, opts.cfg, pt);
+                 row["cert_s"] = json!(t.elapsed().as_secs_f64());
+             }
+         }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
-index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..3449a41942f59e9b946b6876f63082d8c3eb5fa1 100644
+index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..b67112edc32b2edf538d57d710d07a7fb013021e 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 @@ -1,4 +1,6 @@
@@ -196,7 +399,17 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..3449a41942f59e9b946b6876f63082d8
              "lambda":self.opts.cfg.lambda,"mode":self.opts.mode,"precision":self.opts.bits,
              "threads":self.opts.threads,"cruise_precision":self.opts.cruise,"status":status,
              "tol_gap":self.opts.gap,"tol_gap_abs":self.opts.gap,"tol_gap_rel":self.opts.gap_rel,
-@@ -385,9 +392,26 @@ impl<S: Number> Scan<S> {
+@@ -256,6 +263,9 @@ impl<S: Number> Scan<S> {
+             "residuals":last["residuals"],"bfgs_path":self.bfgs,"boundary_pts":self.boundary,
+             "certificates":self.proofs,"history":self.history
+         });
++        if self.opts.mode == "trace" {
++            out["wide"] = json!(self.opts.wide);
++        }
+         if matches!(self.opts.mode.as_str(), "point" | "check") {
+             out["bound"] = json!("navigator");
+             out["value"] = last["objective"].clone();
+@@ -385,9 +395,28 @@ impl<S: Number> Scan<S> {
                      }
                  }
              }
@@ -220,11 +433,13 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..3449a41942f59e9b946b6876f63082d8
              "trace" => {
                  status = self.trace()?;
 -                if status == "Closed" && self.opts.certify {
-+                if self.opts.certify && matches!(status, "Closed" | "WindowExit" | "StepLimit") {
++                if self.opts.certify
++                    && matches!(status, "Closed" | "WindowExit" | "StepLimit" | "DomainEdge")
++                {
                      self.recheck_pairs()?;
                  }
                  accepted = status == "Closed"
-@@ -400,6 +424,55 @@ impl<S: Number> Scan<S> {
+@@ -400,6 +429,55 @@ impl<S: Number> Scan<S> {
          }
          Ok(self.report(status, accepted))
      }
@@ -280,7 +495,7 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..3449a41942f59e9b946b6876f63082d8
      fn optimum_check(&mut self, pt: Point, _g: [f64; 2]) -> Result<(Value, bool)> {
          // A separate validation mode. Unlike the envelope check, this
          // reoptimizes four independently perturbed SDPs in working precision.
-@@ -416,6 +489,7 @@ impl<S: Number> Scan<S> {
+@@ -416,6 +494,7 @@ impl<S: Number> Scan<S> {
          if scalar::<S>(&config.gap)? > scalar("1e-24")? {
              config.gap = "1e-24".into();
          }
@@ -326,7 +541,7 @@ index 1ac817b7829ef7c7c60336849156a82c8d28e3b3..4819197cff020410acb8365181e7b7d9
                  .unwrap();
          }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
-index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d4589f0ae449 100644
+index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..432bf747809769748f8eb7dd952b3adf8d5ba437 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 @@ -1,10 +1,13 @@
@@ -345,7 +560,15 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
    --result FILE                           JSON metrics and trajectory (--out alias)
    --export FILE.json --export FILE.sdpxb  repeatable, point mode
    --point FILE                            save original x, s, z in point mode
-@@ -20,8 +23,8 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
+@@ -13,6 +16,7 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
+   --tol-gap G --tol-feas F --max-iter N   target solve tolerances
+   --no-cascade --cruise-precision 256       search precision defaults to target
+   --cheb-nodes N                           0 selects direct recursion
++  --wide                                   allow longer smooth arcs away from the O(2) window
+   --trace-only --dir -1|1 --max-ds D --max-steps N --nav-tol E
+   --certify                                prove opposite signs on the two normal offsets
+   --check-gradient                         check the fixed-solution derivative
+@@ -20,8 +24,8 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
    --replay FILE                            previous navigator JSON, ordered coordinates
    --cold-compare                           additional cold solves, excluded from warm_s
 
@@ -356,7 +579,11 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
 
  #[derive(Clone)]
  pub struct Options {
-@@ -44,6 +47,7 @@ pub struct Options {
+@@ -41,9 +45,11 @@ pub struct Options {
+     pub cascade: bool,
+     pub nodes: usize,
+     pub trace_only: bool,
++    pub wide: bool,
      pub dir: f64,
      pub start: [String; 2],
      pub max_ds: f64,
@@ -364,7 +591,7 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
      pub max_steps: usize,
      pub nav_tol: f64,
      pub certify: bool,
-@@ -57,6 +61,8 @@ impl Options {
+@@ -57,8 +63,11 @@ impl Options {
      pub fn parse() -> Result<Self> {
          let mut a = std::env::args().skip(1);
          let mut lambda = 11;
@@ -372,8 +599,11 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
 +        let mut slice_outside = None;
          let (mut point, mut settings_file) = (None, None);
          let mut mode = "trace".to_owned();
++        let mut wide = false;
          let (mut threads, mut bits, mut cruise) = (
-@@ -84,6 +90,8 @@ impl Options {
+             std::thread::available_parallelism().map_or(1, usize::from),
+             512,
+@@ -84,6 +93,8 @@ impl Options {
                      println!("{HELP}");
                      std::process::exit(0)
                  }
@@ -382,7 +612,15 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
                  "--lambda" => lambda = arg()?.parse()?,
                  "--precision" => bits = arg()?.parse()?,
                  "--cruise-precision" => cruise = arg()?.parse()?,
-@@ -144,7 +152,8 @@ impl Options {
+@@ -100,6 +111,7 @@ impl Options {
+                 "--cheb-nodes" => nodes = Some(arg()?.parse()?),
+                 "--no-cascade" => cascade = false,
+                 "--trace-only" => trace_only = true,
++                "--wide" => wide = true,
+                 "--dir" => dir = arg()?.parse()?,
+                 "--max-ds" => max_ds = arg()?.parse()?,
+                 "--max-steps" => max_steps = arg()?.parse()?,
+@@ -144,7 +156,8 @@ impl Options {
          {
              return Err("invalid lambda, precision, threads or iteration limit".into());
          }
@@ -392,7 +630,7 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
          if cruise == 0 || !cascade {
              cruise = bits;
          }
-@@ -153,10 +162,12 @@ impl Options {
+@@ -153,10 +166,12 @@ impl Options {
          }
          if !matches!(
              mode.as_str(),
@@ -407,7 +645,7 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
          }
          let mut paths = std::collections::HashSet::new();
          for path in out
-@@ -193,11 +204,7 @@ impl Options {
+@@ -193,11 +208,7 @@ impl Options {
                  return Err("export needs a separate .json or .sdpxb file in point mode".into());
              }
          }
@@ -420,7 +658,15 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
          if nodes == 1 || nodes > 512 {
              return Err("choose 0 or 2..512 Chebyshev nodes".into());
          }
-@@ -214,7 +221,7 @@ impl Options {
+@@ -207,6 +218,7 @@ impl Options {
+             || !max_ds.is_finite()
+             || !matches!(dir, -1.0 | 1.0)
+             || max_steps == 0
++            || (wide && mode != "trace")
+         {
+             return Err("invalid trace parameters".into());
+         }
+@@ -214,7 +226,7 @@ impl Options {
          let init = if mode == "check" {
              outside
          } else if trace_only {
@@ -429,15 +675,18 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
          } else {
              inside
          };
-@@ -266,6 +273,7 @@ impl Options {
+@@ -264,8 +276,10 @@ impl Options {
+             cascade,
+             nodes,
              trace_only,
++            wide,
              dir,
              start,
 +            slice_outside,
              max_ds,
              max_steps,
              nav_tol,
-@@ -311,10 +319,7 @@ impl Options {
+@@ -311,10 +325,7 @@ impl Options {
  type Point = [f64; 2];
  impl NavConfig {
      pub fn probes(&self) -> (Point, Point, Point) {
@@ -451,7 +700,7 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d458
      }
  }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
-index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..bfbbd8d68f6cb6a4c76d82a3c37f960615ba980f 100644
+index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..6d0f4e3e59d60d62eebd368d4a84d2de3a0a692e 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
 @@ -1,3 +1,4 @@
@@ -476,16 +725,32 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..bfbbd8d68f6cb6a4c76d82a3c37f9606
      let (a, b) = (major / vnorm(axis), minor / vnorm(axis));
      [[a * axis[0], -b * axis[1]], [a * axis[1], b * axis[0]]]
  }
-@@ -65,7 +66,7 @@ fn unit(x: Point) -> Option<Point> {
+@@ -64,8 +65,23 @@ fn unit(x: Point) -> Option<Point> {
+     (n > 0. && n.is_finite()).then(|| vscale(1. / n, x))
  }
 
++// Stay on the open scan domain. Never clamp a predictor to its boundary.
++fn clearance(p: Point) -> f64 {
++    (p[0] - 0.5).min(p[1] - p[0]).min(3. - p[1])
++}
++
++const LOCAL_ARC: f64 = 0.36;
++const EDGE: f64 = 0.0005;
++
++// Retain the local chart in the original window and near a possible closure.
++// Longer steps have separate bounds on physical displacement and curvature.
++fn arc_cap(phi: f64, distance: f64) -> f64 {
++    let growth = (250. * (phi - 0.535)).min(0.4 * (distance - 1.));
++    (LOCAL_ARC + growth).clamp(LOCAL_ARC, 10.)
++}
++
  impl<S: Number> Scan<S> {
 -    fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
 +    pub(super) fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
          let (mut p, reference, _) = self.opts.cfg.probes();
          let mut val = self.evaluate(p, "BFGS", "0", true, false)?;
          if !val.accepted {
-@@ -95,7 +96,7 @@ impl<S: Number> Scan<S> {
+@@ -95,7 +111,7 @@ impl<S: Number> Scan<S> {
                  let s = vscale(fraction, d);
                  let q = vadd(p, mv2(m, s));
                  fraction *= 0.45;
@@ -494,7 +759,24 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..bfbbd8d68f6cb6a4c76d82a3c37f9606
                      continue;
                  }
                  let candidate = self.evaluate(q, "BFGS", &format!("{k}_{j}"), true, false)?;
-@@ -184,7 +185,7 @@ impl<S: Number> Scan<S> {
+@@ -156,6 +172,9 @@ impl<S: Number> Scan<S> {
+             _ => 0.0006,
+         };
+         for j in 0..10 {
++            if !p.iter().all(|x| x.is_finite()) || clearance(p) <= 0. {
++                return Ok(None);
++            }
+             let predict = !ray && j == 0;
+             let eval = self.evaluate(p, phase, &format!("{step}_{j}"), predict, false)?;
+             if !eval.accepted {
+@@ -177,14 +196,11 @@ impl<S: Number> Scan<S> {
+             } else {
+                 p = vadd(p, mv2(m, vscale(-err.clamp(-0.45, 0.45), normal)));
+             }
+-            if p[0] <= 0.5 || !p.iter().all(|x| x.is_finite()) {
+-                return Ok(None);
+-            }
+         }
          Ok(None)
      }
 
@@ -503,7 +785,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..bfbbd8d68f6cb6a4c76d82a3c37f9606
          let mut proof = if replay {
              self.proofs[step].clone()
          } else {
-@@ -212,12 +213,11 @@ impl<S: Number> Scan<S> {
+@@ -212,12 +228,11 @@ impl<S: Number> Scan<S> {
 
      /// A long scan can leave the frozen Ruiz scaling poorly conditioned
      /// for an interior witness. Replay only unresolved pairs in a fresh
@@ -517,7 +799,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..bfbbd8d68f6cb6a4c76d82a3c37f9606
          for step in 0..self.proofs.len() {
              let proof = &self.proofs[step];
              if proof["certified"] == true {
-@@ -226,6 +226,7 @@ impl<S: Number> Scan<S> {
+@@ -226,6 +241,7 @@ impl<S: Number> Scan<S> {
              let pair = ["inside", "outside"]
                  .map(|side| serde_json::from_value(proof[side]["point"].clone()));
              let [a, b] = pair;
@@ -525,3 +807,81 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..bfbbd8d68f6cb6a4c76d82a3c37f9606
              self.probe_pair(step, [a?, b?], true)?;
          }
          Ok(())
+@@ -271,22 +287,35 @@ impl<S: Number> Scan<S> {
+         self.record(m, first, initial)?;
+         let z = |p| mv2(inverse, vsub(p, center));
+         let (mut p, mut e) = (first, initial);
+-        let max_arc = 0.36;
+-        let mut arc = max_arc;
++        let mut arc = LOCAL_ARC;
+         let mut angle = 0.;
+         let dir = self.opts.dir;
+         for step in 1..=self.opts.max_steps {
+             let normal = unit(mtv2(m, e.grad)).ok_or("degenerate tangent")?;
+             let tangent = [-dir * normal[1], dir * normal[0]];
++            if self.opts.wide {
++                arc = arc.min(arc_cap(p[0], vnorm(vsub(z(p), z(first)))));
++                let velocity = mv2(m, tangent);
++                arc = arc.min(0.012 / velocity[0].abs()).min(0.04 / velocity[1].abs());
++            }
+             let mut next = None;
+-            for _ in 0..6 {
++            for _ in 0..12 {
+                 let predict = vadd(p, mv2(m, vscale(arc, tangent)));
+-                if predict[0] > 0.5 {
++                if clearance(predict) > 0. {
+                     if let Some((q, v)) = self.correct(m, predict, step, false)? {
+                         let moved = vsub(z(q), z(p));
+-                        if vdot(moved, tangent) > 0.25 * arc && vnorm(moved) < 2. * arc {
+-                            next = Some((q, v));
+-                            break;
++                        let smooth = arc <= LOCAL_ARC
++                            || (vdot(normal, unit(mtv2(m, v.grad)).unwrap()) > 0.95
++                                && vnorm(vsub(z(q), z(predict))) < 0.2 * arc
++                                && (q[0] - p[0]).abs() <= 0.015
++                                && (q[1] - p[1]).abs() <= 0.05);
++                        if smooth && vdot(moved, tangent) > 0.25 * arc && vnorm(moved) < 2. * arc {
++                            // Leave room for both sign witnesses on a final short step.
++                            let span = (4. * v.value.abs() / vnorm(mtv2(m, v.grad))).max(0.0001);
++                            if clearance(q) > 0.025 * span {
++                                next = Some((q, v));
++                                break;
++                            }
+                         }
+                     }
+                 }
+@@ -297,25 +326,29 @@ impl<S: Number> Scan<S> {
+             };
+             let (u, w) = (z(p), z(q));
+             angle += (u[0] * w[1] - u[1] * w[0]).atan2(vdot(u, w));
++            let near_edge = clearance(q) <= EDGE && clearance(q) < clearance(p);
+             p = q;
+             e = v;
+             self.record(m, p, e)?;
+             let dist = vnorm(vsub(z(p), z(first)));
+-            if step >= 5 && dir * angle > 1.75 * std::f64::consts::PI && dist <= 1.15 * max_arc {
++            if p[0] > self.opts.max_ds {
++                return Ok("WindowExit");
++            }
++            if self.opts.wide && near_edge {
++                return Ok("DomainEdge");
++            }
++            if step >= 5 && dir * angle > 1.75 * std::f64::consts::PI && dist <= 1.15 * LOCAL_ARC {
+                 let start = unit(mtv2(m, initial.grad)).unwrap();
+                 let last = unit(mtv2(m, e.grad)).unwrap();
+                 if vdot(start, last) > 0.65 {
+                     return Ok("Closed");
+                 }
+             }
+-            if p[0] > self.opts.max_ds {
+-                return Ok("WindowExit");
+-            }
+             let turn = vdot(normal, unit(mtv2(m, e.grad)).unwrap());
+             arc = if turn < 0.75 {
+                 (arc * 0.7).max(0.01)
+             } else {
+-                (arc * 1.35).min(max_arc)
++                (arc * 1.35).min(if self.opts.wide { 10. } else { LOCAL_ARC })
+             };
+         }
+         Ok("StepLimit")

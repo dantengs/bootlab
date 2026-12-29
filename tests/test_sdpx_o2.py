@@ -213,6 +213,27 @@ def make_report(mode, rows):
 
 
 class Navigator(TempCase):
+    def test_auxiliary_candidate_keeps_the_mixed_model(self):
+        row = make_row(True)
+        row["sampled"] = 67
+        row["proof"].update(test="bernstein_pmp", support="phi", blocks=34, components=63,
+                            initial=dict(certified=False), subintervals=503, candidate_iterations=108,
+                            functional=["0.25"] * 63 + ["0"] * 84)
+        self.assertEqual(nav.sign(row), "outside")
+        for change in (dict(components=62), dict(blocks=33), dict(functional=["0"] * 147),
+                       dict(functional=["1"] * 147), dict(candidate_iterations=-1),
+                       dict(functional=["1"] * 63), dict(support="s"), dict(initial=dict(certified=True))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                nav.sign(row | dict(proof=row["proof"] | change))
+        with self.assertRaises(ValueError):
+            nav.check_row(row, "1e-16", "1e-24", True)
+        inside = make_row()
+        inside["proof"].update(initial=dict(certified=False), trace_penalty="1e-32", candidate_iterations=213)
+        self.assertEqual(nav.sign(inside), "inside")
+        inside["proof"]["upper"] = "0"
+        with self.assertRaises(ValueError):
+            nav.sign(inside)
+
     def test_relative_gap_uses_both_unshifted_objectives(self):
         row = make_row(True)
         row.update(objective="7.8", dual_objective="7.8000000000000005", nav=float("7.8000000000000005"),

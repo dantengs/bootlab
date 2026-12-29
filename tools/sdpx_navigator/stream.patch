@@ -30,7 +30,7 @@ index 0736e0b7f0b25ae652aac5e52eefba874b92516e..551743750799197bc8ced099748b264c
 +tar = "=0.4.46"
 +rustix = { version = "=1.1.4", features = ["fs"] }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
-index f9a4d2af9a53ebdd592151aa074137c2a6a0041d..da328e9b6003332a62656ece10fe8ebc013ccb40 100644
+index b67112edc32b2edf538d57d710d07a7fb013021e..a24e576ffc69519cd18a5b8edc28a229791aacfe 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 @@ -57,6 +57,8 @@ impl NavConfig {
@@ -42,7 +42,7 @@ index f9a4d2af9a53ebdd592151aa074137c2a6a0041d..da328e9b6003332a62656ece10fe8ebc
  mod cache;
  mod model;
 
-@@ -562,6 +564,12 @@ fn main() -> Result<()> {
+@@ -567,6 +569,12 @@ fn main() -> Result<()> {
      rayon::ThreadPoolBuilder::new()
          .num_threads(opts.threads)
          .build_global()?;
@@ -333,7 +333,7 @@ index 4819197cff020410acb8365181e7b7d997da527c..5927f19527b9fd49dd79dc85650e4528
      }
  }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
-index c17c54ba9fe1ee480c8c32fe4968d4589f0ae449..98b4b64998b70095634624124518facb49f67a5b 100644
+index 432bf747809769748f8eb7dd952b3adf8d5ba437..d8e499bb812ed8f253caa8c007b6c5bfd60d1029 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 @@ -4,7 +4,7 @@ use sdpx_solver::solver::DefaultSettings;
@@ -345,7 +345,7 @@ index c17c54ba9fe1ee480c8c32fe4968d4589f0ae449..98b4b64998b70095634624124518facb
    --start-ds D --start-de D               Delta_phi and Delta_s
    --slice-outside D                       outside Delta_s, either side of --start-de
    --vector-only                           phi four-point only (default phi,s)
-@@ -162,11 +162,11 @@ impl Options {
+@@ -166,11 +166,11 @@ impl Options {
          }
          if !matches!(
              mode.as_str(),

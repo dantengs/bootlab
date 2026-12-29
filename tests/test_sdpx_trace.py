@@ -4,6 +4,7 @@ from copy import deepcopy
 from decimal import Decimal
 import io
 import json
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -16,23 +17,25 @@ sys.path.insert(0, str(ROOT / "tools/sdpx_navigator"))
 import check_trace
 
 
-def sample():
+def sample(path=None, gradients=None):
     cfg = dict(mode="trace", threads=1, cutoff=11, vector=False, seed=o2.REFERENCE, prediction="full",
                cheb_nodes=0, direction=1, max_phi=0.535, arc_steps=1)
     rows, roots, proofs = [], [], []
     matrix = trace.chart(11)
-    gradient = [1., 10.]
-    n, _ = trace.normal(matrix, gradient)
-    shift = trace.mv(matrix, [v * 0.0001 for v in n])
+    path = path or [[0.519088, 1.51136], [0.518888, 1.51138]]
+    cfg.update(seed=list(map(str, path[0])), arc_steps=len(path) - 1)
 
     def evaluation(point, phase, tag, positive=False):
         row = make_row(positive)
         row.update(phase=phase, tag=tag, point=[str(Decimal.from_float(v)) for v in point],
-                   ds=point[0], de=point[1], grad=gradient, gradient=["1", "10"], reused=bool(rows))
+                   ds=point[0], de=point[1], grad=gradient, gradient=list(map(str, gradient)), reused=bool(rows))
         rows.append(row)
         return row
 
-    for i, point in enumerate(([0.519088, 1.51136], [0.518888, 1.51138])):
+    for i, point in enumerate(path):
+        gradient = gradients[i] if gradients else [1., 10.]
+        n, _ = trace.normal(matrix, gradient)
+        shift = trace.mv(matrix, [v * 0.0001 for v in n])
         root = evaluation(point, "TRACE", f"{i}_0")
         root.update(objective="1e-11", dual_objective="1e-11", nav=1e-11)
         root.pop("proof")
@@ -44,12 +47,67 @@ def sample():
             cert[side] = dict(point=coord, nav=w["nav"], accepted=True, proof=w["proof"], replayed=False)
         proofs.append(cert)
     report = make_report("trace", rows)
-    report.update(status="StepLimit", closed=False, accepted=False, cached=0, reused=5, nav_tol=1e-8,
+    report.update(status="StepLimit", closed=False, accepted=False, cached=0, reused=len(rows)-1, nav_tol=1e-8,
                   boundary_pts=roots, certificates=proofs, cruise_precision=512)
     return cfg, report
 
 
 class Trace(TempCase):
+    def test_one_loop_in_either_direction_and_no_second_lap(self):
+        matrix = trace.chart(11)
+        origin = list(map(float, o2.REFERENCE))
+        for direction in (-1, 1):
+            points, gradients = [], []
+            for i in range(24):
+                angle = direction * i * math.tau / 12
+                n = [math.cos(angle), math.sin(angle)]
+                move = trace.mv(matrix, n)
+                points.append([c + v / 2 for c, v in zip(origin, move)])
+                gradients.append(trace.mv(matrix, [n[0] / 0.020**2, n[1] / 0.001**2]))
+            for length in (12, 24):
+                cfg, report = sample(points[:length], gradients[:length])
+                cfg.update(direction=direction, arc_steps=None)
+                report.update(closed=True, accepted=True, status="Closed")
+                if length == 12:
+                    summary, _ = trace.validate(report, cfg)
+                    self.assertTrue(summary["closed"])
+                    self.assertEqual(summary["sign_witnesses"], 24)
+                else:
+                    with self.assertRaisesRegex(ValueError, "closure criteria"):
+                        trace.validate(report, cfg)
+
+    def test_loop_intersections(self):
+        points = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.), (0.8, -0.08), (1.1, -0.16), (1., -0.2)]
+        with self.assertRaisesRegex(ValueError, "self-intersecting"):
+            trace.check_loop(points, [(1., 0.)] * len(points), 1)
+
+    def test_edge_requires_wide_mode_an_outward_step_and_open_status(self):
+        cfg, report = sample([[0.50065, 1.51136], [0.50045, 1.51138]])
+        cfg.update(wide=True, arc_steps=None, max_phi=3.)
+        report.update(wide=True, status="DomainEdge")
+        self.assertIn("--wide", trace.command("sdpx", cfg))
+        summary, _ = trace.validate(report, cfg)
+        self.assertEqual((summary["status"], summary["closed"]), ("DomainEdge", False))
+        for changes in (dict(wide=False), dict(status="WindowExit"), dict(status="Closed", closed=True, accepted=True)):
+            with self.assertRaises(ValueError):
+                trace.validate(report | changes, cfg)
+        _, interior = sample()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            trace.validate(interior | dict(wide=True, status="DomainEdge"), cfg)
+        self.assertFalse(trace.approaching_edge([.5001, 1.55], [.5002, 1.55]))
+        self.assertTrue(trace.approaching_edge([.7, 2.99], [.7, 2.9998]))
+        self.assertTrue(trace.approaching_edge([.7, .705], [.7, .7002]))
+
+    def test_long_steps_require_a_smooth_remote_arc(self):
+        cfg = dict(direction=1, wide=True)
+        points = [[0.65, 1.56], [0.652, 1.58]]
+        prior = [[0., 0.], [10., 0.]]
+        trace.check_step(cfg, points, 1, prior, [11., 0.], [0., -1.], [0., -1.])
+        for settings, end, n in (({}, [11., 0.], [1., 0.]), ({}, [17., 0.], [0., -1.]),
+                                 (dict(wide=False), [11., 0.], [0., -1.])):
+            with self.assertRaisesRegex(ValueError, "excessive"):
+                trace.check_step(cfg | settings, points, 1, prior, end, [0., -1.], n)
+
     def test_cli_open_arc_ownership_and_recheck(self):
         cfg, report = sample()
         folder = self.work / "arc"
@@ -128,8 +186,8 @@ class Trace(TempCase):
             trace.validate(report, cfg)
 
     def test_wrong_options(self):
-        for extra in (["trace", "--phi", "0.51"], ["trace", "--arc-steps", "0"], ["trace", "--cheb-nodes", "1"],
-                      ["trace", "--max-phi", "0.3"], ["point", "--direction", "-1"], ["slice", "--cheb-nodes", "2"]):
+        for extra in (["point", "--wide"], ["trace", "--phi", "0.51"], ["trace", "--arc-steps", "0"],
+                      ["trace", "--cheb-nodes", "1"], ["trace", "--max-phi", "0.3"], ["point", "--direction", "-1"], ["slice", "--cheb-nodes", "2"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 cli.main(["navigator", *extra, "--program", sys.executable, "--sha256", o2.file_sha256(sys.executable),
                           "--output", str(self.work / "reject")])

@@ -23,7 +23,7 @@ def check(folder):
     args = Namespace(mode="trace", cutoff=cfg["cutoff"], vector_only=cfg["vector"], threads=cfg["threads"],
                      strict=False, outside=None, phi=seed[0], singlet=seed[1], max_phi=str(cfg["max_phi"]),
                      direction=cfg["direction"], arc_steps=cfg["arc_steps"], prediction=cfg["prediction"],
-                     cheb_nodes=cfg["cheb_nodes"])
+                     cheb_nodes=cfg["cheb_nodes"], wide=cfg.get("wide"))
     require(nav.options(args) == cfg, "invalid archived settings")
     cmd = load("argv.json")
     require(cmd[:-2] == trace.command(run["program"], cfg) and cmd[-2] == "--result"
