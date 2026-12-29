@@ -35,6 +35,8 @@ Without a seed the program searches for an interior point using BFGS (a quasi-Ne
 
 Use `--wide` to follow a branch that leaves the default window. The scan stays in 1/2 < Δφ < Δs < 3 and uses 3 as its default upper Δφ limit. Beyond Δφ = 0.535 the step can grow to 10 chart units, subject to distance from the first point, tangent rotation and correction size. Predicted steps are capped at 0.012 in Δφ and 0.04 in Δs. Each longer step must also pass the displacement and smoothness checks after correction. The program halves a rejected step and retries. Near an edge it must still fit both sign witnesses in the domain.
 
+In wide mode only, if the first root needs more than ten evaluations, the initial correction continues as long as the larger normalized error falls by at least 5% per evaluation. The two errors are the absolute residual divided by its target (10⁻⁸ at Λ = 11, 10⁻¹⁰ at Λ = 19 or 27) and the scaled normal displacement divided by 0.005. The acceptance tests are unchanged. Later tangent corrections keep the ten-evaluation limit and can retry with a shorter step.
+
 | `--prediction` | Prediction at Λ = 11 | Gap / feasibility |
 |---|---|---|
 | `full` (default) | 512 bits | 10⁻¹⁶ / 10⁻²⁴ |
