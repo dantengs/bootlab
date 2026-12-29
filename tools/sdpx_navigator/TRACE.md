@@ -103,6 +103,36 @@ done
 
 These are rounded endpoints. Use the strings in `run.json` for replay. The signs were checked at the two ends of each bracket. The separation between the observed crossings at Λ = 19 is about 30.1% of the separation at Λ = 11 along this particular slice. A slice alone cannot establish uniqueness or closure. At Λ = 19 the analytic gradient at the reference point agreed with four separate re-optimizations at displacements of ±10⁻⁹ to a relative error of 1.07 × 10⁻¹⁰ or less.
 
+### Five sections at Lambda 19
+
+These separate runs hold Δφ fixed. Each entry lists the observed bracket in increasing Δs, rounded to nine decimal places. The left and right sections near the tips test regions where straight segments are especially sensitive to the spacing of points.
+
+| Δφ | Lower (outside, inside) | Upper (inside, outside) |
+|---:|---|---|
+| 0.51835 | 1.499458580, 1.499459080 | 1.500084166, 1.500084708 |
+| 0.51890 | 1.503715231, 1.503715754 | 1.508972356, 1.508972856 |
+| 0.519088 | 1.505241190, 1.505241690 | 1.511862599, 1.511863166 |
+| 0.51940 | 1.507827390, 1.507827890 | 1.515096114, 1.515096761 |
+| 0.52060 | 1.519061224, 1.519061724 | 1.520033830, 1.520034330 |
+
+The lower bracket at Δφ = 0.51940 needed two fresh endpoint solves. The original attempts remain in the output. The independent and replayed strict solves at each endpoint agreed on the sign, objective and gradient. The change in N relative to the original solves was less than 2.48 × 10⁻²³.
+
+```bash
+while read -r phi inside lo hi; do
+  for outside in "$lo" "$hi"; do
+    python3 -m bootlab.cli navigator slice --program "$nav" --sha256 "$digest" \
+      --threads 32 --lambda 19 --phi "$phi" --singlet "$inside" --outside "$outside" \
+      --output "section_${phi}_${outside}"
+  done
+done <<'POINTS'
+0.51835  1.49975  1.49920  1.50035
+0.51890  1.507    1.498    1.513
+0.519088 1.51136  1.505    1.52
+0.51940  1.513    1.504    1.520
+0.52060  1.51950  1.51860  1.52030
+POINTS
+```
+
 ## Wide traces at Lambda 11
 
 The mixed model with `--wide --prediction relaxed` gave two open arcs starting at the same corrected point, approximately (0.519837973, 1.524978930). The internal scan domain is 1/2 < Δφ < Δs < 3.
