@@ -14,6 +14,12 @@ cmd=(python3 -m bootlab.cli navigator trace)
 opts=(--program "$nav" --sha256 "$digest" --threads 24)
 "${cmd[@]}" "${opts[@]}" --output trace --prediction relaxed
 
+# Independent traces from the same interior search, without the local window.
+for direction in -1 1; do
+  "${cmd[@]}" "${opts[@]}" --prediction relaxed --wide --direction "$direction" --output "wide_${direction}"
+  python3 tools/sdpx_navigator/check_trace.py "wide_${direction}"
+done
+
 # Start near the result of the mixed-correlator Skydive left search.
 "${cmd[@]}" "${opts[@]}" --output from-left --direction -1 --arc-steps 3 \
   --phi 0.51695684425377168041465 --singlet 1.476536176945699815077314
@@ -25,7 +31,9 @@ opts=(--program "$nav" --sha256 "$digest" --threads 24)
 
 For an existing site, `--site NAME` replaces `--program ... --sha256 ...`. It uses the registered `[generators.sdpx-o2]` executable. A trace runs the SDPX navigator directly. Skydive's MPI process grid and barrier state are independent of this command.
 
-Without a seed the program searches for an interior point using BFGS (a quasi-Newton method) from (0.515, 1.508), then corrects a ray to the first root. Specifying both coordinates starts near a root and skips BFGS. After scaling the axes using [the native chart](o2.patch), it predicts along the tangent and corrects along the normal. The adaptive step is at most 0.36 in chart units. `--direction -1` reverses orientation. The seed and search coordinates use binary64, even with 512-bit solves. For a high-precision point evaluation use `navigator point` with decimal strings.
+Without a seed the program searches for an interior point using BFGS (a quasi-Newton method) from (0.515, 1.508), then corrects a ray to the first root. Specifying both coordinates starts near a root and skips BFGS. After scaling the axes using [the native chart](o2.patch), it predicts along the tangent and corrects along the normal. In the default local window the step is at most 0.36 in chart units. `--direction -1` reverses orientation. The seed and search coordinates use binary64, even with 512-bit solves. For a high-precision point evaluation use `navigator point` with decimal strings.
+
+Use `--wide` to follow a branch that leaves the default window. The scan stays in 1/2 < Δφ < Δs < 3 and uses 3 as its default upper Δφ limit. Beyond Δφ = 0.535 the step can grow to 10 chart units, subject to distance from the first point, tangent rotation and correction size. Predicted steps are capped at 0.012 in Δφ and 0.04 in Δs. Each longer step must also pass the displacement and smoothness checks after correction. The program halves a rejected step and retries. Near an edge it must still fit both sign witnesses in the domain.
 
 | `--prediction` | Prediction at Λ = 11 | Gap / feasibility |
 |---|---|---|
@@ -49,13 +57,23 @@ python3 "$checker" trace --cold cold-pairs
 
 The file `run.json` records the requested options, program digest, output hashes and verification. `result.json` is the raw report and `arc.json` contains the ordered roots with decimal coordinates, gradients, navigator values and both witnesses. Each evaluation index is zero-based in `result.json/history`. If a witness fails, the native code can recheck the pair with fresh scaling at the same coordinates after tracing. The checker keeps both attempts, checks which witness was used and rejects a moved or incomplete pair. Cold comparisons start independent point solves at gap 10⁻²⁰ and feasibility 10⁻²⁸. They require the same point, side and an absolute difference below 10⁻¹⁵. Repeated selected indices are checked once.
 
-- `Closed` requires the native closure checks, including orientation, distance, winding and matching normals. Even then this is a numerically traced contour at finite cutoff.
+- `Closed` requires the native closure checks, including orientation, distance, winding and matching normals. BootLab also checks that the resulting polygon is simple and winds once around the search center (the reference point for a seeded run). Even then this is a numerically traced contour at finite cutoff.
 - `WindowExit` ends after a corrected point exceeds `--max-phi` (default 0.535). It is an **open arc**.
+- `DomainEdge` requires `--wide` and a decreasing distance min(Δφ − 1/2, Δs − Δφ, 3 − Δs) at most 5 × 10⁻⁴. The last point is still inside the scan domain. The arc stays **open**. Never connect endpoints along a scan limit.
 - `StepLimit` is accepted as a verified segment only when the user explicitly requested `--arc-steps N` and the result contains the seed root plus N advances. An accidental default step limit fails verification.
 
-For the two permitted open results, the native process reports exit 2 and `accepted=false`. BootLab can report success for a verified segment while preserving `closed=false`, the original status and the exit code. A failed correction, missing proof, rejected final solve or inconsistent geometry fails the command. Keep failed output for inspection. The witness checker validates numerical receipts and does not reconstruct interval proofs.
+For the three permitted open results, the native process reports exit 2 and `accepted=false`. BootLab can report success for a verified segment while preserving `closed=false`, the original status and the exit code. A failed correction, missing proof, rejected final solve or inconsistent geometry fails the command. Keep failed output for inspection. The witness checker validates numerical receipts and does not reconstruct interval proofs.
 
-## Measured example
+## Sign checks on nearly singular faces
+
+The original mixed solve supplies every reported value and gradient. If its usual sign check fails, SDPX can try a second candidate at the very same point. A fresh sign check against the original mixed problem must succeed.
+
+- On the allowed side, a trace penalty of 10⁻³² can help select a less singular primal candidate. The equality correction, spectral margins and negative objective upper bound use the unmodified problem.
+- On the excluded side, the φ four-point equations may already suffice. Undo the auxiliary pivot scaling, pad the functional with exact zeros and apply the mixed pivot scaling. Check its positive normalization, positive lower bound and polynomial positivity on **all** mixed blocks, including the isolated operators. A structural zero requires every product to vanish. The polynomial check never discards an eigenvalue just because it is small. At Λ = 11 the lifted functional has 63 active coordinates out of 147 and the model has 34 blocks.
+
+The report keeps the first failed check under `initial` when a replacement succeeds. The point solver counts its interior-point iterations under `iterations`. The auxiliary solve has a separate `candidate_iterations` count, and its time is included in `cert_s`. The Python checker validates the recorded signs and the shape of each replacement witness. To reproduce a sign independently, run the strict cold comparison above.
+
+## Measured local-window example
 
 On the same mixed Λ = 11 problem, 24 physical cores of an EPYC 9755, no interpolation, the two policies each traced 42 points and 84 witnesses. Both crossed the Δφ window. The two machines exchanged roles for the second pair. The first pair used the native driver and the second used the BootLab CLI. Times use the native report's `total_s` in both pairs, excluding the Python wrapper. The optional open-arc replay was unnecessary for these mixed runs.
 

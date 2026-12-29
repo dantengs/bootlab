@@ -78,7 +78,7 @@ Use the same pinned program or a site's registered one. [Tracing and verificatio
 python3 tools/sdpx_navigator/check_trace.py trace
 ```
 
-The mixed example exits the requested window with an open arc. Check `closed` and `status` before interpreting a verified result.
+The mixed example exits the requested window with an open arc. Use [`--wide` in both directions](TRACE.md#run-a-trace) to continue beyond the default Δφ limit. A `DomainEdge` result is still open. Check `closed` and `status` before interpreting a verified result.
 
 ## Use the mixed model with Skydive
 

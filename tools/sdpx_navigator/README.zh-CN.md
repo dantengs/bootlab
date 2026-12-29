@@ -92,6 +92,11 @@ python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 ```bash
 "${cmd[@]}" trace "${opts[@]}" --prediction relaxed --output trace
 python3 tools/sdpx_navigator/check_trace.py trace
+# 越过默认窗口后继续追踪，两个方向各自从同一内点搜索起步
+for direction in -1 1; do
+  "${cmd[@]}" trace "${opts[@]}" --prediction relaxed --wide --direction "$direction" --output "wide_${direction}"
+  python3 tools/sdpx_navigator/check_trace.py "wide_${direction}"
+done
 # 用独立冷启动重算首点、最左采样点和末点的两侧，重复序号只算一次
 python3 tools/sdpx_navigator/check_trace.py trace --cold cold-pairs "${opts[@]}"
 # 已有上述输出时可离线复核
@@ -100,9 +105,13 @@ python3 tools/sdpx_navigator/check_trace.py trace --cold cold-pairs
 
 默认从 Σ 锚点做 BFGS 搜索，再沿射线找第一个零点。指定 `--phi` 和 `--singlet` 可从已知边界附近接续。`--direction -1` 反向追踪，`--arc-steps 3` 请求起点和随后三个点。搜索坐标为双精度浮点数，独立的 `point` 模式支持完整十进制输入。
 
+默认的局部窗口到 Δφ = 0.535 为止。加 `--wide` 后在 1/2 < Δφ < Δs < 3 内继续。在 Δφ > 0.535 且弧线平滑时，程序可以增大步长，预测位移各自不超过 0.012 和 0.04。校正后仍要检查位移、方向和法向变化，失败时减半重试。到边界的余量 min(Δφ − 1/2, Δs − Δφ, 3 − Δs) 正在减小且不超过 5 × 10⁻⁴ 时，以 `DomainEdge` 结束。最后一对符号见证仍须在定义域内。
+
 预测有三种设置。默认 `full` 使用 512 位和目标容差。`relaxed` 保留 512 位并放宽预测容差，`mixed` 把预测降到 256 位。可选 `--cheb-nodes 24` 在有效范围内允许预测插值。每个记录点和法向两侧的符号检查均使用 512 位直接求解。单侧见证失败时，在同一对坐标重新缩放后复算，原记录保留。两侧均成功才能通过复核。
 
-`arc.json` 给出按顺序排列的点、梯度和两侧证据，`result.json` 保留原始评估，`run.json` 记录程序版本、参数和复核结果。`WindowExit` 表示越过 Δφ 窗口，`StepLimit` 仅在达到显式指定的步数时可作为一段轨迹通过。两者均为开放弧段，保留原程序退出码 2 和 `closed=false`。`verified=true` 仅确认这批数值记录满足要求。详见[接续示例、验收条件和实测数据](TRACE.md)。
+`arc.json` 给出按顺序排列的点、梯度和两侧证据，`result.json` 保留原始评估，`run.json` 记录程序版本、参数和复核结果。`WindowExit` 表示越过 Δφ 窗口，`StepLimit` 仅在达到显式指定的步数时可作为一段轨迹通过。这两种情况及 `DomainEdge` 均为开放弧段，保留原程序退出码 2 和 `closed=false`。只有首尾接近、方向和法向一致、绕中心一周且折线无自交的轨迹才可通过 `Closed` 检查。`verified=true` 仅确认这批数值记录满足要求。详见[接续示例、验收条件和实测数据](TRACE.md)。
+
+接近奇异面时，混合问题的初次符号检查可能失败。内侧可以用 10⁻³² 的迹惩罚选取候选解，随后用原始等式、谱余量和原目标上界验算。外侧可以将 φ 四点函数的泛函消去辅助坐标缩放，补零后按混合问题重新缩放，再验证 Σ 正规化、正下界以及全部混合多项式块的正性。Λ = 11 时该泛函只在前 63 个分量上有支撑，验算覆盖全部 147 个分量和 34 个块。原始尝试保存在 `initial`，额外迭代数见 `candidate_iterations`，时间计入 `cert_s`。报告中的 N 和梯度始终取自原始混合求解。
 
 ## 用同一个模型运行 Skydive
 
