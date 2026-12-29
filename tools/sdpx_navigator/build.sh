@@ -17,6 +17,8 @@ cmp LICENSE "$here/LICENSE-SDPX"
 cmp NOTICE "$here/NOTICE-SDPX"
 git init -q
 git apply --whitespace=error "$here/o2.patch"
+git apply --whitespace=error "$here/stream.patch"
+cp "$here/skydive.rs" benchmarks/pmp_ising3d/ising3d_navigator_rs/src/
 export CARGO_TARGET_DIR="$work/target" CARGO_INCREMENTAL=0
 cargo build --release --locked --offline -p ising3d_navigator
 # Exclusive creation avoids replacing a previous registration.

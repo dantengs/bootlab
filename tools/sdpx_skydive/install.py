@@ -12,7 +12,7 @@ UPSTREAM = "cb3fa24a31987954c18109f755c3259eded296af"
 HEADERS = """
     b_cache basis_cache diagnostics exact_dot fast_step ifma_dot pairings
     pc_local pc_solve q_column residual s_factor schur_chol schur_q schur_trsm
-    stage_timer step_congruence step_refine tuning xsolve
+    sdpx_memory stage_timer step_congruence step_refine tuning xsolve
 """.split()
 INDEX = re.compile(
     rb"^diff --git a/(src/[\w./-]+) b/\1\nindex ([0-9a-f]{40})\.\.([0-9a-f]{40}) 100644$",

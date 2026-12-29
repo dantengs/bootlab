@@ -15,7 +15,7 @@ class Package(unittest.TestCase):
         beta = {p: new for p, _, new in install.read_patch("winning_beta")[1]}
         changes = install.read_patch("skydive")[1]
         self.assertEqual(len(beta), 3)
-        self.assertEqual(len(changes), 27)
+        self.assertEqual(len(changes), 30)
         self.assertEqual({p: old for p, old, _ in changes if p in beta}, beta)
         self.assertEqual({f.stem for f in install.HERE.glob("*.hxx")}, set(install.HEADERS))
 
@@ -38,22 +38,22 @@ class Upstream(unittest.TestCase):
 
     def test_nested_checkout_and_reapplication(self):
         with mock.patch.dict(os.environ, GIT_DIR=str(self.repo / ".git"), GIT_WORK_TREE=str(self.repo)):
-            self.assertEqual(install.install(self.root), 47)
+            self.assertEqual(install.install(self.root), 51)
         expected = self.snapshot()
         with self.assertRaises(ValueError):
             install.install(self.root)
         self.assertEqual(self.snapshot(), expected)
-        self.assertEqual(install.check(self.root), 47)
+        self.assertEqual(install.check(self.root), 51)
         (self.root / "src/ifma_dot.hxx").write_text("different\n")
         with self.assertRaisesRegex(ValueError, "ifma_dot.hxx"):
             install.check(self.root)
 
     def test_separate_reference_then_kernels(self):
-        self.assertEqual(install.install(self.root, beta_only=True), 27)
+        self.assertEqual(install.install(self.root, beta_only=True), 30)
         ctor = self.root / "src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx"
         self.assertIn("findMinimumQ(false)", ctor.read_text(encoding="utf-8"))
         self.assertFalse((self.root / "src/diagnostics.hxx").exists())
-        self.assertEqual(install.install(self.root, beta_applied=True), 47)
+        self.assertEqual(install.install(self.root, beta_applied=True), 51)
         self.assertIn("findMinimumQ(false)", ctor.read_text(encoding="utf-8"))
         with self.assertRaises(ValueError):
             install.check(self.root, beta_only=True)

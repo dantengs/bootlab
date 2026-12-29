@@ -7,6 +7,8 @@ The same finite mixed-correlator problem supports two independent paths.
 - `bootlab navigator` calls the experimental [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563) benchmark. Each evaluation solves a semidefinite program (SDP). A search can warm-start from a previous solution. Each separate `point` command starts cold.
 - `bootlab run` uses [Skydive](https://arxiv.org/abs/2307.13046) with one barrier parameter μ. SDPX generates the sampled data for a center and two positive perturbations. BootLab converts these data to SDPB inputs. The usual driver and `dynamical_sdp` retain the interior-point state, external moves, checkpoints and resume logic.
 
+[Single-node memory transfer and end-to-end timings](TRANSPORT.md) covers the optional direct path. The file path remains the default.
+
 ## Build the host program
 
 Run from a BootLab checkout on Linux. Use Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR, and OpenBLAS development files. Set `OPENBLAS_LIB_DIR` for a nonstandard OpenBLAS location. The build and runtime libraries must be compatible with the compute host.
@@ -24,7 +26,7 @@ bash tools/sdpx_navigator/build.sh "$up" "$nav"
 digest=$(sha256sum "$nav" | cut -d' ' -f1)
 ```
 
-With the Git object and dependencies already cached, start at the build command. The script exports that object to a temporary directory, checks the notices, applies [the O(2) patch](o2.patch), builds offline against the lock file and refuses to replace an existing output. Keep the SHA-256 from the reviewed build for later runs. This leaves the SDPX solver library and the BootLab image unchanged.
+With the Git object and dependencies already cached, start at the build command. The script exports that object to a temporary directory, checks the notices, applies [the O(2) patch](o2.patch) and [the scalar generator patch](stream.patch), includes [the Linux data bridge](skydive.rs), builds offline against the lock file and refuses to replace an existing output. Keep the SHA-256 from the reviewed build for later runs. This leaves the SDPX solver library and the BootLab image unchanged.
 
 ## Run the direct navigator
 
@@ -66,6 +68,7 @@ Add this table to the `site.toml` of a separate site. For the accelerated kernel
 [generators.sdpx-o2]
 program = "/absolute/path/to/sdpx-o2"
 sha256 = "REPLACE_WITH_BUILD_SHA256"
+transport = "files"  # or "memory" with the matching patched solver
 ```
 
 Select the site in `bootlab.toml`. Run on allocated compute resources. The left search moves toward smaller Δφ once inside, letting Δs vary. To compare two kernel modes set `block_timings` in each card's `[skydive]` table to the same absolute path to [the 34 block costs](../sdpx_skydive/weights/L11.txt). Start each run in a separate directory.

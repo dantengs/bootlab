@@ -19,6 +19,8 @@
 只能放下矩阵时仍逐块求倒数，连矩阵也放不下时回到 SDPB 路径。`wide` 和 `window` 需要显式选择。
 建议先用实际问题测量两者的收益。验证范围为单节点。
 
+单节点 Linux 构建还支持 [O(2) 采样输入的内存传输](../sdpx_navigator/TRANSPORT.md)。文件输入默认保持原样。设置 `BOOTLAB_STAGE_TIMING=1` 后，`input_mean_s` 为构建和重置 SDP 的进程平均耗时，`nested_input_mean_s` 为已计入更新的部分，`panels_mean` 为每个进程平均装载次数。
+
 ## 构建并测试
 
 在 Linux 上使用 LF 换行的源码、Git、Python 3.12 及以上版本、支持 C++17 的 MPI 编译器和

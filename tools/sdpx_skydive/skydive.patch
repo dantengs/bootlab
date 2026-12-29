@@ -1360,3 +1360,68 @@ index dcf9cab256d211678300a5acc8086ff3a851b567..5480902c2fcc9dffae73d5064a459164
 +  const auto lambda=min_eigenvalue(a,-gamma);
 +  return -gamma/lambda;
 +}
+diff --git a/src/sdp_solve/Archive_Reader.hxx b/src/sdp_solve/Archive_Reader.hxx
+index 94b3c7cda41b1fcc754fe6a70106058e6741b4fc..177f964a2e53309e04aff5fe504e2a5be8c9a22c 100644
+--- a/src/sdp_solve/Archive_Reader.hxx
++++ b/src/sdp_solve/Archive_Reader.hxx
+@@ -14,6 +14,8 @@
+
+ struct Archive_Reader : public std::streambuf
+ {
++  // Keep the mapping alive until libarchive has released its reader.
++  std::shared_ptr<void> panel;
+   std::unique_ptr<archive, int (*)(archive *)> ptr;
+   std::array<char, 8192> buffer;
+   archive_entry *entry_ptr;
+diff --git a/src/sdp_solve/Archive_Reader/Archive_Reader.cxx b/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
+index 32100c40f29b9a15bfa86dc69efc56c75fc1ed9e..38c5171f92ba64198d8170e4c129d3542e9225d2 100644
+--- a/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
++++ b/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
+@@ -1,10 +1,19 @@
+ #include "../Archive_Reader.hxx"
+
++#include "sdpx_memory.hxx"
+ #include <stdexcept>
+
+ Archive_Reader::Archive_Reader(const std::filesystem::path &filename)
+     : ptr(archive_read_new(), archive_read_free)
+ {
++#ifdef __linux__
++  if(filename.extension().string().rfind(".blmem-", 0) == 0)
++    {
++      panel = bootlab_memory::open_panel(ptr.get(), filename.filename().string());
++      setg(buffer.data(), buffer.data(), buffer.data());
++      return;
++    }
++#endif
+   if(archive_read_support_filter_all(ptr.get()) != ARCHIVE_OK
+      || archive_read_support_format_all(ptr.get()) != ARCHIVE_OK
+      || archive_read_open_filename(ptr.get(), filename.c_str(), 10240)
+diff --git a/src/sdp_solve/SDP/SDP/SDP.cxx b/src/sdp_solve/SDP/SDP/SDP.cxx
+index 326132ca349b89df8db3db287b43055c5fdeaa23..c187fde19f92cde8c7875d547b5a6ef6b6608303 100644
+--- a/src/sdp_solve/SDP/SDP/SDP.cxx
++++ b/src/sdp_solve/SDP/SDP/SDP.cxx
+@@ -1,6 +1,7 @@
+ #include "assign_bilinear_bases_dist.hxx"
+ #include "set_bases_blocks.hxx"
+ #include "sdp_solve/SDP.hxx"
++#include "stage_timer.hxx"
+
+ #include "sdpb_util/assert.hxx"
+ #include "sdpb_util/copy_matrix.hxx"
+@@ -25,6 +26,7 @@ SDP::SDP(const fs::path &sdp_path, const Block_Info &block_info,
+          const El::Grid &grid, Timers &timers)
+ {
+   Scoped_Timer timer(timers, "SDP_ctor");
++  bootlab_stage::InputScope read_input;
+   read_objectives(sdp_path, grid, objective_const, dual_objective_b, timers);
+   // normalization will be used only at rank=0
+   if(El::mpi::Rank() == 0)
+@@ -38,6 +40,7 @@ SDP::SDP(const fs::path &sdp_path, const Block_Info &block_info,
+ void SDP::reset(const fs::path &sdp_path, const Block_Info &block_info, const El::Grid &grid, Timers& timers)
+ {
+   Scoped_Timer timer(timers, "SDP_reset");
++  bootlab_stage::InputScope read_input;
+   read_objectives(sdp_path, grid, objective_const, dual_objective_b, timers);
+   // normalization will be used only at rank=0
+   if(El::mpi::Rank() == 0)

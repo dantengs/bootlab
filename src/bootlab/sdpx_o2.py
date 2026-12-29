@@ -46,10 +46,16 @@ def executable(program, sha256):
     return str(path)
 
 
+def generator_env():
+    return dict(local_env(), SLURM_NTASKS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+
+
 def generator(site):
     gen = site.generators.get("sdpx-o2", {})
-    if not isinstance(gen, dict) or set(gen) != {"program", "sha256"}:
+    if not isinstance(gen, dict) or set(gen) - {"transport"} != {"program", "sha256"}:
         raise SystemExit("configure program and sha256 in site.toml [generators.sdpx-o2]")
+    if gen.get("transport", "files") not in ("files", "memory"):
+        raise SystemExit("SDPX transport must be files or memory")
     try:
         executable(gen["program"], gen["sha256"])
     except (OSError, ValueError, TypeError) as exc:
@@ -73,7 +79,7 @@ def command(program, threads, cutoff, vector=False, mode="point", strict=False):
 
 def launch(args, log, stall=None):
     """SDPX owns the thread pool. It must never inherit an MPI world from the driver."""
-    env = dict(local_env(), SLURM_NTASKS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+    env = generator_env()
     out, err = log.with_suffix(".out"), log.with_suffix(".err")
     with out.open("wb") as stdout, err.open("wb") as stderr:
         with subprocess.Popen(args, env=env, stdout=stdout, stderr=stderr) as proc:

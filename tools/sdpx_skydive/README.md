@@ -31,6 +31,8 @@ the code keeps per-block division. Without space for the product it uses the SDP
 These two modes require explicit selection. Their relative speed depends on the problem
 and the machine. The reference scope is a **single node**.
 
+On Linux this build also supports the [opt-in O(2) memory reader](../sdpx_navigator/TRANSPORT.md). Ordinary files keep the default reader. With `BOOTLAB_STAGE_TIMING=1`, `input_mean_s` measures SDP construction and resets averaged across ranks, `nested_input_mean_s` is the portion already in updates and `panels_mean` counts panel loads per rank.
+
 ## Build and check
 
 Use a Linux checkout with LF line endings, Git, Python 3.12+, a C++17 MPI compiler and

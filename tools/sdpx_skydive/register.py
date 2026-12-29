@@ -77,6 +77,9 @@ def check_build(config, binary, sha256):
         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
             if any(image.find(label) < 0 for label in (b"BOOTLAB_SDPX_STEP calls=", b"BOOTLAB_SDPX_DOT hits=")):
                 raise ValueError("expected a build with both SDPX diagnostics")
+            if (config.get("generators", {}).get("sdpx-o2", {}).get("transport") == "memory"
+                    and image.find(b"BootLab memory panel is unavailable") < 0):
+                raise ValueError("memory transport requires a solver built with the SDPX panel reader")
             # Check individual getenv names for partially enabled builds.
             return (image.find(b"BOOTLAB_SDPX_IFMA batches=") >= 0,
                     *(image.find(key.encode()+b"\0") >= 0 for key in KEYS[3:]),

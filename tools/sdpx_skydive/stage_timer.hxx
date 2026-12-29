@@ -37,6 +37,10 @@ namespace bootlab_stage
     Detail detail = Detail::remainder;
     int iterations = 0;
     Times elapsed{}, pending{};
+    // Input construction is nested in solve(), sometimes within an update.
+    // Keep these diagnostics separate from the disjoint per-update stages.
+    Clock::duration input{}, nested_input{};
+    int panels = 0;
     Clock::time_point begin{}, last{};
   };
 
@@ -45,6 +49,26 @@ namespace bootlab_stage
     static State s;
     return s;
   }
+
+  struct InputScope
+  {
+    Clock::time_point begin;
+    InputScope()
+    {
+      if(state().enabled) begin = Clock::now();
+    }
+    ~InputScope()
+    {
+      auto &s = state();
+      if(!s.enabled) return;
+      const auto delta = Clock::now() - begin;
+      s.input += delta;
+      if(s.active) s.nested_input += delta;
+      ++s.panels;
+    }
+    InputScope(const InputScope &) = delete;
+    InputScope &operator=(const InputScope &) = delete;
+  };
 
   inline void start()
   {
@@ -153,16 +177,22 @@ namespace bootlab_stage
     int it[2] = {s.iterations,-s.iterations};
     MPI_Allreduce(MPI_IN_PLACE,it,2,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if(it[0]!=-it[1]) throw std::runtime_error("stage iteration count differs by rank");
-    double local[slots], sums[slots]={};
+    double local[slots+3], sums[slots+3]={};
     for(int i=0; i<slots; ++i)
       local[i] = std::chrono::duration<double>(s.elapsed[i]).count();
-    MPI_Reduce(local,sums,slots,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
+    local[slots] = std::chrono::duration<double>(s.input).count();
+    local[slots+1] = std::chrono::duration<double>(s.nested_input).count();
+    local[slots+2] = s.panels;
+    MPI_Reduce(local,sums,slots+3,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
     if(El::mpi::Rank()!=0) return;
     const int ranks = El::mpi::Size();
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(17) << "BOOTLAB_STAGE_TIMING {\"iterations\":"
-        << s.iterations << ",\"ranks\":" << ranks;
+        << s.iterations << ",\"ranks\":" << ranks
+        << ",\"input_mean_s\":" << sums[slots]/ranks
+        << ",\"nested_input_mean_s\":" << sums[slots+1]/ranks
+        << ",\"panels_mean\":" << sums[slots+2]/ranks;
     for(int pass=0; pass<2; ++pass)
       {
         out << (pass ? ",\"mean_s\":{" : ",\"sum_s\":{");
