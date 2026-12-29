@@ -14,7 +14,7 @@ class Package(unittest.TestCase):
     def test_patches_chain_and_headers_present(self):
         beta = {p: new for p, _, new in install.read_patch("winning_beta")[1]}
         changes = install.read_patch("skydive")[1]
-        self.assertEqual(len(beta), 2)
+        self.assertEqual(len(beta), 3)
         self.assertEqual(len(changes), 27)
         self.assertEqual({p: old for p, old, _ in changes if p in beta}, beta)
         self.assertEqual({f.stem for f in install.HERE.glob("*.hxx")}, set(install.HEADERS))
@@ -50,8 +50,11 @@ class Upstream(unittest.TestCase):
 
     def test_separate_reference_then_kernels(self):
         self.assertEqual(install.install(self.root, beta_only=True), 27)
+        ctor = self.root / "src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx"
+        self.assertIn("findMinimumQ(false)", ctor.read_text(encoding="utf-8"))
         self.assertFalse((self.root / "src/diagnostics.hxx").exists())
         self.assertEqual(install.install(self.root, beta_applied=True), 47)
+        self.assertIn("findMinimumQ(false)", ctor.read_text(encoding="utf-8"))
         with self.assertRaises(ValueError):
             install.check(self.root, beta_only=True)
 

@@ -1,3 +1,16 @@
+diff --git a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
+index bedbc56dbce918afc4338511531022e653bfa369..1a4566baea07004b40122aa6f606f5f94ffc8fa9 100644
+--- a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
+@@ -13,6 +13,8 @@ Dynamical_Solver::Dynamical_Solver(
+                             dual_objective_b_height),
+         block_info.block_indices, block_info.num_points.size(), grid),
+       Y(X),
++      // An optimal solve can finish before any external step sets this output flag.
++      findMinimumQ(false),
+       primal_residues(X),
+       dual_residues(block_info.schur_block_sizes(), block_info.block_indices,
+                     block_info.num_points.size(), grid),
 diff --git a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
 index 4cad8b5e47cb87aa911208f2eb5cc8ea24291800..b851414b2dabd51a9abcbbb1e82cef3514adee72 100644
 --- a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx

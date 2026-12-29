@@ -36,7 +36,7 @@ index b8e13ec6bce080124fd61f7e1f7e85d898cb1d1f..a956f3dc4ad3060575f7dcef925db105
          {
            try
 diff --git a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
-index bedbc56dbce918afc4338511531022e653bfa369..fa76e36476b5cf8ed087d07a05941b7455679b1f 100644
+index 1a4566baea07004b40122aa6f606f5f94ffc8fa9..475b24a1220bf8fb8b657d166a91e31e2f2b06ad 100644
 --- a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
 +++ b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
 @@ -1,4 +1,5 @@
@@ -45,7 +45,7 @@ index bedbc56dbce918afc4338511531022e653bfa369..fa76e36476b5cf8ed087d07a05941b74
 
  Dynamical_Solver::Dynamical_Solver(
    const Dynamical_Solver_Parameters &dynamical_parameters,
-@@ -21,6 +22,8 @@ Dynamical_Solver::Dynamical_Solver(
+@@ -23,6 +24,8 @@ Dynamical_Solver::Dynamical_Solver(
    if(!load_checkpoint(dynamical_parameters.solver_parameters.checkpoint_in,
                        block_info, verbosity, require_initial_checkpoint))
      {
@@ -54,7 +54,7 @@ index bedbc56dbce918afc4338511531022e653bfa369..fa76e36476b5cf8ed087d07a05941b74
        X.set_zero();
        Y.set_zero();
        for(auto &block : x.blocks)
-@@ -40,6 +43,35 @@ Dynamical_Solver::Dynamical_Solver(
+@@ -42,6 +45,35 @@ Dynamical_Solver::Dynamical_Solver(
          dynamical_parameters.solver_parameters.initial_matrix_scale_dual);
      }
 

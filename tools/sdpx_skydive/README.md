@@ -10,6 +10,8 @@ does not build the solver or change the execution image. The dual-μ solver is s
 
 - [The reference patch](winning_beta.patch) restores the winning β candidate together with
   its solver directions, external displacement and derivative state. Both builds use it.
+  It initializes `findMinimumQ` to false because a terminal solve may finish before taking
+  an external step. Only interpret the flag on a step that actually moved the parameters.
 - [The second patch](skydive.patch) connects the kernels to SDPB. [Exact dot products](exact_dot.hxx)
   accumulate aligned integer products before rounding. [AVX-512 IFMA](ifma_dot.hxx) processes
   batches with integer fused multiply-add instructions where supported.
