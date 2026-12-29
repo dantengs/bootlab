@@ -58,6 +58,17 @@ python3 tools/sdpx_navigator/reproduce.py "${opts[@]}" --output suite
 python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 ```
 
+## Follow a boundary
+
+Use the same pinned program or a site's registered one. [Tracing and verification](TRACE.md) covers the prediction policies, tracing from a known point, open segments, independent cold sign comparisons and measurements.
+
+```bash
+"${cmd[@]}" trace "${opts[@]}" --prediction relaxed --output trace
+python3 tools/sdpx_navigator/check_trace.py trace
+```
+
+The mixed example exits the requested window with an open arc. Check `closed` and `status` before interpreting a verified result.
+
 ## Use the mixed model with Skydive
 
 Add this table to the `site.toml` of a separate site. For the accelerated kernels, add it to a copy of the base site **before** [registering](../sdpx_skydive/README.md#register-a-dedicated-site) separate `off` and `next` sites. Editing a registered site invalidates the registration receipt.
@@ -86,6 +97,6 @@ python3 tools/sdpx_skydive/audit.py "$run_dir/endpoint/sdp/c" "$run_dir/endpoint
 
 The patch implements the N = 2 specialization of [Kos et al.](https://arxiv.org/abs/1504.07997) with external φ and s. The reference coordinates come from [Chester et al.](https://arxiv.org/abs/1912.03324). The singlet S and traceless symmetric T have even spins, the antisymmetric A odd spins and the vector V all spins. Operators of spin ℓ > 0 start at ℓ + 1. S and V have the isolated scalars s and φ respectively, then scalar continua from 3. The T scalar starts at 1/2. The shared operator product coefficient obeys λφφs = λφsφ. The ratio λsss/λφφs is free in the positive semidefinite relaxation. `--vector-only` keeps only the φ four-point function with the exchanged s.
 
-Λ bounds the derivative order m + 2n. At Λ = 11 the radial cutoff is 14 and the maximum spin is 12. The Σ weights use the anchor (0.515, 1.508) and shifts 0.05, 0.4, 1.5, 4, 10 and 22. Interpolation and lower-precision cruising are off. The direct command also exposes the upstream cutoffs 19 and 27. The reported checks cover Λ = 11.
+Λ bounds the derivative order m + 2n. At Λ = 11 the radial cutoff is 14 and the maximum spin is 12. The Σ weights use the anchor (0.515, 1.508) and shifts 0.05, 0.4, 1.5, 4, 10 and 22. Interpolation and lower-precision cruising are off by default. Trace offers both for predictions. The direct command also exposes the upstream cutoffs 19 and 27. The reported checks cover Λ = 11.
 
 A negative feasible primal upper bound supports allowance. A positive feasible dual lower bound supports exclusion. The two correlator systems have different Σ normalizations. Verification checks numerical receipts and recomputes point complementarity. It does not independently reconstruct every positivity proof or bound physical truncation errors. See the [SDPX license](LICENSE-SDPX) and [notice](NOTICE-SDPX).
