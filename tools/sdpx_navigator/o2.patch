@@ -1,0 +1,1136 @@
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
+index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..9ca8003ac4fb334e6e1bd255263b562238d056e4 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! Three-dimensional crossing vectors and radial pole recursion.
+ use crate::{jet::Field, NavConfig};
+ use rayon::prelude::*;
+@@ -337,13 +338,18 @@ pub(crate) fn radial_seeds<T: Field>(
+         residue: T,
+         pole_val: T,
+     }
++    // The two mixed tables have d12 = +/-d34 != 0. An isolated zero
++    // residue at a (half-)integer difference is a removable pole. Keep
++    // the common denominator and the same sampling rule as its neighbors.
++    // Identical-field tables still omit the symmetry-forbidden terms.
++    let mixed = d12 != T::zero() && d34 != T::zero();
+     let mut pol_list: Vec<Vec<PoleInfo<T>>> = Vec::with_capacity(l_tot);
+     for l in 0..l_tot {
+         let mut cur = Vec::new();
+         for k in 1..=k_max {
+             if l + k <= l_max + k_max {
+                 let r1 = delta_residue::<T>(nu, k, l, d12, d34, 1);
+-                if r1 != T::zero() {
++                if mixed || r1 != T::zero() {
+                     cur.push(PoleInfo {
+                         n_shift: k,
+                         l_new: l + k,
+@@ -354,7 +360,7 @@ pub(crate) fn radial_seeds<T: Field>(
+             }
+             if k % 2 == 0 {
+                 let r2 = delta_residue::<T>(nu, k / 2, l, d12, d34, 2);
+-                if r2 != T::zero() {
++                if mixed || r2 != T::zero() {
+                     cur.push(PoleInfo {
+                         n_shift: k,
+                         l_new: l,
+@@ -365,7 +371,7 @@ pub(crate) fn radial_seeds<T: Field>(
+             }
+             if k <= l {
+                 let r3 = delta_residue::<T>(nu, k, l, d12, d34, 3);
+-                if r3 != T::zero() {
++                if mixed || r3 != T::zero() {
+                     cur.push(PoleInfo {
+                         n_shift: k,
+                         l_new: l - k,
+@@ -876,7 +882,11 @@ pub(crate) fn build_ising_blocks<T: Field>(
+
+     // Helper: construct z2-even-l-even 2x2 block at even spin l
+     let make_even_2x2 = |l: usize| -> (Vec<T>, Vec<Vec<Vec<Poly<T>>>>) {
+-        let e1 = &g1.table[l / 2];
++        let e1 = &g1.table[if g1.table.len() == cfg.l_max + 1 {
++            l
++        } else {
++            l / 2
++        }];
+         let f_m_ds = convolve_entry::<T>(g1, e1, false, ds, cfg);
+         let f_m_de = convolve_entry::<T>(g1, e1, false, de, cfg);
+         let f_m_av = convolve_entry::<T>(g1, e1, false, d_avg, cfg);
+@@ -1047,3 +1057,102 @@ pub(crate) fn build_ising_blocks<T: Field>(
+
+     (unit, blocks)
+ }
++
++// Kos et al., arXiv:1504.07997 (2.8), N=2. Row order 1,2,3[,4,5,6,7].
++// The five common rows (2,4,5,6,7) already include the shared OPE coefficient.
++// leading_r_derivs_3d carries (-1)^l, in particular for the A sector.
++pub(crate) fn build_o2_blocks<T: Field>(
++    phi: T,
++    singlet: T,
++    g: &ConformalBlockTable<T>,
++    g2: &ConformalBlockTable<T>,
++    g3: &ConformalBlockTable<T>,
++    cfg: NavConfig,
++) -> (Vec<T>, Vec<NavBlock<T>>) {
++    let (parent, mut blocks) = build_ising_blocks(phi, singlet, g, g2, g3, cfg);
++    let no = cfg.n_odd;
++    let ne = cfg.n_even;
++    let n = if cfg.vector_only {
++        2 * no + ne
++    } else {
++        cfg.n_comp + no + ne
++    };
++    let mut unit = vec![T::zero(); no];
++    unit.extend_from_slice(&parent[..no]);
++    unit.extend(identity_convolved_vec(true, phi, cfg));
++    if !cfg.vector_only {
++        unit.extend_from_slice(&parent[no..]);
++    }
++    assert_eq!(unit.len(), n);
++    let ns = cfg.l_max / 2 + 1;
++    let iso = blocks.len() - 1;
++    let lift = |f: &[Poly<T>], h: &[Poly<T>]| {
++        let mut v = vec![Poly::zero(); no];
++        v.extend_from_slice(&f[..no]);
++        v.extend_from_slice(h);
++        if !cfg.vector_only {
++            v.extend_from_slice(&f[no..]);
++        }
++        v
++    };
++    let zero = vec![Poly::zero(); ne];
++    for (k, b) in blocks.iter_mut().enumerate() {
++        let is_s = k < ns || k == iso;
++        if cfg.vector_only {
++            b.size = 1;
++            b.mat.truncate(1);
++            b.mat[0].truncate(1);
++        }
++        let h = if is_s {
++            let e = &g.table[if k == iso { 0 } else { 2 * k }];
++            let mut v = convolve_entry(g, e, true, phi, cfg);
++            if k == iso {
++                let weight =
++                    T::i(4).power(singlet) * shifted_prefactor(&e.poles, singlet, T::zero());
++                for p in &mut v {
++                    *p = Poly::constant(weight * p.eval(singlet));
++                }
++            }
++            v
++        } else {
++            zero.clone()
++        };
++        for (i, row) in b.mat.iter_mut().enumerate() {
++            for (j, entry) in row.iter_mut().enumerate() {
++                *entry = lift(entry, if i == 0 && j == 0 { &h } else { &zero });
++            }
++        }
++    }
++    let isolated = blocks.pop().unwrap();
++    if cfg.vector_only {
++        blocks.truncate(ns);
++    }
++    for (l, e) in g.table.iter().enumerate() {
++        let f = convolve_entry(g, e, false, phi, cfg);
++        let h = convolve_entry(g, e, true, phi, cfg);
++        let mut v = f.clone();
++        if l % 2 == 0 {
++            // T = (F, 0, -2H), including the charge-two scalar at unitarity.
++            v.extend(vec![Poly::zero(); no]);
++            v.extend(h.iter().map(|p| p.scale(T::i(-2))));
++        } else {
++            // A = (F, -F, H) with the signed odd-spin block.
++            v.extend(f.iter().map(|p| p.scale(-T::one())));
++            v.extend(h);
++        }
++        v.resize(n, Poly::zero());
++        blocks.push(NavBlock {
++            size: 1,
++            poles: e.poles.clone(),
++            delta_min: if l == 0 { T::f(0.5) } else { T::u(l + 1) },
++            is_point: false,
++            mat: vec![vec![v]],
++        });
++    }
++    blocks.push(isolated);
++    assert!(blocks
++        .iter()
++        .flat_map(|b| b.mat.iter().flatten())
++        .all(|v| v.len() == n));
++    (unit, blocks)
++}
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs
+index 63148b58151c3cd8de9e64a61ae77085a9cbfa6d..5992a3dadd132847f485aae683bbc1fe39cabefd 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! g₂(δ,−δ), g₃(−δ,−δ). Interpolate the four radial seed polynomials
+ //! per spin, before expanding them into the much larger table of (m,n)
+ //! derivatives. This skips the entire pole recursion on a cache hit.
+@@ -129,6 +130,34 @@ mod tests {
+     use num_traits::One;
+     use sdpx_arithmetic::Bits256 as Real;
+
++    #[test]
++    fn mixed_poles_and_jets_are_continuous_at_zero_residues() {
++        let cfg = NavConfig { k_max: 4, l_max: 2, ..NavConfig::from_lambda(11) };
++        let one = Real::one();
++        let h = one.scale_pow2(-62);
++        let seeds = |v| direct(cfg, Jet { v, d: [-one, one] });
++        for i in 1..=4 {
++            let d = Real::i(i).scale_pow2(-1);
++            let (lo, mid, hi) = (seeds(d - h), seeds(d), seeds(d + h));
++            for ((a, b), c) in lo.iter().flatten().zip(mid.iter().flatten()).zip(hi.iter().flatten()) {
++                assert_eq!(a.poles, b.poles);
++                assert_eq!(b.poles, c.poles);
++                for j in 0..4 {
++                    for u in [-1, 0, 2, 5] {
++                        let x = Jet::constant(Real::i(u));
++                        let v = b.h[j].eval(x);
++                        let (p, q) = (a.h[j].eval(x).v, c.h[j].eval(x).v);
++                        let tol = one.scale_pow2(-96);
++                        assert!((v.v - (p + q).scale_pow2(-1)).abs() < (one + v.v.abs()) * tol);
++                        let deriv = (q - p).scale_pow2(61);
++                        assert!((v.d[1] - deriv).abs() < (one + deriv.abs()) * tol);
++                        assert_eq!(v.d[0], -v.d[1]);
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn interpolation_matches_direct_jets_and_respects_window() {
+         let cfg = NavConfig {
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
+index bef2b3bb510a34661916a4ee2e9e1669abd40149..7a586db42d74a2fc9171cce1188e2566611e6c3e 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! Sign certificates for the finite, directly sampled navigator.
+ //!
+ //! An inside point needs a feasible primal upper bound < 0. Correct its
+@@ -15,9 +16,75 @@ use sdpx_solver::solver::{
+ };
+ use serde_json::{json, Value};
+
++// On a face where the s rows vanish, strict positive definiteness of the
++// full Gram matrices may be impossible. Seek a candidate supported on the
++// phi four-point equations, then check every block of the original mixed PMP.
++// Neither an auxiliary objective nor an auxiliary sign is a witness here.
++pub fn sign<S: Number>(
++    problem: &crate::model::Problem<S>,
++    solved: &mut sdpx_solver::solver::DefaultSolver<S>,
++    cfg: crate::NavConfig,
++    point: [S; 2],
++) -> Value {
++    let mut proof = direct_sign(problem, solved);
++    if !cfg.vector_only && proof["certified"] != true {
++        let value = problem.sdp.objective_constant + solved.solution.obj_val_dual;
++        let candidate = if value > S::zero() {
++            problem.phi_candidate(cfg, point)
++        } else {
++            interior_candidate(&problem.sdp)
++        };
++        match candidate {
++            Ok(mut candidate) if candidate["certified"] == true => {
++                candidate["initial"] = proof;
++                return candidate;
++            }
++            Ok(attempt) => proof["candidate"] = attempt,
++            Err(error) => proof["candidate_error"] = json!(error.to_string()),
++        }
++    }
++    proof
++}
++
++// Along nearly homogeneous directions the mixed primal variables can
++// grow by many orders of magnitude. Penalize trace only to find another x.
++// Recheck that candidate with the unmodified equalities, cones and objective.
++fn interior_candidate<S: Number>(sdp: &SampledJsonProblem<S>) -> crate::Result<Value> {
++    use sdpx_solver::io::ConfigurablePrintTarget;
++    use sdpx_solver::solver::{DefaultSolver, IPSolver};
++    let p = &sdp.problem;
++    let weight: S = crate::scalar("1e-32")?;
++    let mut z = vec![S::zero(); p.b.len()];
++    for block in &sdp.grams {
++        for j in 0..block.side {
++            z[block.row_start + j * (j + 1) / 2 + j] = -weight;
++        }
++    }
++    // With Ax + X = b, adding weight * tr(X) subtracts A' * (weight I).
++    let mut q = p.q.clone();
++    p.accumulate_products(&mut vec![S::zero(); z.len()], &mut q, &vec![S::zero(); p.q.len()], &z);
++    let mut solver = DefaultSolver::new_sampled(
++        &p.P, &q, &p.A, &p.b, &p.cones, p.sampled.clone(), p.settings.clone(),
++    )?;
++    solver.print_to_sink();
++    solver.solve();
++    if solver.solution.status != SolverStatus::Solved {
++        return Ok(json!({"certified":false,"reason":"candidate solve"}));
++    }
++    let mut result = certify(sdp, &solver.solution.x, &solver.solution.z, false);
++    if result["certified"] != true {
++        if let Some((x, z)) = solver.project_sampled_witness() {
++            result = certify(sdp, &x, &z, false);
++        }
++    }
++    result["trace_penalty"] = json!(weight);
++    result["candidate_iterations"] = json!(solver.solution.iterations);
++    Ok(result)
++}
++
+ // An optimum sits near a singular face. Use a correction in the local
+ // barrier metric when an unweighted Gram correction loses definiteness.
+-pub fn sign<S: Number>(
++fn direct_sign<S: Number>(
+     problem: &crate::model::Problem<S>,
+     solved: &mut sdpx_solver::solver::DefaultSolver<S>,
+ ) -> Value {
+@@ -316,13 +383,73 @@ fn subdivision<S: Number>(
+ }
+
+ impl<S: Number> crate::model::Problem<S> {
++    fn phi_candidate(&self, mut cfg: crate::NavConfig, point: [S; 2]) -> crate::Result<Value> {
++        use sdpx_solver::solver::IPSolver;
++        cfg.vector_only = true;
++        let mut model = crate::model::Model::<S>::new(cfg, 0);
++        model.build(cfg.probes().0.map(S::f), false)?;
++        let mut reduced = model.build(point, false)?;
++        reduced.sdp.problem.settings = self.sdp.problem.settings.clone();
++        let lift = |z: &[S]| -> crate::Result<Value> {
++            // The phi rows come first in build_o2_blocks. Undo the auxiliary
++            // pivot scale, pad by exact zeros, and use the mixed pivot scale.
++            let mut a = reduced.objective.functional(z)?;
++            let k = a.len();
++            a[reduced.objective.pivot] *= S::i(100);
++            a.resize(self.unit.len(), S::zero());
++            a[self.objective.pivot] /= S::i(100);
++            Ok(self.check_polynomial(a, Some(k)))
++        };
++        let attempt = |p: &crate::JsonProblem<S>| -> crate::Result<(Value, u64)> {
++            let mut solver = crate::solve_new(p)?;
++            solver.solve();
++            let iters = u64::from(solver.solution.iterations);
++            if solver.solution.status != SolverStatus::Solved {
++                return Ok((json!({"certified":false,"reason":"candidate solve"}), iters));
++            }
++            let mut result = lift(&solver.solution.z)?;
++            if result["certified"] != true {
++                if let Some((_, z)) = solver.project_sampled_witness() {
++                    result = lift(&z)?;
++                }
++            }
++            Ok((result, iters))
++        };
++        let p = &mut reduced.sdp.problem;
++        let (mut result, iters) = attempt(p)?;
++        result["candidate_iterations"] = json!(iters);
++        // A slice can end much closer to zero than a normal-offset sign probe.
++        // If needed, use the cold point targets on the same auxiliary problem.
++        // Both attempts are checked against the original mixed polynomials.
++        let gap: S = crate::scalar("1e-20")?;
++        let feas: S = crate::scalar("1e-28")?;
++        let params = &mut p.settings;
++        if result["certified"] == true
++            || (params.tol_gap_abs <= gap && params.tol_gap_rel <= gap && params.tol_feas <= feas)
++        {
++            return Ok(result);
++        }
++        params.tol_gap_abs = params.tol_gap_abs.min(gap);
++        params.tol_gap_rel = params.tol_gap_rel.min(gap);
++        params.tol_feas = params.tol_feas.min(feas);
++        let (mut retry, more) = attempt(p)?;
++        retry["candidate_initial"] = result;
++        retry["candidate_iterations"] = json!(iters + more);
++        retry["candidate_tolerances"] = json!([p.settings.tol_gap_abs, p.settings.tol_gap_rel, p.settings.tol_feas]);
++        Ok(retry)
++    }
++
+     // Check a in the physical functional coordinates, independently of
+     // the SOS basis and the normalization pivot. Divide by a·Σ > 0 only
+     // after all signs have been proved on the stored p-bit PMP.
+     pub fn polynomial_proof(&self, z: &[S]) -> Value {
+         let Ok(a) = self.objective.functional(z) else {
+-            return Value::Null;
++            return json!({"side":"unknown","certified":false,"reason":"functional recovery"});
+         };
++        self.check_polynomial(a, None)
++    }
++
++    fn check_polynomial(&self, a: Vec<S>, keep: Option<usize>) -> Value {
+         let dot = |v: &[crate::jet::Jet<S>]| {
+             let mut sum = S::zero();
+             let mut mag = sum;
+@@ -337,7 +464,7 @@ impl<S: Number> crate::model::Problem<S> {
+         let (den, derr) = dot(&self.sigma);
+         let lower = (num - nerr) / (den + derr) * (S::one() - S::i(8) * S::epsilon());
+         if !(den > derr && lower.is_finite() && lower > S::zero()) {
+-            return Value::Null;
++            return json!({"side":"unknown","certified":false,"reason":"polynomial sign"});
+         }
+         let depth = S::precision_bits() / 4;
+         let results: Vec<_> = self
+@@ -371,11 +498,29 @@ impl<S: Number> crate::model::Problem<S> {
+                     for (&alpha, p) in a.iter().zip(&b.mat[i][j]) {
+                         for (t, coef) in v.iter_mut().zip(&p.0) {
+                             let term = alpha * coef.v;
++                            if term == S::zero() && alpha != S::zero() && coef.v != S::zero() {
++                                return (false, 0);
++                            }
+                             t.value[k] += term;
+                             t.mag[k] += term.abs();
+                         }
+                     }
+                 }
++                // A zero absolute-product sum means every term vanishes.
++                // No eigenvalue or small coefficient is rounded to zero.
++                let mut two = b.size == 2;
++                if keep.is_some() {
++                    while v.last().is_some_and(|t| t.mag == [S::zero(); 3]) {
++                        v.pop();
++                    }
++                    if v.is_empty() {
++                        return (true, 0);
++                    }
++                    if two && v.iter().all(|t| t.mag[1] == S::zero() && t.mag[2] == S::zero()) {
++                        two = false;
++                    }
++                }
++                let n = v.len();
+                 // For x >= 0, t=x/(1+x), evaluate (1-t)^(n-1) P(delta_min+x).
+                 for j in 0..n {
+                     for i in (j..n - 1).rev() {
+@@ -397,7 +542,7 @@ impl<S: Number> crate::model::Problem<S> {
+                     }
+                 }
+                 let mut count = 0;
+-                (subdivision(v, b.size == 2, gamma, depth, &mut count), count)
++                (subdivision(v, two, gamma, depth, &mut count), count)
+             })
+             .collect();
+         let failed: Vec<_> = results
+@@ -408,7 +553,14 @@ impl<S: Number> crate::model::Problem<S> {
+         if !failed.is_empty() {
+             return json!({"side":"unknown","certified":false,"reason":"polynomial margin","failed_blocks":failed});
+         }
+-        json!({"side":"outside","certified":true,"test":"bernstein_pmp","lower":lower,
+-            "subintervals":results.iter().map(|r|r.1).sum::<usize>()})
++        let mut proof = json!({"side":"outside","certified":true,"test":"bernstein_pmp","lower":lower,
++            "subintervals":results.iter().map(|r|r.1).sum::<usize>()});
++        if let Some(k) = keep {
++            proof["support"] = json!("phi");
++            proof["components"] = json!(k);
++            proof["blocks"] = json!(self.blocks.len());
++            proof["functional"] = json!(a);
++        }
++        proof
+     }
+ }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
+index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..a5fa19686fe80c7f0e4d69c067962de403a339aa 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ use crate::jet::Field;
+ use crate::{
+     audit, certificate, model::Model, options::Options, scalar, solve_new, verify_gradient, Number,
+@@ -51,10 +52,14 @@ impl<S: Number> Engine<S> {
+         interpolate: bool,
+         proof: bool,
+     ) -> Result<Evaluation> {
+-        if !point.iter().all(|x| x.is_finite()) || point[0] <= 0.5 || point[1] <= point[0] {
++        if !point.iter().all(|x| x.is_finite())
++            || point[0] <= 0.5
++            || point[1] <= point[0]
++            || point[1] >= 3.
++        {
+             return Err(format!("invalid scan point {point:?}").into());
+         }
+-        let pt = if matches!(phase, "POINT" | "CHECK" | "OPTIMUM") {
++        let pt = if matches!(phase, "POINT" | "CHECK" | "OPTIMUM" | "QUERY") {
+             [scalar(&opts.start[0])?, scalar(&opts.start[1])?]
+         } else {
+             point.map(S::f)
+@@ -70,6 +75,13 @@ impl<S: Number> Engine<S> {
+         let build_s = if from_anchor { 0. } else { build.build_s };
+         let p = &mut build.sdp.problem;
+         p.settings = opts.settings(fast)?;
++        if phase == "CERT_REPLAY" && opts.mode == "slice" {
++            // Solve both endpoints separately, without the slice's frozen scales.
++            self.reset_scaling();
++            p.settings.tol_gap_abs = p.settings.tol_gap_abs.min(scalar("1e-20")?);
++            p.settings.tol_gap_rel = p.settings.tol_gap_rel.min(scalar("1e-20")?);
++            p.settings.tol_feas = p.settings.tol_feas.min(scalar("1e-28")?);
++        }
+         let mut row = json!({"phase":phase,"tag":tag,"ds":point[0],"de":point[1],
+             "point":pt,"piv":self.model.pivot,"precision":S::precision_bits(),
+             "tol_feas":p.settings.tol_feas,"tol_gap":p.settings.tol_gap_abs,"cached":build.cached,
+@@ -82,7 +94,7 @@ impl<S: Number> Engine<S> {
+                     p,
+                     path,
+                     json!({
+-                        "benchmark":"pmp_ising3d", "variant":"navigator","lambda":opts.cfg.lambda,
++                        "benchmark":"pmp_o2_3d", "vector_only":opts.cfg.vector_only, "variant":"navigator","lambda":opts.cfg.lambda,
+                         "bound":"navigator", "point":pt, "objective_offset":build.sdp.objective_constant,
+                         "value_factor":1, "value_offset":0
+                     }),
+@@ -205,7 +217,7 @@ impl<S: Number> Engine<S> {
+                     return Err("certificate requires direct target-precision input".into());
+                 }
+                 let t = Instant::now();
+-                row["proof"] = certificate::sign(&build, solver);
++                row["proof"] = certificate::sign(&build, solver, opts.cfg, pt);
+                 row["cert_s"] = json!(t.elapsed().as_secs_f64());
+             }
+         }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
+index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..64f8a79763978ee3eb9459067c533877b41d74bd 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
+@@ -1,4 +1,6 @@
+-//! 3D Ising mixed-correlator Σ navigator (free OPE ratio).
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
++//! 3D O(2) vector / singlet Σ navigator (free OPE ratio).
++#![recursion_limit = "256"]
+ mod blocks;
+ mod jet;
+ #[derive(Clone, Copy)]
+@@ -10,7 +12,8 @@ struct NavConfig {
+     n_max: usize,
+     n_odd: usize,
+     n_even: usize,
+-    n_comp: usize,
++    n_comp: usize, // parent five rows
++    vector_only: bool,
+ }
+
+ impl NavConfig {
+@@ -49,6 +52,7 @@ impl NavConfig {
+             n_odd,
+             n_even,
+             n_comp,
++            vector_only: false,
+         }
+     }
+ }
+@@ -241,7 +245,10 @@ impl<S: Number> Scan<S> {
+         }
+         .unwrap_or(&Value::Null);
+         let mut out = json!({
+-            "schema":"sdpx.benchmark.v1","benchmark":"pmp_ising3d","variant":"navigator",
++            "schema":"sdpx.benchmark.v1","benchmark":"pmp_o2_3d","variant":"navigator",
++            "fields":if self.opts.cfg.vector_only {"phi"} else {"phi,s"},
++            "axes":["Delta_phi","Delta_s"],"sigma_anchor":self.opts.cfg.probes().0,
++            "l_max":self.opts.cfg.l_max,"k_max":self.opts.cfg.k_max,
+             "lambda":self.opts.cfg.lambda,"mode":self.opts.mode,"precision":self.opts.bits,
+             "threads":self.opts.threads,"cruise_precision":self.opts.cruise,"status":status,
+             "tol_gap":self.opts.gap,"tol_gap_abs":self.opts.gap,"tol_gap_rel":self.opts.gap_rel,
+@@ -256,6 +263,9 @@ impl<S: Number> Scan<S> {
+             "residuals":last["residuals"],"bfgs_path":self.bfgs,"boundary_pts":self.boundary,
+             "certificates":self.proofs,"history":self.history
+         });
++        if self.opts.mode == "trace" {
++            out["wide"] = json!(self.opts.wide);
++        }
+         if matches!(self.opts.mode.as_str(), "point" | "check") {
+             out["bound"] = json!("navigator");
+             out["value"] = last["objective"].clone();
+@@ -385,10 +395,36 @@ impl<S: Number> Scan<S> {
+                     }
+                 }
+             }
++            "oracle" => {
++                accepted = self.queries()?;
++                status = if accepted { "Evaluated" } else { "Rejected" };
++            }
++            "center" => {
++                let center = self.center(trace::chart(self.opts.cfg.lambda))?;
++                accepted = center.is_some();
++                if let Some((p, _)) = center {
++                    let v = self.evaluate(p, "CENTER", "final", false, self.opts.certify)?;
++                    accepted &= v.accepted && v.value < 0.;
++                    if self.opts.certify {
++                        let proof = &self.history.last().unwrap()["proof"];
++                        accepted &= proof["certified"] == true && proof["side"] == "inside";
++                    }
++                }
++                status = if accepted { "Interior" } else { "CenterFailed" };
++            }
++            "slice" => {
++                accepted = self.slice()?;
++                status = if accepted { "Bracketed" } else { "SliceFailed" };
++            }
+             "trace" => {
+                 status = self.trace()?;
+-                if status == "Closed" && self.opts.certify {
++                if self.opts.certify
++                    && matches!(status, "Closed" | "WindowExit" | "StepLimit" | "DomainEdge")
++                {
+                     self.recheck_pairs()?;
++                    if self.proofs.iter().any(|v| v["conflict"] == true) {
++                        status = "WitnessConflict";
++                    }
+                 }
+                 accepted = status == "Closed"
+                     && (!self.opts.certify || self.proofs.iter().all(|v| v["certified"] == true));
+@@ -400,6 +436,84 @@ impl<S: Number> Scan<S> {
+         }
+         Ok(self.report(status, accepted))
+     }
++    // One JSON [decimal pair, request sign witness] per line. The driver
++    // owns the optimizer. Only model construction and SDP state persist here.
++    fn queries(&mut self) -> Result<bool> {
++        use std::io::{BufRead, Write};
++        for line in std::io::stdin().lock().lines() {
++            let query: Option<([String; 2], bool)> = serde_json::from_str(&line?)?;
++            let Some((point, proof)) = query else {
++                return Ok(!self.history.is_empty());
++            };
++            let pt = [point[0].parse()?, point[1].parse()?];
++            self.opts.start = point;
++            let tag = self.history.len().to_string();
++            let certify = proof || self.opts.certify;
++            let v = self.evaluate(pt, "QUERY", &tag, false, certify)?;
++            let row = self.history.last().unwrap();
++            let mut out = std::io::stdout().lock();
++            serde_json::to_writer(&mut out, row)?;
++            writeln!(out)?;
++            out.flush()?;
++            if !v.accepted || (certify && row["proof"]["certified"] != true) {
++                return Ok(false);
++            }
++        }
++        Err("missing null terminator for oracle".into())
++    }
++    // Use the original envelope gradient, safeguarded by opposite signs.
++    // At fixed phi we locate one crossing, without assuming a closed island.
++    fn slice(&mut self) -> Result<bool> {
++        let phi: f64 = self.opts.start[0].parse()?;
++        let mut inside: f64 = self.opts.start[1].parse()?;
++        let mut outside = self
++            .opts
++            .slice_outside
++            .unwrap_or(self.opts.cfg.probes().2[1]);
++        let direction = (outside - inside).signum();
++        let mut a = self.evaluate([phi, inside], "SLICE", "inside", false, false)?;
++        let mut b = self.evaluate([phi, outside], "SLICE", "outside", false, false)?;
++        if !(a.accepted && b.accepted && inside != outside && a.value < 0. && b.value > 0.) {
++            return Ok(false);
++        }
++        while (outside - inside).abs() > 1e-6 {
++            let (x, v) = if -a.value < b.value {
++                (inside, a)
++            } else {
++                (outside, b)
++            };
++            let q = x - v.value / v.grad[1];
++            let y = if q > inside.min(outside) + 1e-8 && q < inside.max(outside) - 1e-8 {
++                q
++            } else if v.value.abs() < self.opts.nav_tol {
++                x + direction * if x == inside { 5e-7 } else { -5e-7 }
++            } else {
++                (inside + outside) * 0.5
++            };
++            let e = self.evaluate([phi, y], "SLICE", "step", false, false)?;
++            if !e.accepted {
++                return Ok(false);
++            }
++            if e.value < 0. {
++                inside = y;
++                a = e;
++            } else {
++                outside = y;
++                b = e;
++            }
++        }
++        self.boundary.push([phi, inside, a.value]);
++        self.boundary.push([phi, outside, b.value]);
++        if self.opts.certify {
++            self.probe_pair(0, [[phi, inside], [phi, outside]], false)?;
++            // The bracket is fixed. Only unresolved sign checks may be retried.
++            if self.history.iter().rev().take(2).all(|r| r["accepted"] == true) {
++                self.recheck_pairs()?;
++            }
++            return Ok(self.proofs[0]["certified"] == true);
++        }
++        Ok(true)
++    }
+     fn optimum_check(&mut self, pt: Point, _g: [f64; 2]) -> Result<(Value, bool)> {
+         // A separate validation mode. Unlike the envelope check, this
+         // reoptimizes four independently perturbed SDPs in working precision.
+@@ -416,6 +530,7 @@ impl<S: Number> Scan<S> {
+         if scalar::<S>(&config.gap)? > scalar("1e-24")? {
+             config.gap = "1e-24".into();
+         }
++        config.gap_rel = config.gap.clone();
+         if scalar::<S>(&config.feas)? > scalar("1e-31")? {
+             config.feas = "1e-31".into();
+         }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
+index 1ac817b7829ef7c7c60336849156a82c8d28e3b3..4819197cff020410acb8365181e7b7d997da527c 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! A single PMP build produces the values and the two physical derivatives.
+ //! The sampling grid is independent of the external dimensions on the open
+ //! window. Only the isolated mixed block moves, and it has degree zero.
+@@ -112,13 +113,7 @@ fn normalization<S: Scalar>(
+ impl<S: FloatT + FromStr> Model<S> {
+     pub fn new(cfg: NavConfig, nodes: usize) -> Self {
+         let zero = Jet::<S>::zero();
+-        let g1 = table(
+-            cfg,
+-            zero,
+-            zero,
+-            false,
+-            &radial_seeds(cfg, zero, zero, false),
+-        );
++        let g1 = table(cfg, zero, zero, true, &radial_seeds(cfg, zero, zero, true));
+         Self {
+             cfg,
+             g1,
+@@ -144,10 +139,10 @@ impl<S: FloatT + FromStr> Model<S> {
+             || table(cfg, delta, -delta, true, &r2),
+             || table(cfg, -delta, -delta, true, &r3),
+         );
+-        let (mut unit, mut blocks) = build_ising_blocks(s, e, &self.g1, &g2, &g3, cfg);
++        let (mut unit, mut blocks) = build_o2_blocks(s, e, &self.g1, &g2, &g3, cfg);
+         let mut sigma = normalization(cfg, &unit, &blocks, &mut self.weights);
+         if self.pivot == usize::MAX {
+-            self.pivot = (0..cfg.n_comp)
++            self.pivot = (0..unit.len())
+                 .max_by(|&i, &j| sigma[i].v.abs().partial_cmp(&sigma[j].v.abs()).unwrap())
+                 .unwrap();
+         }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
+index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..572fb92c723d2e9074dc61d58e697b7ec10f5a07 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
+@@ -1,10 +1,13 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ use crate::{scalar, NavConfig, Number, Result};
+ use sdpx_solver::solver::DefaultSettings;
+ use std::{path::PathBuf, str::FromStr};
+
+ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [--threads N]
+-  --mode trace|point|sanity|check|replay    default trace
+-  --start-ds D --start-de D               point or --trace-only start
++  --mode trace|point|sanity|check|replay|center|slice|oracle    default trace
++  --start-ds D --start-de D               Delta_phi and Delta_s
++  --slice-outside D                       outside Delta_s, either side of --start-de
++  --vector-only                           phi four-point only (default phi,s)
+   --result FILE                           JSON metrics and trajectory (--out alias)
+   --export FILE.json --export FILE.sdpxb  repeatable, point mode
+   --point FILE                            save original x, s, z in point mode
+@@ -13,6 +16,7 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
+   --tol-gap G --tol-feas F --max-iter N   target solve tolerances
+   --no-cascade --cruise-precision 256       search precision defaults to target
+   --cheb-nodes N                           0 selects direct recursion
++  --wide                                   allow longer smooth arcs away from the O(2) window
+   --trace-only --dir -1|1 --max-ds D --max-steps N --nav-tol E
+   --certify                                prove opposite signs on the two normal offsets
+   --check-gradient                         check the fixed-solution derivative
+@@ -20,8 +24,8 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
+   --replay FILE                            previous navigator JSON, ordered coordinates
+   --cold-compare                           additional cold solves, excluded from warm_s
+
+-ising3d_navigator --generate-mixed --help    generate mixed XML
+-ising3d_navigator --generate-single --help   generate a single-correlator PMP";
++ising3d_navigator --generate-mixed --help    original Ising XML only
++ising3d_navigator --generate-single --help   original Ising PMP only";
+
+ #[derive(Clone)]
+ pub struct Options {
+@@ -41,9 +45,11 @@ pub struct Options {
+     pub cascade: bool,
+     pub nodes: usize,
+     pub trace_only: bool,
++    pub wide: bool,
+     pub dir: f64,
+     pub start: [String; 2],
+     pub max_ds: f64,
++    pub slice_outside: Option<f64>,
+     pub max_steps: usize,
+     pub nav_tol: f64,
+     pub certify: bool,
+@@ -57,8 +63,11 @@ impl Options {
+     pub fn parse() -> Result<Self> {
+         let mut a = std::env::args().skip(1);
+         let mut lambda = 11;
++        let mut vector_only = false;
++        let mut slice_outside = None;
+         let (mut point, mut settings_file) = (None, None);
+         let mut mode = "trace".to_owned();
++        let mut wide = false;
+         let (mut threads, mut bits, mut cruise) = (
+             std::thread::available_parallelism().map_or(1, usize::from),
+             512,
+@@ -84,6 +93,8 @@ impl Options {
+                     println!("{HELP}");
+                     std::process::exit(0)
+                 }
++                "--slice-outside" => slice_outside = Some(arg()?.parse()?),
++                "--vector-only" => vector_only = true,
+                 "--lambda" => lambda = arg()?.parse()?,
+                 "--precision" => bits = arg()?.parse()?,
+                 "--cruise-precision" => cruise = arg()?.parse()?,
+@@ -100,6 +111,7 @@ impl Options {
+                 "--cheb-nodes" => nodes = Some(arg()?.parse()?),
+                 "--no-cascade" => cascade = false,
+                 "--trace-only" => trace_only = true,
++                "--wide" => wide = true,
+                 "--dir" => dir = arg()?.parse()?,
+                 "--max-ds" => max_ds = arg()?.parse()?,
+                 "--max-steps" => max_steps = arg()?.parse()?,
+@@ -144,7 +156,8 @@ impl Options {
+         {
+             return Err("invalid lambda, precision, threads or iteration limit".into());
+         }
+-        let cfg = NavConfig::from_lambda(lambda);
++        let mut cfg = NavConfig::from_lambda(lambda);
++        cfg.vector_only = vector_only;
+         if cruise == 0 || !cascade {
+             cruise = bits;
+         }
+@@ -153,10 +166,12 @@ impl Options {
+         }
+         if !matches!(
+             mode.as_str(),
+-            "trace" | "point" | "check" | "sanity" | "replay"
++            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "oracle"
+         ) || (mode == "replay" && replay.is_none())
+         {
+-            return Err("expected trace, point, check, sanity or --replay FILE".into());
++            return Err(
++                "expected trace, center, slice, oracle, point, check, sanity or --replay FILE".into(),
++            );
+         }
+         let mut paths = std::collections::HashSet::new();
+         for path in out
+@@ -193,11 +208,7 @@ impl Options {
+                 return Err("export needs a separate .json or .sdpxb file in point mode".into());
+             }
+         }
+-        let nodes = nodes.unwrap_or(if mode == "trace" || mode == "check" || mode == "replay" {
+-            32
+-        } else {
+-            0
+-        });
++        let nodes = nodes.unwrap_or(0);
+         if nodes == 1 || nodes > 512 {
+             return Err("choose 0 or 2..512 Chebyshev nodes".into());
+         }
+@@ -207,6 +218,7 @@ impl Options {
+             || !max_ds.is_finite()
+             || !matches!(dir, -1.0 | 1.0)
+             || max_steps == 0
++            || (wide && mode != "trace")
+         {
+             return Err("invalid trace parameters".into());
+         }
+@@ -214,7 +226,7 @@ impl Options {
+         let init = if mode == "check" {
+             outside
+         } else if trace_only {
+-            [0.51835, 1.41263]
++            [0.517, 1.51136]
+         } else {
+             inside
+         };
+@@ -264,8 +276,10 @@ impl Options {
+             cascade,
+             nodes,
+             trace_only,
++            wide,
+             dir,
+             start,
++            slice_outside,
+             max_ds,
+             max_steps,
+             nav_tol,
+@@ -311,10 +325,7 @@ impl Options {
+ type Point = [f64; 2];
+ impl NavConfig {
+     pub fn probes(&self) -> (Point, Point, Point) {
+-        match self.lambda {
+-            11 => ([0.5145, 1.39], [0.51815, 1.41263], [0.526, 1.47]),
+-            19 => ([0.51775, 1.4094], [0.51818, 1.4128], [0.5205, 1.432]),
+-            _ => ([0.5172, 1.4045], [0.51815, 1.41263], [0.5192, 1.421]),
+-        }
++        // Fixed Sigma anchor, reference and a high singlet scalar probe.
++        ([0.515, 1.508], [0.519088, 1.51136], [0.519088, 1.72])
+     }
+ }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
+index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..52c964e2e9b792fffa67dc9988acd4b9380f63f6 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! Tangential prediction uses a scaled two-dimensional chart. A failed
+ //! solve never supplies a tangent or a point on the accepted boundary.
+ use crate::{json, Evaluation, Number, Point, Result, Scan};
+@@ -49,13 +50,13 @@ fn inv2(m: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+ }
+
+ type Chart = [[f64; 2]; 2];
+-fn chart(lambda: usize) -> Chart {
++pub(super) fn chart(lambda: usize) -> Chart {
+     let (major, minor) = match lambda {
+-        11 => (0.018, 0.0006),
++        11 => (0.020, 0.0010),
+         19 => (0.0014, 0.000045),
+         _ => (0.0042, 0.00014),
+     };
+-    let axis = [0.001, 0.0082];
++    let axis = [0.001, 0.010];
+     let (a, b) = (major / vnorm(axis), minor / vnorm(axis));
+     [[a * axis[0], -b * axis[1]], [a * axis[1], b * axis[0]]]
+ }
+@@ -64,8 +65,60 @@ fn unit(x: Point) -> Option<Point> {
+     (n > 0. && n.is_finite()).then(|| vscale(1. / n, x))
+ }
+
++// Stay on the open scan domain. Never clamp a predictor to its boundary.
++fn clearance(p: Point) -> f64 {
++    (p[0] - 0.5).min(p[1] - p[0]).min(3. - p[1])
++}
++
++const LOCAL_ARC: f64 = 0.36;
++const EDGE: f64 = 0.0005;
++
++// Retain the local chart in the original window and near a possible closure.
++// Longer steps have separate bounds on physical displacement and curvature.
++fn arc_cap(phi: f64, distance: f64) -> f64 {
++    let growth = (250. * (phi - 0.535)).min(0.4 * (distance - 1.));
++    (LOCAL_ARC + growth).clamp(LOCAL_ARC, 10.)
++}
++
++// The short closing chord must not go backwards along either tangent.
++fn joins_forward(chord: Point, start: Point, last: Point, dir: f64) -> bool {
++    chord == [0., 0.] || [start, last]
++        .iter()
++        .all(|n| dir * (n[0] * chord[1] - n[1] * chord[0]) > 0.)
++}
++
++#[test]
++fn check_closing_chord_in_both_orientations() {
++    let n = [1., 0.];
++    let m = [0.8, 0.6];
++    assert!(joins_forward([0., 0.], n, m, -1.));
++    assert!(joins_forward([0., 1.], n, m, 1.));
++    assert!(joins_forward([0., -1.], n, m, -1.));
++    assert!(!joins_forward([0., 1.], n, m, -1.));
++    assert!(!joins_forward([1., 0.1], n, m, 1.));
++}
++
++// A seed can lie several chart units from a thin boundary. After the
++// usual ten evaluations, continue an initial wide search only while the
++// larger of the two normalized errors contracts by at least five percent.
++// A failed tangent correction still returns to step halving after ten.
++fn keep_correcting(wide: bool, step: usize, j: usize, previous: f64, error: f64) -> bool {
++    j < 9 || (wide && step == 0 && error.is_finite() && error <= 0.95 * previous)
++}
++
++#[test]
++fn extend_only_a_contracting_initial_wide_correction() {
++    assert!(keep_correcting(false, 1, 8, 10., 12.));
++    assert!(keep_correcting(true, 0, 9, 10., 2.));
++    assert!(keep_correcting(true, 0, 12, 2., 1.2));
++    assert!(!keep_correcting(true, 0, 9, 2., 1.98));
++    assert!(!keep_correcting(true, 0, 9, 2., f64::INFINITY));
++    assert!(!keep_correcting(false, 0, 9, 10., 2.));
++    assert!(!keep_correcting(true, 1, 9, 10., 2.));
++}
++
+ impl<S: Number> Scan<S> {
+-    fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
++    pub(super) fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
+         let (mut p, reference, _) = self.opts.cfg.probes();
+         let mut val = self.evaluate(p, "BFGS", "0", true, false)?;
+         if !val.accepted {
+@@ -95,7 +148,7 @@ impl<S: Number> Scan<S> {
+                 let s = vscale(fraction, d);
+                 let q = vadd(p, mv2(m, s));
+                 fraction *= 0.45;
+-                if !(0.505..=0.535).contains(&q[0]) || !(1.33..=1.52).contains(&q[1]) {
++                if !(0.505..=0.535).contains(&q[0]) || !(1.40..=1.62).contains(&q[1]) {
+                     continue;
+                 }
+                 let candidate = self.evaluate(q, "BFGS", &format!("{k}_{j}"), true, false)?;
+@@ -155,7 +208,11 @@ impl<S: Number> Scan<S> {
+             19 => 0.00006,
+             _ => 0.0006,
+         };
+-        for j in 0..10 {
++        let mut previous = f64::INFINITY;
++        for j in 0usize.. {
++            if !p.iter().all(|x| x.is_finite()) || clearance(p) <= 0. {
++                return Ok(None);
++            }
+             let predict = !ray && j == 0;
+             let eval = self.evaluate(p, phase, &format!("{step}_{j}"), predict, false)?;
+             if !eval.accepted {
+@@ -172,19 +229,21 @@ impl<S: Number> Scan<S> {
+                 }
+                 continue;
+             }
++            let error = (eval.value.abs() / self.opts.nav_tol).max(err.abs() / 0.005);
++            if !keep_correcting(self.opts.wide, step, j, previous, error) {
++                return Ok(None);
++            }
++            previous = error;
+             if ray && eval.grad[0] != 0. {
+                 p[0] += (-eval.value / eval.grad[0]).clamp(-cap, cap);
+             } else {
+                 p = vadd(p, mv2(m, vscale(-err.clamp(-0.45, 0.45), normal)));
+             }
+-            if p[0] <= 0.5 || !p.iter().all(|x| x.is_finite()) {
+-                return Ok(None);
+-            }
+         }
+         Ok(None)
+     }
+
+-    fn probe_pair(&mut self, step: usize, pair: [Point; 2], replay: bool) -> Result<()> {
++    pub(super) fn probe_pair(&mut self, step: usize, pair: [Point; 2], replay: bool) -> Result<()> {
+         let mut proof = if replay {
+             self.proofs[step].clone()
+         } else {
+@@ -194,14 +253,20 @@ impl<S: Number> Scan<S> {
+         for (side, q) in ["inside", "outside"].into_iter().zip(pair) {
+             let v = self.evaluate(q, phase, &format!("{step}_{side}"), false, true)?;
+             let cert = &self.history.last().unwrap()["proof"];
+-            let good = v.accepted && cert["certified"] == true && cert["side"] == side;
+-            if good || proof[side]["accepted"] != true {
++            let certified = v.accepted && cert["certified"] == true;
++            let good = certified && cert["side"] == side;
++            // Never erase a certified sign contradiction with a later replay.
++            if certified && !good {
++                proof["conflict"] = json!(true);
++            }
++            // A slice replay has to supply both strict witnesses.
++            if good || proof[side]["accepted"] != true || self.opts.mode == "slice" {
+                 proof[side] =
+                     json!({"point":q,"nav":v.value,"proof":cert,"accepted":good,"replayed":replay});
+             }
+         }
+-        proof["certified"] =
+-            json!(proof["inside"]["accepted"] == true && proof["outside"]["accepted"] == true);
++        proof["certified"] = json!(proof["conflict"] != true
++            && proof["inside"]["accepted"] == true && proof["outside"]["accepted"] == true);
+         if replay {
+             self.proofs[step] = proof;
+         } else {
+@@ -212,20 +277,20 @@ impl<S: Number> Scan<S> {
+
+     /// A long scan can leave the frozen Ruiz scaling poorly conditioned
+     /// for an interior witness. Replay only unresolved pairs in a fresh
+-    /// scaling, after closure, at precisely the two recorded coordinates.
++    /// scaling at the end of the trace, at precisely the two recorded coordinates.
+     pub(super) fn recheck_pairs(&mut self) -> Result<()> {
+         if self.proofs.iter().all(|v| v["certified"] == true) {
+             return Ok(());
+         }
+-        self.target.reset_scaling();
+         for step in 0..self.proofs.len() {
+             let proof = &self.proofs[step];
+-            if proof["certified"] == true {
++            if proof["certified"] == true || proof["conflict"] == true {
+                 continue;
+             }
+             let pair = ["inside", "outside"]
+                 .map(|side| serde_json::from_value(proof[side]["point"].clone()));
+             let [a, b] = pair;
++            self.target.reset_scaling();
+             self.probe_pair(step, [a?, b?], true)?;
+         }
+         Ok(())
+@@ -271,22 +336,35 @@ impl<S: Number> Scan<S> {
+         self.record(m, first, initial)?;
+         let z = |p| mv2(inverse, vsub(p, center));
+         let (mut p, mut e) = (first, initial);
+-        let max_arc = 0.36;
+-        let mut arc = max_arc;
++        let mut arc = LOCAL_ARC;
+         let mut angle = 0.;
+         let dir = self.opts.dir;
+         for step in 1..=self.opts.max_steps {
+             let normal = unit(mtv2(m, e.grad)).ok_or("degenerate tangent")?;
+             let tangent = [-dir * normal[1], dir * normal[0]];
++            if self.opts.wide {
++                arc = arc.min(arc_cap(p[0], vnorm(vsub(z(p), z(first)))));
++                let velocity = mv2(m, tangent);
++                arc = arc.min(0.012 / velocity[0].abs()).min(0.04 / velocity[1].abs());
++            }
+             let mut next = None;
+-            for _ in 0..6 {
++            for _ in 0..12 {
+                 let predict = vadd(p, mv2(m, vscale(arc, tangent)));
+-                if predict[0] > 0.5 {
++                if clearance(predict) > 0. {
+                     if let Some((q, v)) = self.correct(m, predict, step, false)? {
+                         let moved = vsub(z(q), z(p));
+-                        if vdot(moved, tangent) > 0.25 * arc && vnorm(moved) < 2. * arc {
+-                            next = Some((q, v));
+-                            break;
++                        let smooth = arc <= LOCAL_ARC
++                            || (vdot(normal, unit(mtv2(m, v.grad)).unwrap()) > 0.95
++                                && vnorm(vsub(z(q), z(predict))) < 0.2 * arc
++                                && (q[0] - p[0]).abs() <= 0.015
++                                && (q[1] - p[1]).abs() <= 0.05);
++                        if smooth && vdot(moved, tangent) > 0.25 * arc && vnorm(moved) < 2. * arc {
++                            // Leave room for both sign witnesses on a final short step.
++                            let span = (4. * v.value.abs() / vnorm(mtv2(m, v.grad))).max(0.0001);
++                            if clearance(q) > 0.025 * span {
++                                next = Some((q, v));
++                                break;
++                            }
+                         }
+                     }
+                 }
+@@ -297,25 +375,32 @@ impl<S: Number> Scan<S> {
+             };
+             let (u, w) = (z(p), z(q));
+             angle += (u[0] * w[1] - u[1] * w[0]).atan2(vdot(u, w));
++            let near_edge = clearance(q) <= EDGE && clearance(q) < clearance(p);
+             p = q;
+             e = v;
+             self.record(m, p, e)?;
+             let dist = vnorm(vsub(z(p), z(first)));
+-            if step >= 5 && dir * angle > 1.75 * std::f64::consts::PI && dist <= 1.15 * max_arc {
++            if p[0] > self.opts.max_ds {
++                return Ok("WindowExit");
++            }
++            if self.opts.wide && near_edge {
++                return Ok("DomainEdge");
++            }
++            if step >= 5 && dir * angle > 1.75 * std::f64::consts::PI && dist <= 1.15 * LOCAL_ARC {
+                 let start = unit(mtv2(m, initial.grad)).unwrap();
+                 let last = unit(mtv2(m, e.grad)).unwrap();
+                 if vdot(start, last) > 0.65 {
++                    if !joins_forward(vsub(z(first), z(p)), start, last, dir) {
++                        return Ok("ClosureFailed");
++                    }
+                     return Ok("Closed");
+                 }
+             }
+-            if p[0] > self.opts.max_ds {
+-                return Ok("WindowExit");
+-            }
+             let turn = vdot(normal, unit(mtv2(m, e.grad)).unwrap());
+             arc = if turn < 0.75 {
+                 (arc * 0.7).max(0.01)
+             } else {
+-                (arc * 1.35).min(max_arc)
++                (arc * 1.35).min(if self.opts.wide { 10. } else { LOCAL_ARC })
+             };
+         }
+         Ok("StepLimit")

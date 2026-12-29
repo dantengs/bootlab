@@ -93,7 +93,7 @@ def note_image(r):
     with open(r.site.sif, "rb") as f:
         r.sif_sha256 = hashlib.file_digest(f, "sha256").hexdigest()
     r.log(report.item("image", f"{Path(r.site.sif).name} (sha256 {r.sif_sha256[:12]})"))
-    if isinstance(r, builtin.Skydive):       # a built-in model's generator: in the image (container = true) or on the host
+    if isinstance(r, builtin.Skydive) or getattr(r.p, "sampled_o2", False):
         r.detail(f"image {r.site.sif} sha256 {r.sif_sha256}; generator {r.gen['program']} "
                  f"{'in it' if r.gen.get('container') else 'on the host'}; pmp2sdp {r.pmp2sdp}, solver {r.dynamical_sdp}")
     else:
@@ -153,7 +153,11 @@ def make_run(problem, site, node, run_dir: Path, kind: str = "run"):
     node.shared = shared and node.multi
     execute.prepare_scratch(site, node, run_dir, scratch)
     site = execute.with_binds(site, [scratch, run_dir])     # run_dir: the solver's checkpoint/
-    r = (builtin.Skydive if problem.builtin else skydive.Run)(problem, site, node, run_dir, scratch)
+    runner = builtin.Skydive if problem.builtin else skydive.Run
+    if getattr(problem, "sampled_o2", False):
+        from .sdpx_skydive import Skydive
+        runner = Skydive
+    r = runner(problem, site, node, run_dir, scratch)
     r.scratch_info = {"dir": str(scratch), "shared": shared, "transfer":
                       "none" if node.shared else (site.transfer if node.multi else "none")}
     r.log(report.header(kind, run_dir.name))
@@ -606,7 +610,7 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
     if getattr(args, "nodes", None):          # bootlab bench --node: that node, whatever run.toml says
         problem.run["resources"] = {"nodes": args.nodes}
     resources = problem.run.get("resources", {})
-    if what == "bench run" and (problem.builtin or "feasibility" in problem.run):
+    if what == "bench run" and (problem.builtin or "feasibility" in problem.run or getattr(problem, "sampled_o2", False)):
         raise SystemExit("bench requires a scalar Skydive problem")
     table = "feasibility" in problem.run
     if table or "scan" in problem.run or what == "bench run":
@@ -683,7 +687,7 @@ def cmd_bench(args):
         raise SystemExit("bench run does not support --dry. Use bench <card> --dry to preview submission.")
     problem = inputs.load(args.target, fresh=True)
     inputs.require_run(problem)
-    if problem.builtin or "feasibility" in problem.run:
+    if problem.builtin or "feasibility" in problem.run or getattr(problem, "sampled_o2", False):
         raise SystemExit("bench requires a scalar Skydive problem")
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
     preflight_program(problem, site)
@@ -1002,6 +1006,8 @@ def cmd_efm(args):
         raise SystemExit("efm run does not support --dry. Use efm submit --dry to preview submission.")
     run_dir = Path(args.run_dir).resolve()
     problem = inputs.load(run_dir / "run.toml")
+    if getattr(problem, "sampled_o2", False):
+        raise SystemExit("efm needs a polynomial matrix program. This O(2) run only retains sampled SDPs.")
     if "feasibility" in problem.run:
         raise SystemExit("efm requires a Skydive endpoint")
     site = execute.load_site(args.site or execute.site_name(problem.run.get("exec", {})))
@@ -1098,8 +1104,10 @@ def cmd_efm(args):
 
 
 def main(argv=None):
+    from . import sdpx_navigator
     ap = argparse.ArgumentParser(prog="bootlab")
     sub = ap.add_subparsers(required=True)
+    sdpx_navigator.add_parser(sub)
     p = sub.add_parser("check-dual-mu", help="verify the pinned solver and its flags inside the site image")
     p.add_argument("--site")
     kernels = p.add_mutually_exclusive_group()

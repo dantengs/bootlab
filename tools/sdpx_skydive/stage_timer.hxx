@@ -37,7 +37,12 @@ namespace bootlab_stage
     Detail detail = Detail::remainder;
     int iterations = 0;
     Times elapsed{}, pending{};
+    // Input construction is nested in solve(), sometimes within an update.
+    // Keep these diagnostics separate from the disjoint per-update stages.
+    Clock::duration input{}, nested_input{}, termination{};
+    int panels = 0;
     Clock::time_point begin{}, last{};
+    long long work_begin = 0, work_end = 0;
   };
 
   inline State &state()
@@ -45,6 +50,26 @@ namespace bootlab_stage
     static State s;
     return s;
   }
+
+  struct InputScope
+  {
+    Clock::time_point begin;
+    InputScope()
+    {
+      if(state().enabled) begin = Clock::now();
+    }
+    ~InputScope()
+    {
+      auto &s = state();
+      if(!s.enabled) return;
+      const auto delta = Clock::now() - begin;
+      s.input += delta;
+      if(s.active) s.nested_input += delta;
+      ++s.panels;
+    }
+    InputScope(const InputScope &) = delete;
+    InputScope &operator=(const InputScope &) = delete;
+  };
 
   inline void start()
   {
@@ -124,8 +149,12 @@ namespace bootlab_stage
       auto &s = state();
       if(!s.active) return;
       s.active = false;
-      if(!completed) return; // No update on the final termination check.
       const auto t = Clock::now();
+      if(!completed)
+        {
+          s.termination += t-s.begin;
+          return;
+        }
       charge(s,t);
       s.pending[total] = t-s.begin;
       for(int i=0; i<slots; ++i) s.elapsed[i] += s.pending[i];
@@ -153,16 +182,32 @@ namespace bootlab_stage
     int it[2] = {s.iterations,-s.iterations};
     MPI_Allreduce(MPI_IN_PLACE,it,2,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     if(it[0]!=-it[1]) throw std::runtime_error("stage iteration count differs by rank");
-    double local[slots], sums[slots]={};
+    double local[slots+3], sums[slots+3]={};
     for(int i=0; i<slots; ++i)
       local[i] = std::chrono::duration<double>(s.elapsed[i]).count();
-    MPI_Reduce(local,sums,slots,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
+    local[slots] = std::chrono::duration<double>(s.input).count();
+    local[slots+1] = std::chrono::duration<double>(s.nested_input).count();
+    local[slots+2] = s.panels;
+    MPI_Reduce(local,sums,slots+3,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
+    // Compare the last entrant and last finisher, only on a single
+    // node sharing one monotonic clock. Do not insert a timed barrier.
+    const long long bounds[]{s.work_begin, s.work_end};
+    long long latest[2]{};
+    MPI_Reduce(bounds,latest,2,MPI_LONG_LONG_INT,MPI_MAX,0,MPI_COMM_WORLD);
     if(El::mpi::Rank()!=0) return;
     const int ranks = El::mpi::Size();
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(17) << "BOOTLAB_STAGE_TIMING {\"iterations\":"
-        << s.iterations << ",\"ranks\":" << ranks;
+        << s.iterations << ",\"ranks\":" << ranks
+        << ",\"input_mean_s\":" << sums[slots]/ranks
+        << ",\"nested_input_mean_s\":" << sums[slots+1]/ranks
+        << ",\"panels_mean\":" << sums[slots+2]/ranks
+        << ",\"last_workspace_s\":" << (latest[1]-latest[0])*1e-9
+        << ",\"root_to_last_workspace_s\":" << (latest[0]-s.work_begin)*1e-9
+        << ",\"root_updates_s\":" << local[total]
+        << ",\"root_termination_s\":" << std::chrono::duration<double>(s.termination).count()
+        << ",\"root_input_outside_s\":" << local[slots]-local[slots+1];
     for(int pass=0; pass<2; ++pass)
       {
         out << (pass ? ",\"mean_s\":{" : ",\"sum_s\":{");

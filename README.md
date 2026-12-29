@@ -1,7 +1,11 @@
 # bootlab
 
 **bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
-The public examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables for the three-dimensional Ising model.
+The three-dimensional Ising examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables.
+For the mixed O(2) model, [`bootlab navigator left`](tools/sdpx_navigator/README.md#minimize-delta-phi-from-one-interior-point)
+starts from one interior point, minimizes Δφ with Δs free and checks the result in four independent solves.
+It uses SDPX directly. [Point and slice solves](tools/sdpx_navigator/README.md),
+[contour tracing](tools/sdpx_navigator/TRACE.md) and single-μ Skydive are separate options.
 
 [中文说明](README.zh-CN.md) · [What's new](CHANGELOG.md) · [Quick start](#quick-start)
 
@@ -193,6 +197,12 @@ Delaunay region searches and support for more external operators. See the [desig
 
 ## Acknowledgements
 
+**Special thanks to Yongjun Xu** for the paper
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+(arXiv:2612.33256) and for releasing [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563).
+BootLab adapts the paper's three-dimensional Ising Σ-navigator example (§4.6, Fig. 8) to the mixed O(2) model.
+The [Skydive kernels](tools/sdpx_skydive/README.md#sources-and-licensing) also adapt the upstream exact dot products and positive semidefinite step estimates.
+
 The BootLab driver draws on the projects below. The execution image runs their programs under
 their own MIT licenses. The [optional Skydive build](tools/sdpx_skydive/README.md) includes
 patches against SDPB and adaptations from SDPX.rs.
@@ -215,8 +225,18 @@ patches against SDPB and adaptations from SDPX.rs.
   ([gitlab.com/bootstrapcollaboration/scalar_blocks](https://gitlab.com/bootstrapcollaboration/scalar_blocks)),
   which computes the conformal blocks inside the generator.
 
-If you use bootlab in published work, please cite the methods and programs it runs:
+## References
 
+Please cite the methods and programs you used. The [O(2) bibliography](tools/sdpx_navigator/references.bib)
+includes separate entries for Yongjun Xu's paper and the SDPX.rs software.
+
+- Yongjun Xu, *SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap* (2026),
+  [arXiv:2612.33256](https://arxiv.org/abs/2612.33256). See also the
+  [software citation for SDPX.rs 1.0.0](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563#citation-and-attribution).
+- F. Kos, D. Poland, D. Simmons-Duffin and A. Vichi, *Bootstrapping the O(N) Archipelago*,
+  JHEP 11 (2015) 106, [arXiv:1504.07997](https://arxiv.org/abs/1504.07997).
+- S. M. Chester et al., *Carving out OPE space and precise O(2) model critical exponents*,
+  JHEP 06 (2020) 142, [arXiv:1912.03324](https://arxiv.org/abs/1912.03324).
 - D. Simmons-Duffin, *A Semidefinite Program Solver for the Conformal Bootstrap*, JHEP 06 (2015) 174,
   [arXiv:1502.02033](https://arxiv.org/abs/1502.02033).
 - W. Landry and D. Simmons-Duffin, *Scaling the semidefinite program solver SDPB*,
@@ -240,6 +260,8 @@ If you use bootlab in published work, please cite the methods and programs it ru
 
 MIT, see [LICENSE](LICENSE). Copyright (c) 2026 dantengs.
 
+The [O(2) Navigator](tools/sdpx_navigator/README.md) retains the SDPX.rs
+[license](tools/sdpx_navigator/LICENSE-SDPX) and [notice](tools/sdpx_navigator/NOTICE-SDPX).
 The optional [Skydive kernels](tools/sdpx_skydive/README.md) adapt parts of
 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs) under
 [Apache-2.0](tools/sdpx_skydive/LICENSE-SDPX) with the [upstream notice](tools/sdpx_skydive/NOTICE-SDPX).

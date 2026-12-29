@@ -8,6 +8,7 @@
 ## 选择模式
 
 - [基准补丁](winning_beta.patch)确保 β 扫描结束时，同时取回获选候选的内部方向、外参位移和导数状态。对照版和加速版都包含这项修正。
+  求解器可能在移动外参之前已经达到最优，因此构造时将 `findMinimumQ` 初始化为 false。只在实际移动外参的步上解释这个标志。
 - [加速补丁](skydive.patch)把新内核接入 SDPB。[精确点积](exact_dot.hxx)按指数对齐，用整数累加后再舍入。在硬件和数据适合时，[AVX-512 IFMA](ifma_dot.hxx) 用向量整数乘加批量计算点积。
 - [步长选择](fast_step.hxx)用双精度估计决定处理顺序。限制步长的特征值由带数值复核的高精度细化或原高精度求谱器给出。其他优化涉及 Schur 补构造与分解、预测和校正方向回代、双线性配对及 X 系统求解。
 - 同一可执行文件中，`off` 关闭加速，`next` 使用已测试的组合，含缓存和通信优化。中间各档的开关见 [register.py](register.py) 和 [experiments.py](experiments.py)。
@@ -17,6 +18,10 @@
 `window` 进一步使用 MPI 共享内存，每列只求一次归一化倒数。所有进程共同判定工作区容量。
 只能放下矩阵时仍逐块求倒数，连矩阵也放不下时回到 SDPB 路径。`wide` 和 `window` 需要显式选择。
 建议先用实际问题测量两者的收益。验证范围为单节点。
+
+单节点 Linux 构建还支持 [O(2) 采样输入的内存传输](../sdpx_navigator/TRANSPORT.md)。文件输入默认保持原样。设置 `BOOTLAB_STAGE_TIMING=1` 后，`input_mean_s` 为构建和重置 SDP 的进程平均耗时，`nested_input_mean_s` 为已计入更新的部分，`panels_mean` 为每个进程平均装载次数。
+
+在同一 Run 中可以[复用 MPI 进程和各进程的内点变量](../sdpx_navigator/README.zh-CN.md#让-skydive-在一次-run-内常驻)。仅为采样 O(2) 示例提供这个选项，需显式启用。
 
 ## 构建并测试
 
@@ -47,7 +52,7 @@ JOBS=4 bash "$tool/build.sh" "$src" "$binary"
 ```
 
 安装器在临时目录试打补丁，核对 Git 文件摘要后才替换源码。请使用全新的检出目录。
-`--check` 只读核对 27 个修改文件和 20 个新增头文件。需要单独的基准程序时，在第二个全新检出目录执行
+`--check` 只读核对 31 个修改文件和 24 个新增头文件。需要单独的基准程序时，在第二个全新检出目录执行
 `install.py --beta-only`，再用 `build.sh` 写入另一个以 `_3.0sky` 结尾的文件。
 已有基准补丁的源码可以用 `--beta-applied` 继续安装。`build.sh` 的额外参数会传给 `waf configure`。
 运行 MPI 测试前需加载编译器和依赖库，确保已分配足够的计算资源。
@@ -72,6 +77,10 @@ python3 "$tool/register.py" verify "$site" --binary "$binary" --sha256 "$digest"
 没有 SDPX 开关的普通站点沿用原标记格式。[基准说明](VALIDATION.md)列出了固定点输入、计时口径和独立验算命令。
 
 ## 来源与许可
+
+**特别感谢 Yongjun Xu** 撰写论文
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+（arXiv:2612.33256）并开源 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563)。
 
 [精确点积](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/arithmetic/src/exactdot.rs)
 和[半正定锥步长估计](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/solver/src/solver/cones/psdtrianglecone.rs)

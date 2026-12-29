@@ -224,7 +224,8 @@ def keep_endpoint(run, center_nsv: Path, out_dir: Path, bits: int):
             previous.rename(end)
     if new.exists():
         shutil.rmtree(new)
-    parts_dir = new / "pmp" / "parts"
+    sampled = center_nsv.name == "sampled.nsv"
+    parts_dir = new / "sdp" / "c" if sampled else new / "pmp" / "parts"
     parts_dir.mkdir(parents=True)
     kept = []
     for p in center_nsv.read_text().split("\0"):
@@ -234,14 +235,16 @@ def keep_endpoint(run, center_nsv: Path, out_dir: Path, bits: int):
                 rel = Path(str(len(kept))) / rel
                 (parts_dir / rel).parent.mkdir(exist_ok=True)
             shutil.copy2(p, parts_dir / rel)
-            kept.append(str(end / "pmp" / "parts" / rel))
-    (new / "pmp" / "pmp.nsv").write_text("".join(f"{p}\0" for p in kept))
-    (new / "pmp" / "precision").write_text(f"{bits}\n")
+            kept.append(str(end / parts_dir.relative_to(new) / rel))
+    manifest = parts_dir.parent / ("sampled.nsv" if sampled else "pmp.nsv")
+    manifest.write_text("".join(f"{p}\0" for p in kept))
+    (manifest.parent / "precision").write_text(f"{bits}\n")
     if getattr(run, "bound_solver", None):
         args = [arg for key, value in run.bound_solver.items() if value is not False
                 for arg in ([f"--{key}"] if value is True else [f"--{key}", execute.flag(value)])]
         (new / "pmp" / "sdpb.args.json").write_text(json.dumps(args) + "\n")
-    pmp.write_labels(new / "pmp")
+    if not sampled:
+        pmp.write_labels(new / "pmp")
     if run.node.others:          # x_<block>.txt are written where the blocks' ranks run
         run.gather_solution(out_dir)
     shutil.copytree(out_dir, new / "out")

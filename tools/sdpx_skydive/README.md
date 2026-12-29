@@ -10,6 +10,8 @@ does not build the solver or change the execution image. The dual-μ solver is s
 
 - [The reference patch](winning_beta.patch) restores the winning β candidate together with
   its solver directions, external displacement and derivative state. Both builds use it.
+  It initializes `findMinimumQ` to false because a terminal solve may finish before taking
+  an external step. Only interpret the flag on a step that actually moved the parameters.
 - [The second patch](skydive.patch) connects the kernels to SDPB. [Exact dot products](exact_dot.hxx)
   accumulate aligned integer products before rounding. [AVX-512 IFMA](ifma_dot.hxx) processes
   batches with integer fused multiply-add instructions where supported.
@@ -28,6 +30,11 @@ shared memory. All ranks must agree that the workspace fits. Without space for r
 the code keeps per-block division. Without space for the product it uses the SDPB path.
 These two modes require explicit selection. Their relative speed depends on the problem
 and the machine. The reference scope is a **single node**.
+
+On Linux this build also supports the [opt-in O(2) memory reader](../sdpx_navigator/TRANSPORT.md). Ordinary files keep the default reader. With `BOOTLAB_STAGE_TIMING=1`, `input_mean_s` measures SDP construction and resets averaged across ranks, `nested_input_mean_s` is the portion already in updates and `panels_mean` counts panel loads per rank.
+
+[Resident execution for sampled O(2)](../sdpx_navigator/RESIDENT.md) can reuse
+one MPI job and each rank's interior-point state across calls. It is opt-in.
 
 ## Build and check
 
@@ -59,8 +66,8 @@ JOBS=4 bash "$tool/build.sh" "$src" "$binary"
 ```
 
 The installer stages both patches in a temporary directory and checks Git blob IDs
-before replacing source files. Use a fresh checkout. `--check` only reads the 27 patched
-files and 20 added headers. To build the β-corrected reference use `--beta-only` on
+before replacing source files. Use a fresh checkout. `--check` reads the 31 patched
+files and 24 added headers. To build the β-corrected reference use `--beta-only` on
 a second fresh checkout, then run `build.sh` with a new output ending in `_3.0sky`.
 `--beta-applied` installs the remaining changes over that reference tree.
 Additional arguments to `build.sh` go to `waf configure`. Export the compiler, include
@@ -92,6 +99,10 @@ switches retain their previous marker format. See [validation](VALIDATION.md) fo
 fixed-point benchmark, stage counts and a separate numerical audit.
 
 ## Sources and licensing
+
+**Special thanks to Yongjun Xu** for the paper
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+(arXiv:2612.33256) and for releasing [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563).
 
 BootLab adapts the [exact accumulator](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/arithmetic/src/exactdot.rs)
 and [PSD step estimates](https://github.com/yongjunx23-del/SDPX.rs/blob/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/crates/solver/src/solver/cones/psdtrianglecone.rs)

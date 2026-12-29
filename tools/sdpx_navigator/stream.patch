@@ -1,0 +1,361 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0f0226f400b8a2875ab67c9baef45ead36e280cc..03ec00f62826b5f34666f9240bc4a7805fa45b8a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -317,12 +317,14 @@ version = "1.0.0"
+ dependencies = [
+  "num-traits",
+  "rayon",
++ "rustix",
+  "sdpx-arithmetic",
+  "sdpx-pmp",
+  "sdpx-solver",
+  "serde",
+  "serde_json",
+  "sha2",
++ "tar",
+ ]
+
+ [[package]]
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/Cargo.toml b/benchmarks/pmp_ising3d/ising3d_navigator_rs/Cargo.toml
+index 0736e0b7f0b25ae652aac5e52eefba874b92516e..551743750799197bc8ced099748b264c8cc68c71 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/Cargo.toml
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/Cargo.toml
+@@ -12,3 +12,7 @@ num-traits = "0.2"
+ serde_json = "1"
+ sha2 = "0.10"
+ serde = "1"
++
++[target.'cfg(target_os = "linux")'.dependencies]
++tar = "=0.4.46"
++rustix = { version = "=1.1.4", features = ["fs"] }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
+index 64f8a79763978ee3eb9459067c533877b41d74bd..a411723658a08ad234ae3da445de3324c84da90f 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
+@@ -57,6 +57,8 @@ impl NavConfig {
+     }
+ }
+
++#[cfg(target_os = "linux")]
++mod skydive;
+ mod cache;
+ mod model;
+
+@@ -603,6 +605,12 @@ fn main() -> Result<()> {
+     rayon::ThreadPoolBuilder::new()
+         .num_threads(opts.threads)
+         .build_global()?;
++    if opts.mode == "skydive" {
++        #[cfg(target_os = "linux")]
++        return skydive::serve(opts);
++        #[cfg(not(target_os = "linux"))]
++        return Err("skydive needs Linux memfd".into());
++    }
+     let accepted = match opts.bits {
+         256 => execute::<Bits256>(opts)?,
+         512 => execute::<Bits512>(opts)?,
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
+index 4819197cff020410acb8365181e7b7d997da527c..5927f19527b9fd49dd79dc85650e45284702ad36 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
+@@ -8,30 +8,36 @@ use crate::{
+     jet::{Field, Jet},
+     NavConfig,
+ };
+-use num_traits::Zero;
+ use rayon::prelude::*;
+ use sdpx_arithmetic::Scalar;
+-use sdpx_pmp::{Normalization, Result, SamplingGrid};
++use sdpx_pmp::{Normalization, Result, SampledColumns, SamplingGrid};
+ use sdpx_solver::{
+     algebra::FloatT,
+     solver::sampled::{sampled_from_numeric, SampledJsonProblem},
+ };
+ use std::{str::FromStr, sync::Arc, time::Instant};
+
+-type Block<S> = NavBlock<Jet<S>>;
+ struct Rule<S> {
+     shift: S,
+     poles: Vec<S>,
+     grid: SamplingGrid<S>,
+ }
+-pub struct Model<S> {
++pub struct Model<S, T = Jet<S>> {
+     cfg: NavConfig,
+-    g1: ConformalBlockTable<Jet<S>>,
++    g1: ConformalBlockTable<T>,
+     cache: Option<cache::Chebyshev<S>>,
+     rules: Arc<Vec<Rule<S>>>,
+     weights: Vec<f64>,
+     pub pivot: usize,
+ }
++struct Sample<S, T> {
++    objective: Normalization<S>,
++    cols: Vec<SampledColumns<S>>,
++    unit: Vec<T>,
++    sigma: Vec<T>,
++    blocks: Vec<NavBlock<T>>,
++}
++
+ pub struct Problem<S: FloatT> {
+     pub sdp: SampledJsonProblem<S>,
+     pub cached: bool,
+@@ -40,15 +46,16 @@ pub struct Problem<S: FloatT> {
+     rules: Arc<Vec<Rule<S>>>,
+     pub(crate) unit: Vec<Jet<S>>,
+     pub(crate) sigma: Vec<Jet<S>>,
+-    pub(crate) blocks: Vec<Block<S>>,
++    pub(crate) blocks: Vec<NavBlock<Jet<S>>>,
+ }
+
+-fn normalization<S: Scalar>(
++fn normalization<S: Scalar, T: Field>(
++    value: fn(T) -> S,
+     cfg: NavConfig,
+-    unit: &[Jet<S>],
+-    blocks: &[Block<S>],
++    unit: &[T],
++    blocks: &[NavBlock<T>],
+     weights: &mut Vec<f64>,
+-) -> Vec<Jet<S>> {
++) -> Vec<T> {
+     let shifts: &[f64] = match cfg.lambda {
+         11 => &[0.05, 0.4, 1.5, 4.0, 10.0, 22.0],
+         19 => &[0.03, 0.15, 0.5, 1.2, 2.5, 4.5, 7.5, 12.0, 18.0, 26.0],
+@@ -62,10 +69,10 @@ fn normalization<S: Scalar>(
+             let xs = if b.is_point { &[0.][..] } else { shifts };
+             xs.iter()
+                 .map(|&x| {
+-                    let offset = Jet::f(x);
++                    let offset = T::f(x);
+                     let arg = b.delta_min + offset;
+                     let chi = shifted_prefactor(&b.poles, offset, b.delta_min);
+-                    let mut v = vec![Jet::zero(); unit.len()];
++                    let mut v = vec![T::zero(); unit.len()];
+                     for i in 0..b.size {
+                         for (y, poly) in v.iter_mut().zip(&b.mat[i][i]) {
+                             if !poly.0.is_empty() {
+@@ -73,7 +80,7 @@ fn normalization<S: Scalar>(
+                             }
+                         }
+                     }
+-                    (arg.v, v)
++                    (value(arg), v)
+                 })
+                 .collect::<Vec<_>>()
+         })
+@@ -81,9 +88,9 @@ fn normalization<S: Scalar>(
+     // Fixed positive weights define the same Σ navigator as the reference
+     // scan. The binary64 constants are chosen only once at the anchor.
+     let sum = |w: &[f64]| {
+-        let mut v = vec![Jet::<S>::zero(); unit.len()];
++        let mut v = vec![T::zero(); unit.len()];
+         for (&weight, (_, y)) in w.iter().zip(vectors.iter().flatten()) {
+-            let a = Jet::f(weight);
++            let a = T::f(weight);
+             for (t, &x) in v.iter_mut().zip(y) {
+                 *t += a * x;
+             }
+@@ -91,9 +98,9 @@ fn normalization<S: Scalar>(
+         v
+     };
+     if weights.is_empty() {
+-        let inf = |v: &[Jet<S>]| {
++        let inf = |v: &[T]| {
+             v.iter()
+-                .map(|x| x.v.to_f64().unwrap().abs())
++                .map(|x| value(*x).to_f64().unwrap().abs())
+                 .fold(0.0, f64::max)
+         };
+         let base = 4. * (3. - 2. * 2f64.sqrt());
+@@ -110,9 +117,9 @@ fn normalization<S: Scalar>(
+     sum(weights)
+ }
+
+-impl<S: FloatT + FromStr> Model<S> {
++impl<S: FloatT + FromStr, T: Field> Model<S, T> {
+     pub fn new(cfg: NavConfig, nodes: usize) -> Self {
+-        let zero = Jet::<S>::zero();
++        let zero = T::zero();
+         let g1 = table(cfg, zero, zero, true, &radial_seeds(cfg, zero, zero, true));
+         Self {
+             cfg,
+@@ -123,6 +130,20 @@ impl<S: FloatT + FromStr> Model<S> {
+             rules: Arc::new(Vec::new()),
+         }
+     }
++}
++
++// Skydive obtains the two external directions from separate sampled inputs.
++// The direct Navigator still needs the full analytic derivatives in Jet<S>.
++#[cfg(target_os = "linux")]
++impl<S: FloatT + FromStr> Model<S, S> {
++    pub fn values(&mut self, point: [S; 2]) -> Result<(Normalization<S>, Vec<SampledColumns<S>>)> {
++        let seeds = cache::direct(self.cfg, point[1] - point[0]);
++        let sample = self.sample(point, seeds, |x| x)?;
++        Ok((sample.objective, sample.cols))
++    }
++}
++
++impl<S: FloatT + FromStr> Model<S> {
+     pub fn build(&mut self, point: [S; 2], interpolate: bool) -> Result<Problem<S>> {
+         let start = Instant::now();
+         let (s, e) = (Jet::variable(point[0], 0), Jet::variable(point[1], 1));
+@@ -134,20 +155,55 @@ impl<S: FloatT + FromStr> Model<S> {
+             .filter(|_| interpolate)
+             .and_then(|c| c.at(delta.v));
+         let cached = hit.is_some();
+-        let [r2, r3] = hit.unwrap_or_else(|| cache::direct(cfg, delta));
++        let seeds = hit.unwrap_or_else(|| cache::direct(cfg, delta));
++        let Sample {
++            objective,
++            cols,
++            unit,
++            sigma,
++            blocks,
++        } = self.sample([s, e], seeds, |x| x.v)?;
++        let sdp = sampled_from_numeric(&objective, cols)?;
++        Ok(Problem {
++            sdp,
++            objective,
++            blocks,
++            unit,
++            sigma,
++            cached,
++            rules: self.rules.clone(),
++            build_s: start.elapsed().as_secs_f64(),
++        })
++    }
++}
++
++impl<S: FloatT + FromStr, T: Field> Model<S, T> {
++    fn sample(
++        &mut self,
++        [s, e]: [T; 2],
++        [r2, r3]: [Vec<Seed<T>>; 2],
++        value: fn(T) -> S,
++    ) -> Result<Sample<S, T>> {
++        let cfg = self.cfg;
++        let delta = e - s;
+         let (g2, g3) = rayon::join(
+             || table(cfg, delta, -delta, true, &r2),
+             || table(cfg, -delta, -delta, true, &r3),
+         );
+         let (mut unit, mut blocks) = build_o2_blocks(s, e, &self.g1, &g2, &g3, cfg);
+-        let mut sigma = normalization(cfg, &unit, &blocks, &mut self.weights);
++        let mut sigma = normalization(value, cfg, &unit, &blocks, &mut self.weights);
+         if self.pivot == usize::MAX {
+             self.pivot = (0..unit.len())
+-                .max_by(|&i, &j| sigma[i].v.abs().partial_cmp(&sigma[j].v.abs()).unwrap())
++                .max_by(|&i, &j| {
++                    value(sigma[i])
++                        .abs()
++                        .partial_cmp(&value(sigma[j]).abs())
++                        .unwrap()
++                })
+                 .unwrap();
+         }
+         let pivot = self.pivot;
+-        let scale = Jet::i(100);
++        let scale = T::i(100);
+         unit[pivot] *= scale;
+         sigma[pivot] *= scale;
+         for b in &mut blocks {
+@@ -157,16 +213,20 @@ impl<S: FloatT + FromStr> Model<S> {
+                 }
+             }
+         }
+-        let obj: Vec<_> = unit.iter().map(|u| u.v).collect();
+-        let objective = Normalization::new(&obj, sigma.iter().map(|x| x.v).collect(), Some(pivot))?;
++        let obj: Vec<_> = unit.iter().copied().map(value).collect();
++        let objective = Normalization::new(
++            &obj,
++            sigma.iter().copied().map(value).collect(),
++            Some(pivot),
++        )?;
+         let rc = r_cross::<S>();
+         if self.rules.is_empty() {
+             self.rules = Arc::new(
+                 blocks
+                     .par_iter()
+                     .map(|b| {
+-                        let poles: Vec<_> = b.poles.iter().map(|p| p.v).collect();
+-                        let shift = b.delta_min.v;
++                        let poles: Vec<_> = b.poles.iter().copied().map(value).collect();
++                        let shift = value(b.delta_min);
+                         let n = b
+                             .mat
+                             .iter()
+@@ -194,8 +254,13 @@ impl<S: FloatT + FromStr> Model<S> {
+             .par_iter()
+             .zip(self.rules.par_iter())
+             .map(|(b, r)| {
+-                if b.delta_min.v != r.shift
+-                    || !b.poles.iter().map(|p| p.v).eq(r.poles.iter().copied())
++                if value(b.delta_min) != r.shift
++                    || !b
++                        .poles
++                        .iter()
++                        .copied()
++                        .map(value)
++                        .eq(r.poles.iter().copied())
+                 {
+                     return Err("pole topology changed outside the scan window".into());
+                 }
+@@ -206,7 +271,7 @@ impl<S: FloatT + FromStr> Model<S> {
+                     for i in 0..=j {
+                         let a: Vec<_> = b.mat[i][j]
+                             .iter()
+-                            .map(|p| Poly(p.0.iter().map(|x| x.v).collect()).shift(r.shift))
++                            .map(|p| Poly(p.0.iter().copied().map(value).collect()).shift(r.shift))
+                             .collect();
+                         tri.push(a);
+                     }
+@@ -215,16 +280,12 @@ impl<S: FloatT + FromStr> Model<S> {
+                     .sample(b.size, &objective, |i, j, k| &tri[j * (j + 1) / 2 + i][k].0)
+             })
+             .collect::<Result<Vec<_>>>()?;
+-        let sdp = sampled_from_numeric(&objective, cols)?;
+-        Ok(Problem {
+-            sdp,
++        Ok(Sample {
+             objective,
+-            blocks,
++            cols,
+             unit,
+             sigma,
+-            cached,
+-            rules: self.rules.clone(),
+-            build_s: start.elapsed().as_secs_f64(),
++            blocks,
+         })
+     }
+ }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
+index 572fb92c723d2e9074dc61d58e697b7ec10f5a07..61ebe4e1ab27d601ecabb6d52639a782e102ceb4 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
+@@ -4,7 +4,7 @@ use sdpx_solver::solver::DefaultSettings;
+ use std::{path::PathBuf, str::FromStr};
+
+ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [--threads N]
+-  --mode trace|point|sanity|check|replay|center|slice|oracle    default trace
++  --mode trace|point|sanity|check|replay|center|slice|oracle|skydive    default trace
+   --start-ds D --start-de D               Delta_phi and Delta_s
+   --slice-outside D                       outside Delta_s, either side of --start-de
+   --vector-only                           phi four-point only (default phi,s)
+@@ -166,11 +166,11 @@ impl Options {
+         }
+         if !matches!(
+             mode.as_str(),
+-            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "oracle"
++            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "oracle" | "skydive"
+         ) || (mode == "replay" && replay.is_none())
+         {
+             return Err(
+-                "expected trace, center, slice, oracle, point, check, sanity or --replay FILE".into(),
++                "expected trace, center, slice, oracle, point, check, skydive, sanity or --replay FILE".into(),
+             );
+         }
+         let mut paths = std::collections::HashSet::new();

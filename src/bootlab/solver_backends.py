@@ -1,5 +1,6 @@
 """The single-mu CPU backend, with the same result reader for CPU and replay."""
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,7 @@ class SdpbCpuBackend:
     node: execute.Node
     program: str
     capabilities: Capabilities
+    runner: Callable[[list, int, Path], int] | None = None
 
     def solve(self, request: SolveRequest) -> SolveResult:
         state = {"gap_upper_limit": request.gap_upper_limit, "box_min": request.box_min, "box_max": request.box_max,
@@ -61,7 +63,8 @@ class SdpbCpuBackend:
         dyn = launch_dynamical(request, self.capabilities)
         code = execute.run_dynamical_sdp(site, self.node, request.procs, request.center, list(request.neighbors),
                                          request.out_dir, request.checkpoint, request.solver, dyn,
-                                         state, request.log, program=self.program)
+                                         state, request.log, program=self.program,
+                                         **({"runner": self.runner} if self.runner is not None else {}))
         ended = time.time()
         result = read_result(request, request.out_dir, request.log, code)
         result.process_ended_at = ended

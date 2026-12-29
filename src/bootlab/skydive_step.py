@@ -240,7 +240,7 @@ def run_step(run, n: int, x: dict, state: dict, procs):
                  (f"; sha256 of all {copy['sha256_same']} files the same on every node" if "sha256_same" in copy else ""))
 
     if procs is None:
-        n_q, blocks = execute.sdp_size(sdps["c"])
+        n_q, blocks = getattr(run, "sdp_size", execute.sdp_size)(sdps["c"])
         procs, why = bench.solver_procs(bench.load_bench(run.site.bench_dir, run.node.node_type),
                                         run.node.cores, n_q, blocks, run.dynamical_sdp, precision=bits)
         run.detail(f"solver processes {procs}: {why}")

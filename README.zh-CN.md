@@ -1,7 +1,8 @@
 # bootlab
 
 **bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
-公开示例使用三维 Ising 模型，包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
+三维 Ising 示例包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
+对 O(2) 混合模型，[`bootlab navigator left`](tools/sdpx_navigator/README.zh-CN.md#从一个内点最小化-δφ) 直接调用 SDPX，从一个内点出发，在 Δs 自由时最小化 Δφ，并用四次独立求解复核终点。另可按需使用[单点和切片求解](tools/sdpx_navigator/README.zh-CN.md)、[边界追踪](tools/sdpx_navigator/README.zh-CN.md#追踪边界并复核)或单 μ Skydive。
 
 [English](README.md) · [更新记录](CHANGELOG.zh-CN.md) · [快速开始](#快速开始)
 
@@ -167,6 +168,12 @@ bootlab 怎样选择：
 
 ## 致谢
 
+**特别感谢 Yongjun Xu** 撰写论文
+[SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap](https://arxiv.org/pdf/2612.33256)
+（arXiv:2612.33256）并开源 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563)。
+BootLab 将论文第 4.6 节图 8 的三维 Ising Σ-Navigator 示例适配到 O(2) 混合关联函数模型。
+[Skydive 内核](tools/sdpx_skydive/README.zh-CN.md#来源与许可)也改编了上游的精确点积和半正定锥步长估计算法。
+
 BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT 许可证运行它们的程序。[可选的 Skydive 构建工具](tools/sdpx_skydive/README.zh-CN.md)包含 SDPB 补丁和改编自 SDPX.rs 的代码。
 
 - **simpleboot**，作者 Ning Su（[gitlab.com/bootstrapcollaboration/simpleboot](https://gitlab.com/bootstrapcollaboration/simpleboot)），
@@ -182,8 +189,16 @@ BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT �
 - **scalar_blocks**，作者 Walter Landry、David Simmons-Duffin、Petr Kravchuk
   （[gitlab.com/bootstrapcollaboration/scalar_blocks](https://gitlab.com/bootstrapcollaboration/scalar_blocks)），在生成器内部计算共形 block。
 
-在发表的工作中用到 bootlab 时，请引用它所运行的方法和程序：
+## 参考文献
 
+发表时请按实际使用的方法和程序引用。[O(2) 的 BibTeX 文件](tools/sdpx_navigator/references.bib)分别收录了 Yongjun Xu 的论文和 SDPX.rs 软件条目。
+
+- Yongjun Xu, *SDPX.rs: A High-Precision Conic Solver in Rust for the Numerical Bootstrap* (2026)，
+  [arXiv:2612.33256](https://arxiv.org/abs/2612.33256)。另见 [SDPX.rs 1.0.0 的软件引用](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563#citation-and-attribution)。
+- F. Kos, D. Poland, D. Simmons-Duffin and A. Vichi, *Bootstrapping the O(N) Archipelago*,
+  JHEP 11 (2015) 106, [arXiv:1504.07997](https://arxiv.org/abs/1504.07997).
+- S. M. Chester et al., *Carving out OPE space and precise O(2) model critical exponents*,
+  JHEP 06 (2020) 142, [arXiv:1912.03324](https://arxiv.org/abs/1912.03324).
 - D. Simmons-Duffin, *A Semidefinite Program Solver for the Conformal Bootstrap*, JHEP 06 (2015) 174,
   [arXiv:1502.02033](https://arxiv.org/abs/1502.02033).
 - W. Landry and D. Simmons-Duffin, *Scaling the semidefinite program solver SDPB*,
@@ -203,6 +218,8 @@ BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT �
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。Copyright (c) 2026 dantengs。
+
+[O(2) Navigator](tools/sdpx_navigator/README.zh-CN.md) 保留了 SDPX.rs 的[许可证](tools/sdpx_navigator/LICENSE-SDPX)和[上游声明](tools/sdpx_navigator/NOTICE-SDPX)。
 
 可选的 [Skydive 内核](tools/sdpx_skydive/README.zh-CN.md) 改编了 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs) 的部分代码，保留 [Apache-2.0 许可](tools/sdpx_skydive/LICENSE-SDPX)和[原始声明](tools/sdpx_skydive/NOTICE-SDPX)。SDPB 补丁中的上游代码保留 [MIT 声明](tools/sdpx_skydive/LICENSE-SDPB)。
 

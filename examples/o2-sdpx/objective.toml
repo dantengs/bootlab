@@ -1,0 +1,2 @@
+format = "bootlab-objective/1"
+kind = "navigator"  # Fixed O(2) Sigma weights at (0.515, 1.508)

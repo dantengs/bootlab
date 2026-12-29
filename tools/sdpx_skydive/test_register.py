@@ -69,6 +69,24 @@ class Register(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), self.original.encode())
         self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["bench", "setup.sh", "site.toml"])
 
+    def test_memory_transport_needs_reader(self):
+        self.source.write_text(self.original + '\n[generators.sdpx-o2]\ntransport = "memory"\n')
+        self.assertIn("SDPX panel reader", self.cli("create", ok=False))
+        self.binary.write_bytes(self.binary.read_bytes() + b"BootLab memory panel is unavailable")
+        digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        self.cli("create", sha=digest)
+        self.cli("verify", sha=digest)
+
+    def test_resident_needs_session_protocol(self):
+        self.source.write_text(self.original + '\n[generators.sdpx-o2]\ntransport = "memory"\nexecution = "resident"\n')
+        self.binary.write_bytes(self.binary.read_bytes() + b"BootLab memory panel is unavailable")
+        digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        self.assertIn("session solver", self.cli("create", sha=digest, ok=False))
+        self.binary.write_bytes(self.binary.read_bytes() + b"BootLab session unavailable")
+        digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        self.cli("create", sha=digest)
+        self.cli("verify", sha=digest)
+
     def test_ifma_build_all_modes(self):
         old = self.binary.read_bytes()
         self.binary = self.root / "batch_3.0sky"
