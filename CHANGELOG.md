@@ -7,6 +7,7 @@
 ### O(2) Σ-navigator experiment
 
 - Special thanks to **Yongjun Xu** for [the SDPX.rs paper (arXiv:2612.33256)](https://arxiv.org/pdf/2612.33256) and the open-source solver.
+- [`bootlab navigator left`](tools/sdpx_navigator/README.md#minimize-delta-phi-from-one-interior-point) minimizes Δφ with Δs free. It checks both normal and tangent directions in four independent cold solves and supports offline replay.
 - [Boundary tracing](tools/sdpx_navigator/TRACE.md) follows the numerical zero contour in either direction and checks signs on both sides of every sample. Use `--wide` to continue outside the local window. Verified open arcs retain their stopping reason, including `DomainEdge`.
 - Keep the mixed radial denominator continuous at zero residues. On nearly singular faces, recheck auxiliary sign candidates against the original mixed problem.
 - Optional [memory transport](tools/sdpx_navigator/TRANSPORT.md) and [resident Skydive](tools/sdpx_navigator/RESIDENT.md) reuse the sampled input generators and solver processes within a run.

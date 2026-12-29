@@ -30,7 +30,7 @@ index 0736e0b7f0b25ae652aac5e52eefba874b92516e..551743750799197bc8ced099748b264c
 +tar = "=0.4.46"
 +rustix = { version = "=1.1.4", features = ["fs"] }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
-index ed2e217f86e5636273df2c96fbcb547ec83eb1de..6fbda37bc9d51002156e168a7465c39d9fc46de1 100644
+index 64f8a79763978ee3eb9459067c533877b41d74bd..a411723658a08ad234ae3da445de3324c84da90f 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 @@ -57,6 +57,8 @@ impl NavConfig {
@@ -42,7 +42,7 @@ index ed2e217f86e5636273df2c96fbcb547ec83eb1de..6fbda37bc9d51002156e168a7465c39d
  mod cache;
  mod model;
 
-@@ -574,6 +576,12 @@ fn main() -> Result<()> {
+@@ -603,6 +605,12 @@ fn main() -> Result<()> {
      rayon::ThreadPoolBuilder::new()
          .num_threads(opts.threads)
          .build_global()?;
@@ -333,15 +333,15 @@ index 4819197cff020410acb8365181e7b7d997da527c..5927f19527b9fd49dd79dc85650e4528
      }
  }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
-index 432bf747809769748f8eb7dd952b3adf8d5ba437..d8e499bb812ed8f253caa8c007b6c5bfd60d1029 100644
+index 572fb92c723d2e9074dc61d58e697b7ec10f5a07..61ebe4e1ab27d601ecabb6d52639a782e102ceb4 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 @@ -4,7 +4,7 @@ use sdpx_solver::solver::DefaultSettings;
  use std::{path::PathBuf, str::FromStr};
 
  const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [--threads N]
--  --mode trace|point|sanity|check|replay|center|slice    default trace
-+  --mode trace|point|sanity|check|replay|center|slice|skydive    default trace
+-  --mode trace|point|sanity|check|replay|center|slice|oracle    default trace
++  --mode trace|point|sanity|check|replay|center|slice|oracle|skydive    default trace
    --start-ds D --start-de D               Delta_phi and Delta_s
    --slice-outside D                       outside Delta_s, either side of --start-de
    --vector-only                           phi four-point only (default phi,s)
@@ -349,13 +349,13 @@ index 432bf747809769748f8eb7dd952b3adf8d5ba437..d8e499bb812ed8f253caa8c007b6c5bf
          }
          if !matches!(
              mode.as_str(),
--            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice"
-+            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "skydive"
+-            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "oracle"
++            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "oracle" | "skydive"
          ) || (mode == "replay" && replay.is_none())
          {
              return Err(
--                "expected trace, center, slice, point, check, sanity or --replay FILE".into(),
-+                "expected trace, center, slice, point, check, skydive, sanity or --replay FILE".into(),
+-                "expected trace, center, slice, oracle, point, check, sanity or --replay FILE".into(),
++                "expected trace, center, slice, oracle, point, check, skydive, sanity or --replay FILE".into(),
              );
          }
          let mut paths = std::collections::HashSet::new();

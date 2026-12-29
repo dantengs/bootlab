@@ -78,7 +78,7 @@ def generator(site):
 
 
 def tolerances(mode, strict=False):
-    if mode in ("check", "taylor"):
+    if mode in ("check", "taylor", "left"):
         return "1e-24", "1e-31"
     return ("1e-20", "1e-28") if strict else ("1e-16", "1e-24")
 

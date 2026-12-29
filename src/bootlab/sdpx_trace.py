@@ -64,9 +64,12 @@ def command(program, cfg):
     return args
 
 
+SCALES = {11: (0.020, 0.0010), 19: (0.0014, 0.000045), 27: (0.0042, 0.00014)}
+
+
 def chart(cutoff):
     """The two scaled axes used by the Rust trace (trace.rs::chart)."""
-    major, minor = {11: (0.020, 0.0010), 19: (0.0014, 0.000045), 27: (0.0042, 0.00014)}[cutoff]
+    major, minor = SCALES[cutoff]
     a, b = (x / math.hypot(0.001, 0.010) for x in (major, minor))
     return ((a * 0.001, -b * 0.010), (a * 0.010, b * 0.001))
 

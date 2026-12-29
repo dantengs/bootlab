@@ -7,7 +7,7 @@ from pathlib import Path
 from . import sdpx_o2 as o2
 from .sdpx_o2 import number, require
 
-MODES = ("point", "center", "slice", "check", "profile", "taylor", "panels", "trace")
+MODES = ("point", "center", "slice", "check", "profile", "taylor", "panels", "trace", "left")
 # The two small replays reproduce the five-point sign profile and the Taylor remainder experiment.
 REPLAYS = {
     "profile": [(0.519088, s) for s in (1.49, 1.50, 1.51, 1.515, 1.519)],
@@ -261,6 +261,9 @@ def validate(folder, report, *, mode, cutoff, threads, vector, point, outside, s
 
 def solve(folder, program, settings):
     mode = settings["mode"]
+    if mode == "left":
+        from . import sdpx_left
+        return sdpx_left.run(folder, program, settings)
     if mode == "trace":
         from . import sdpx_trace
         return sdpx_trace.run(folder, program, settings)
@@ -320,7 +323,10 @@ def options(args):
     require(all(getattr(args, key, None) is None for key in sdpx_trace.TRACE_OPTIONS),
             "boundary tracing options require trace")
     point, outside = None, None
-    if mode in ("point", "slice", "check", "panels"):
+    if mode == "left":
+        require(not args.vector_only, "left requires the mixed model with a free Delta_s")
+        require((args.phi is None) == (args.singlet is None), "left needs both initial coordinates or neither")
+    if mode in ("point", "slice", "check", "panels", "left"):
         point = [args.phi if args.phi is not None else o2.REFERENCE[0],
                  args.singlet if args.singlet is not None else o2.REFERENCE[1]]
         o2.validate_point(point, args.vector_only)
@@ -370,7 +376,7 @@ def run(args, *, quiet=False):
 
 def add_parser(sub):
     p = sub.add_parser("navigator", help="experimental O(2) Sigma navigator using SDPX.rs on this host")
-    p.add_argument("mode", choices=MODES)
+    p.add_argument("mode", choices=MODES, help="left minimizes Delta_phi from an interior point with Delta_s free")
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--program", help="absolute path to the O(2) executable")
     source.add_argument("--site", help="read program and sha256 from the site's [generators.sdpx-o2]")

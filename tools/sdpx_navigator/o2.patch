@@ -432,7 +432,7 @@ index bef2b3bb510a34661916a4ee2e9e1669abd40149..7a586db42d74a2fc9171cce1188e2566
      }
  }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
-index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..b263e0b45df30bad6df9d7a6003e5f3a5d0c2a67 100644
+index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..a5fa19686fe80c7f0e4d69c067962de403a339aa 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
 @@ -1,3 +1,4 @@
@@ -440,7 +440,7 @@ index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..b263e0b45df30bad6df9d7a6003e5f3a
  use crate::jet::Field;
  use crate::{
      audit, certificate, model::Model, options::Options, scalar, solve_new, verify_gradient, Number,
-@@ -51,7 +52,11 @@ impl<S: Number> Engine<S> {
+@@ -51,10 +52,14 @@ impl<S: Number> Engine<S> {
          interpolate: bool,
          proof: bool,
      ) -> Result<Evaluation> {
@@ -452,7 +452,11 @@ index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..b263e0b45df30bad6df9d7a6003e5f3a
 +        {
              return Err(format!("invalid scan point {point:?}").into());
          }
-         let pt = if matches!(phase, "POINT" | "CHECK" | "OPTIMUM") {
+-        let pt = if matches!(phase, "POINT" | "CHECK" | "OPTIMUM") {
++        let pt = if matches!(phase, "POINT" | "CHECK" | "OPTIMUM" | "QUERY") {
+             [scalar(&opts.start[0])?, scalar(&opts.start[1])?]
+         } else {
+             point.map(S::f)
 @@ -70,6 +75,13 @@ impl<S: Number> Engine<S> {
          let build_s = if from_anchor { 0. } else { build.build_s };
          let p = &mut build.sdp.problem;
@@ -486,7 +490,7 @@ index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..b263e0b45df30bad6df9d7a6003e5f3a
              }
          }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
-index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..ed2e217f86e5636273df2c96fbcb547ec83eb1de 100644
+index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..64f8a79763978ee3eb9459067c533877b41d74bd 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 @@ -1,4 +1,6 @@
@@ -537,10 +541,14 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..ed2e217f86e5636273df2c96fbcb547e
          if matches!(self.opts.mode.as_str(), "point" | "check") {
              out["bound"] = json!("navigator");
              out["value"] = last["objective"].clone();
-@@ -385,10 +395,32 @@ impl<S: Number> Scan<S> {
+@@ -385,10 +395,36 @@ impl<S: Number> Scan<S> {
                      }
                  }
              }
++            "oracle" => {
++                accepted = self.queries()?;
++                status = if accepted { "Evaluated" } else { "Rejected" };
++            }
 +            "center" => {
 +                let center = self.center(trace::chart(self.opts.cfg.lambda))?;
 +                accepted = center.is_some();
@@ -571,10 +579,35 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..ed2e217f86e5636273df2c96fbcb547e
                  }
                  accepted = status == "Closed"
                      && (!self.opts.certify || self.proofs.iter().all(|v| v["certified"] == true));
-@@ -400,6 +432,59 @@ impl<S: Number> Scan<S> {
+@@ -400,6 +436,84 @@ impl<S: Number> Scan<S> {
          }
          Ok(self.report(status, accepted))
      }
++    // One JSON [decimal pair, request sign witness] per line. The driver
++    // owns the optimizer. Only model construction and SDP state persist here.
++    fn queries(&mut self) -> Result<bool> {
++        use std::io::{BufRead, Write};
++        for line in std::io::stdin().lock().lines() {
++            let query: Option<([String; 2], bool)> = serde_json::from_str(&line?)?;
++            let Some((point, proof)) = query else {
++                return Ok(!self.history.is_empty());
++            };
++            let pt = [point[0].parse()?, point[1].parse()?];
++            self.opts.start = point;
++            let tag = self.history.len().to_string();
++            let certify = proof || self.opts.certify;
++            let v = self.evaluate(pt, "QUERY", &tag, false, certify)?;
++            let row = self.history.last().unwrap();
++            let mut out = std::io::stdout().lock();
++            serde_json::to_writer(&mut out, row)?;
++            writeln!(out)?;
++            out.flush()?;
++            if !v.accepted || (certify && row["proof"]["certified"] != true) {
++                return Ok(false);
++            }
++        }
++        Err("missing null terminator for oracle".into())
++    }
 +    // Use the original envelope gradient, safeguarded by opposite signs.
 +    // At fixed phi we locate one crossing, without assuming a closed island.
 +    fn slice(&mut self) -> Result<bool> {
@@ -631,7 +664,7 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..ed2e217f86e5636273df2c96fbcb547e
      fn optimum_check(&mut self, pt: Point, _g: [f64; 2]) -> Result<(Value, bool)> {
          // A separate validation mode. Unlike the envelope check, this
          // reoptimizes four independently perturbed SDPs in working precision.
-@@ -416,6 +501,7 @@ impl<S: Number> Scan<S> {
+@@ -416,6 +530,7 @@ impl<S: Number> Scan<S> {
          if scalar::<S>(&config.gap)? > scalar("1e-24")? {
              config.gap = "1e-24".into();
          }
@@ -677,7 +710,7 @@ index 1ac817b7829ef7c7c60336849156a82c8d28e3b3..4819197cff020410acb8365181e7b7d9
                  .unwrap();
          }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
-index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..432bf747809769748f8eb7dd952b3adf8d5ba437 100644
+index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..572fb92c723d2e9074dc61d58e697b7ec10f5a07 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
 @@ -1,10 +1,13 @@
@@ -689,7 +722,7 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..432bf747809769748f8eb7dd952b3adf
  const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [--threads N]
 -  --mode trace|point|sanity|check|replay    default trace
 -  --start-ds D --start-de D               point or --trace-only start
-+  --mode trace|point|sanity|check|replay|center|slice    default trace
++  --mode trace|point|sanity|check|replay|center|slice|oracle    default trace
 +  --start-ds D --start-de D               Delta_phi and Delta_s
 +  --slice-outside D                       outside Delta_s, either side of --start-de
 +  --vector-only                           phi four-point only (default phi,s)
@@ -771,12 +804,12 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..432bf747809769748f8eb7dd952b3adf
          if !matches!(
              mode.as_str(),
 -            "trace" | "point" | "check" | "sanity" | "replay"
-+            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice"
++            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice" | "oracle"
          ) || (mode == "replay" && replay.is_none())
          {
 -            return Err("expected trace, point, check, sanity or --replay FILE".into());
 +            return Err(
-+                "expected trace, center, slice, point, check, sanity or --replay FILE".into(),
++                "expected trace, center, slice, oracle, point, check, sanity or --replay FILE".into(),
 +            );
          }
          let mut paths = std::collections::HashSet::new();

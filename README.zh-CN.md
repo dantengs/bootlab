@@ -2,7 +2,7 @@
 
 **bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
 三维 Ising 示例包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
-可选的 [O(2) Σ-Navigator 实验](tools/sdpx_navigator/README.zh-CN.md)支持独立 SDPX 求解、切片变号搜索、[边界追踪](tools/sdpx_navigator/README.zh-CN.md#追踪边界并复核)和同一模型的单 μ Skydive。
+可选的 [O(2) Σ-Navigator 实验](tools/sdpx_navigator/README.zh-CN.md)支持独立 SDPX 求解、[从一个内点最小化 Δφ](tools/sdpx_navigator/README.zh-CN.md#从一个内点最小化-δφ)、切片变号搜索、[边界追踪](tools/sdpx_navigator/README.zh-CN.md#追踪边界并复核)和同一模型的单 μ Skydive。
 
 [English](README.md) · [更新记录](CHANGELOG.zh-CN.md) · [快速开始](#快速开始)
 

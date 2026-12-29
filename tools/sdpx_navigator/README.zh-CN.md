@@ -76,11 +76,12 @@ opts=(--program "$nav" --sha256 "$digest" --threads 24)
 
 - `point` 的默认坐标为 `--phi 0.519088 --singlet 1.51136`。两者依次是矢量场 φ 和单态标量 s 的标度维数 Δφ、Δs。程序要求 1/2 < Δφ < Δs < 3。当 Δs − Δφ 为 1/2、1、3/2 或 2 时，混合关联函数的径向递推保留零留数项，使分母和采样规则与邻点一致。
 - `center` 从 (0.515, 1.508) 开始，用 BFGS 拟牛顿法找内点。`used_reference` 标出是否回退到参考点。`Interior` 仅表示终点有负号见证，梯度可以非零。
+- [`left`](#从一个内点最小化-δφ) 从单个内点出发，在 Δs 自由时最小化 Δφ。
 - `slice` 固定 Δφ，从 `--singlet` 指定的内侧点向 `--outside` 指定的外侧点（默认 1.72）做带括区保护的牛顿迭代。最终两个点单独做符号检查。区间只表示观测到的变号，不保证零点唯一或描出了闭合区域。
 - `check` 用固定解差分和四次重新求解检查梯度。`taylor` 对参考点沿两轴逐次减半步长检查一阶展开余项，`profile` 重放五个固定坐标。检查失败时退出码非零，原始报告保留。
 - `panels` 生成 `point/{c,plus_0,plus_1}`，可直接交给 [单点计时代码](../sdpx_skydive/bench.py)，指定 `--weights tools/sdpx_skydive/weights/L11.txt`。微扰为 10⁻³⁰，按上面的坐标顺序。该命令只生成数据。
 
-每个目录中的 `run.json` 记录参数、程序哈希、耗时和核验结果。`result.json` 保留 SDPX 的完整求值、重试、残差与见证。单点模式还保存 `input.sdpxb`、元数据和 `solution.json`。使用 `--strict` 加严单点容差。`point` 读取十进制字符串，自动搜索和重放沿用上游双精度外层。独立复算使用 `history[i].point` 的原始字符串，避免按屏幕显示的小数重新取点。
+每个目录中的 `run.json` 记录参数、程序哈希、耗时和核验结果。`result.json` 保留 SDPX 的完整求值、重试、残差与见证。单点模式还保存 `input.sdpxb`、元数据和 `solution.json`。使用 `--strict` 加严单点容差。`point` 和 `left` 使用十进制输入。边界追踪、内点搜索、切片和固定点重放使用双精度外层。独立复算使用 `history[i].point` 的原始字符串，避免按屏幕显示的小数重新取点。
 
 复现最初的 18 组实验和 8 个独立冷启动对照，或只在归档上重验。第二条命令不执行求解器。
 
@@ -88,6 +89,32 @@ opts=(--program "$nav" --sha256 "$digest" --threads 24)
 python3 tools/sdpx_navigator/reproduce.py "${opts[@]}" --output suite
 python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 ```
+
+## 从一个内点最小化 Δφ
+
+`left` 在 N(Δφ, Δs) ≤ 0 下最小化 Δφ，Δs 可自由变化。使用上面构建的程序和新的输出目录。安装后可用 `bootlab navigator left`，也可用 `--site 站点名` 代替 `--program` 和 `--sha256`。
+
+```bash
+python3 -m bootlab.cli navigator left --program "$nav" --sha256 "$digest" \
+  --phi 0.519088 --singlet 1.51136 --lambda 11 --threads 24 --output left11
+python3 tools/sdpx_navigator/check_left.py left11
+```
+
+两个坐标可以一起省略，默认值与上例相同。第一步必须冷启动并通过 N < 0 的见证检查，失败即停止。搜索无需已有轮廓、Skydive 终点或预先指定的外点。将 `--lambda` 改为 19 并换一个目录可运行更高截断的模型。
+
+[带约束的 BFGS 拟牛顿法](../../src/bootlab/sdpx_left.py)采用 [Reehorst 等第 6.1 节算法 2](https://arxiv.org/pdf/2104.09518#page=38)，方向取 (−1, 0)。算法用相邻梯度估计 N 的逆海森矩阵，在局部二次模型中消去 Δs 的位移，选择 Δφ 较小的根。无实根时先走向模型的极小值。试探步最长为两个缩放坐标单位。当试探点的 N 高于上一个 |N| 的两倍时，用带保护的三次插值缩短步长。
+
+Python 外层使用 80 位十进制运算，一个常驻 [SDPX.rs](https://arxiv.org/pdf/2612.33256) 进程直接递推并用 512 位精度求解，间隙容差为 10⁻²⁴，可行性容差为 10⁻³¹。第二条命令离线核对文件哈希，逐步重放所有试探和回退，检查四份独立解，整个过程无需启动求解器。
+
+记 g = ∇N。停止时要求 gφ < 0、|gₛ| ≤ 10⁻¹⁰、|gₛ/gφ| ≤ 10⁻⁸。原始和对偶目标均须满足 |N| ≤ 10⁻¹⁶、|N/gφ| ≤ 10⁻¹³。另做四次冷启动复核。
+
+| 从估计终点出发 | 验收条件 |
+| --- | --- |
+| 固定 Δs，Δφ 减少 10⁻⁸ | 外侧，正号见证 |
+| 固定 Δs，Δφ 增加 10⁻⁸ | 内侧，负号见证 |
+| 固定 Δφ，Δs 分别减少和增加 10⁻⁵ | 均在外侧，单态方向导数先负后正 |
+
+`run.json` 的 `summary.point` 是数值边界估计 `LeftBoundaryEstimate`，N 可能略大于零。需要通过见证的内点时，请取 `summary.probes.inside.point`。符号和曲率检查支持该截断下的局部极小值，仍可能存在别的分支或极小值。`summary.path` 是接受步在 `result.json` 历史中的序号，从 0 起算。求值数、迭代数和 `search_seconds` 只计搜索本身，四次复核分别保存报告，整次命令的 `wall_seconds` 包含这些检查。
 
 ## 追踪边界并复核
 

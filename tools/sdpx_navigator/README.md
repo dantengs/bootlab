@@ -62,11 +62,12 @@ opts=(--program "$nav" --sha256 "$digest" --threads 24)
 
 - `point` uses `--phi 0.519088 --singlet 1.51136` by default. These are the dimensions Δφ and Δs of the vector and lowest singlet scalar. The domain is 1/2 < Δφ < Δs < 3. When Δs − Δφ is 1/2, 1, 3/2 or 2, the mixed radial recursion keeps the zero residues to use the same denominator and sampling rule as at neighboring points.
 - `center` uses a BFGS quasi-Newton search from (0.515, 1.508). `used_reference` records any fallback to the reference point. `Interior` means the endpoint has a negative witness. Its gradient can still be nonzero.
+- [`left`](#minimize-delta-phi-from-one-interior-point) minimizes Δφ with Δs free from one verified interior point.
 - `slice` fixes Δφ and uses safeguarded Newton steps from an inside `--singlet` to an outside `--outside` on either side (default 1.72). Both final endpoints have sign checks. A bracket locates an observed sign change. It establishes neither uniqueness nor a closed island.
 - `check` compares analytic derivatives to fixed-solution differences and four reoptimized solves. `taylor` halves displacements on both axes to test the first-order Taylor remainder. `profile` replays five fixed points. A failed check exits nonzero and preserves the raw report.
 - `panels` generates `point/{c,plus_0,plus_1}` in the format used by the [single-point benchmark](../sdpx_skydive/bench.py). Use `--weights tools/sdpx_skydive/weights/L11.txt` with that benchmark. Each displacement is 10⁻³⁰ in the coordinate order above. No optimization runs in this mode.
 
-`run.json` contains the request, executable digest, file hashes, timing and verification outcome. The native `result.json` retains the evaluation history, retries, residuals and sign tests. Point solves also keep `input.sdpxb`, its metadata and `solution.json`. Add `--strict` to tighten a cold point solve. Point mode reads decimal strings. Search and replay use the upstream binary64 outer coordinates. For an independent solve reuse the full strings in `history[i].point`.
+`run.json` contains the request, executable digest, file hashes, timing and verification outcome. The native `result.json` retains the evaluation history, retries, residuals and sign tests. Point solves also keep `input.sdpxb`, its metadata and `solution.json`. Add `--strict` to tighten a cold point solve. `point` and `left` read decimal strings. The contour, center, slice and replay drivers use binary64 outer coordinates. For an independent solve reuse the full strings in `history[i].point`.
 
 Reproduce the 18 experiments with eight independent cold comparisons. The second command checks the archived files and reports offline.
 
@@ -74,6 +75,32 @@ Reproduce the 18 experiments with eight independent cold comparisons. The second
 python3 tools/sdpx_navigator/reproduce.py "${opts[@]}" --output suite
 python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 ```
+
+## Minimize Delta phi from one interior point
+
+`left` minimizes Δφ subject to N(Δφ, Δs) ≤ 0. The singlet dimension Δs is free. Use a new output directory and the executable built above. The installed equivalent is `bootlab navigator left` with the same arguments, or with `--site SITE` in place of `--program` and `--sha256`.
+
+```bash
+python3 -m bootlab.cli navigator left --program "$nav" --sha256 "$digest" \
+  --phi 0.519088 --singlet 1.51136 --lambda 11 --threads 24 --output left11
+python3 tools/sdpx_navigator/check_left.py left11
+```
+
+Supply both starting coordinates or omit both to use the values above. The first solve must independently verify N < 0. A failed start stops the search. The command reads no saved contour, Skydive endpoint or outside point. Use `--lambda 19` and a fresh directory for the larger truncation.
+
+[BootLab's constrained BFGS search](../../src/bootlab/sdpx_left.py) follows [Reehorst et al., §6.1, Algorithm 2](https://arxiv.org/pdf/2104.09518#page=38) with direction (−1, 0). BFGS uses successive gradients to estimate the inverse Hessian of N. The optimizer eliminates the singlet displacement from the local quadratic model and selects the smaller Δφ root. If the model has no zero, the next trial is its minimum. Trials are limited to two scaled chart units. If N at the trial exceeds twice the previous |N|, a safeguarded cubic interpolation shortens the step.
+
+Python uses 80 decimal digits for the external moves. One [SDPX.rs](https://arxiv.org/pdf/2612.33256) process reuses the sampled solver between evaluations, with direct 512-bit recursion, gap tolerance 10⁻²⁴ and feasibility tolerance 10⁻³¹. The offline command replays all proposals, including rejected trials, against the recorded responses and checks the hashes and probe files. It launches no solver.
+
+For g = ∇N the stopping tests require gφ < 0, |gₛ| ≤ 10⁻¹⁰ and |gₛ/gφ| ≤ 10⁻⁸. Both primal and dual estimates must satisfy |N| ≤ 10⁻¹⁶ and |N/gφ| ≤ 10⁻¹³. Four new cold solves then test the local geometry.
+
+| Displacement from the estimate | Required outcome |
+| --- | --- |
+| Δφ − 10⁻⁸, fixed Δs | Outside, positive witness |
+| Δφ + 10⁻⁸, fixed Δs | Inside, negative witness |
+| Δs − 10⁻⁵ and Δs + 10⁻⁵, fixed Δφ | Both outside, with negative and positive singlet derivatives respectively |
+
+In `run.json`, `summary.point` is a numerical `LeftBoundaryEstimate` and can have a tiny positive N. For a verified interior point use `summary.probes.inside.point`. The probe signs and local curvature test give evidence for a local minimum at this truncation. Other components or minima may exist. `summary.path` indexes accepted iterates in `result.json` from zero. Counts and `search_seconds` refer to the search. The four separate probe reports and the whole invocation's `wall_seconds` include the cost of verification.
 
 ## Follow a boundary
 
