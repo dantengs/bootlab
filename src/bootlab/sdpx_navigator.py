@@ -28,8 +28,9 @@ def sign(row):
         require(proof["test"] in ("dual_gram", "bernstein_pmp") and number(proof["lower"]) > 0,
                 "invalid outside witness")
     if any(k in proof for k in ("candidate_iterations", "functional", "support", "trace_penalty")):
+        first = proof.get("initial")
         require(type(proof.get("candidate_iterations")) is int and proof["candidate_iterations"] > 0
-                and proof["initial"]["certified"] is False, "invalid witness fallback")
+                and isinstance(first, dict) and first.get("certified") is False, "invalid witness fallback")
         if inside:
             require(number(proof["trace_penalty"]) > 0 and "functional" not in proof and "support" not in proof,
                     "invalid interior candidate")

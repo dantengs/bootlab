@@ -206,7 +206,7 @@ index 63148b58151c3cd8de9e64a61ae77085a9cbfa6d..5992a3dadd132847f485aae683bbc1fe
      fn interpolation_matches_direct_jets_and_respects_window() {
          let cfg = NavConfig {
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
-index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265821581ad 100644
+index bef2b3bb510a34661916a4ee2e9e1669abd40149..d2c565611d0ee422ae9abb1b50450c897721ffa0 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
 @@ -1,3 +1,4 @@
@@ -291,7 +291,7 @@ index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265
      problem: &crate::model::Problem<S>,
      solved: &mut sdpx_solver::solver::DefaultSolver<S>,
  ) -> Value {
-@@ -316,6 +383,40 @@ fn subdivision<S: Number>(
+@@ -316,13 +383,49 @@ fn subdivision<S: Number>(
  }
 
  impl<S: Number> crate::model::Problem<S> {
@@ -323,18 +323,17 @@ index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265
 +                result = lift(&z)?;
 +            }
 +        }
-+        if !result.is_null() {
-+            result["candidate_iterations"] = json!(solver.solution.iterations);
-+        }
++        result["candidate_iterations"] = json!(solver.solution.iterations);
 +        Ok(result)
 +    }
 +
      // Check a in the physical functional coordinates, independently of
      // the SOS basis and the normalization pivot. Divide by a·Σ > 0 only
      // after all signs have been proved on the stored p-bit PMP.
-@@ -323,6 +424,10 @@ impl<S: Number> crate::model::Problem<S> {
+     pub fn polynomial_proof(&self, z: &[S]) -> Value {
          let Ok(a) = self.objective.functional(z) else {
-             return Value::Null;
+-            return Value::Null;
++            return json!({"side":"unknown","certified":false,"reason":"functional recovery"});
          };
 +        self.check_polynomial(a, None)
 +    }
@@ -343,7 +342,16 @@ index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265
          let dot = |v: &[crate::jet::Jet<S>]| {
              let mut sum = S::zero();
              let mut mag = sum;
-@@ -371,11 +476,29 @@ impl<S: Number> crate::model::Problem<S> {
+@@ -337,7 +440,7 @@ impl<S: Number> crate::model::Problem<S> {
+         let (den, derr) = dot(&self.sigma);
+         let lower = (num - nerr) / (den + derr) * (S::one() - S::i(8) * S::epsilon());
+         if !(den > derr && lower.is_finite() && lower > S::zero()) {
+-            return Value::Null;
++            return json!({"side":"unknown","certified":false,"reason":"polynomial sign"});
+         }
+         let depth = S::precision_bits() / 4;
+         let results: Vec<_> = self
+@@ -371,11 +474,29 @@ impl<S: Number> crate::model::Problem<S> {
                      for (&alpha, p) in a.iter().zip(&b.mat[i][j]) {
                          for (t, coef) in v.iter_mut().zip(&p.0) {
                              let term = alpha * coef.v;
@@ -373,7 +381,7 @@ index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265
                  // For x >= 0, t=x/(1+x), evaluate (1-t)^(n-1) P(delta_min+x).
                  for j in 0..n {
                      for i in (j..n - 1).rev() {
-@@ -397,7 +520,7 @@ impl<S: Number> crate::model::Problem<S> {
+@@ -397,7 +518,7 @@ impl<S: Number> crate::model::Problem<S> {
                      }
                  }
                  let mut count = 0;
@@ -382,7 +390,7 @@ index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265
              })
              .collect();
          let failed: Vec<_> = results
-@@ -408,7 +531,14 @@ impl<S: Number> crate::model::Problem<S> {
+@@ -408,7 +529,14 @@ impl<S: Number> crate::model::Problem<S> {
          if !failed.is_empty() {
              return json!({"side":"unknown","certified":false,"reason":"polynomial margin","failed_blocks":failed});
          }
@@ -440,7 +448,7 @@ index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..adf1627d9abac579be5646d0b5c7dc6a
              }
          }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
-index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..b67112edc32b2edf538d57d710d07a7fb013021e 100644
+index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..ac3282e9bdfa8dcae1fe22fbcbb52034e1652473 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 @@ -1,4 +1,6 @@
@@ -491,7 +499,7 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..b67112edc32b2edf538d57d710d07a7f
          if matches!(self.opts.mode.as_str(), "point" | "check") {
              out["bound"] = json!("navigator");
              out["value"] = last["objective"].clone();
-@@ -385,9 +395,28 @@ impl<S: Number> Scan<S> {
+@@ -385,10 +395,32 @@ impl<S: Number> Scan<S> {
                      }
                  }
              }
@@ -519,9 +527,13 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..b67112edc32b2edf538d57d710d07a7f
 +                    && matches!(status, "Closed" | "WindowExit" | "StepLimit" | "DomainEdge")
 +                {
                      self.recheck_pairs()?;
++                    if self.proofs.iter().any(|v| v["conflict"] == true) {
++                        status = "WitnessConflict";
++                    }
                  }
                  accepted = status == "Closed"
-@@ -400,6 +429,55 @@ impl<S: Number> Scan<S> {
+                     && (!self.opts.certify || self.proofs.iter().all(|v| v["certified"] == true));
+@@ -400,6 +432,55 @@ impl<S: Number> Scan<S> {
          }
          Ok(self.report(status, accepted))
      }
@@ -577,7 +589,7 @@ index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..b67112edc32b2edf538d57d710d07a7f
      fn optimum_check(&mut self, pt: Point, _g: [f64; 2]) -> Result<(Value, bool)> {
          // A separate validation mode. Unlike the envelope check, this
          // reoptimizes four independently perturbed SDPs in working precision.
-@@ -416,6 +494,7 @@ impl<S: Number> Scan<S> {
+@@ -416,6 +497,7 @@ impl<S: Number> Scan<S> {
          if scalar::<S>(&config.gap)? > scalar("1e-24")? {
              config.gap = "1e-24".into();
          }
@@ -782,7 +794,7 @@ index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..432bf747809769748f8eb7dd952b3adf
      }
  }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
-index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b475791bef2 100644
+index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..1f5234562c6666b2553a0a0b49dd26473ad83968 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
 @@ -1,3 +1,4 @@
@@ -807,7 +819,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
      let (a, b) = (major / vnorm(axis), minor / vnorm(axis));
      [[a * axis[0], -b * axis[1]], [a * axis[1], b * axis[0]]]
  }
-@@ -64,8 +65,42 @@ fn unit(x: Point) -> Option<Point> {
+@@ -64,8 +65,60 @@ fn unit(x: Point) -> Option<Point> {
      (n > 0. && n.is_finite()).then(|| vscale(1. / n, x))
  }
 
@@ -824,6 +836,24 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
 +fn arc_cap(phi: f64, distance: f64) -> f64 {
 +    let growth = (250. * (phi - 0.535)).min(0.4 * (distance - 1.));
 +    (LOCAL_ARC + growth).clamp(LOCAL_ARC, 10.)
++}
++
++// The short closing chord must not go backwards along either tangent.
++fn joins_forward(chord: Point, start: Point, last: Point, dir: f64) -> bool {
++    chord == [0., 0.] || [start, last]
++        .iter()
++        .all(|n| dir * (n[0] * chord[1] - n[1] * chord[0]) > 0.)
++}
++
++#[test]
++fn check_closing_chord_in_both_orientations() {
++    let n = [1., 0.];
++    let m = [0.8, 0.6];
++    assert!(joins_forward([0., 0.], n, m, -1.));
++    assert!(joins_forward([0., 1.], n, m, 1.));
++    assert!(joins_forward([0., -1.], n, m, -1.));
++    assert!(!joins_forward([0., 1.], n, m, -1.));
++    assert!(!joins_forward([1., 0.1], n, m, 1.));
 +}
 +
 +// A seed can lie several chart units from a thin boundary. After the
@@ -851,7 +881,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
          let (mut p, reference, _) = self.opts.cfg.probes();
          let mut val = self.evaluate(p, "BFGS", "0", true, false)?;
          if !val.accepted {
-@@ -95,7 +130,7 @@ impl<S: Number> Scan<S> {
+@@ -95,7 +148,7 @@ impl<S: Number> Scan<S> {
                  let s = vscale(fraction, d);
                  let q = vadd(p, mv2(m, s));
                  fraction *= 0.45;
@@ -860,7 +890,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
                      continue;
                  }
                  let candidate = self.evaluate(q, "BFGS", &format!("{k}_{j}"), true, false)?;
-@@ -155,7 +190,11 @@ impl<S: Number> Scan<S> {
+@@ -155,7 +208,11 @@ impl<S: Number> Scan<S> {
              19 => 0.00006,
              _ => 0.0006,
          };
@@ -873,7 +903,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
              let predict = !ray && j == 0;
              let eval = self.evaluate(p, phase, &format!("{step}_{j}"), predict, false)?;
              if !eval.accepted {
-@@ -172,19 +211,21 @@ impl<S: Number> Scan<S> {
+@@ -172,19 +229,21 @@ impl<S: Number> Scan<S> {
                  }
                  continue;
              }
@@ -899,7 +929,30 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
          let mut proof = if replay {
              self.proofs[step].clone()
          } else {
-@@ -212,12 +253,11 @@ impl<S: Number> Scan<S> {
+@@ -194,14 +253,19 @@ impl<S: Number> Scan<S> {
+         for (side, q) in ["inside", "outside"].into_iter().zip(pair) {
+             let v = self.evaluate(q, phase, &format!("{step}_{side}"), false, true)?;
+             let cert = &self.history.last().unwrap()["proof"];
+-            let good = v.accepted && cert["certified"] == true && cert["side"] == side;
++            let certified = v.accepted && cert["certified"] == true;
++            let good = certified && cert["side"] == side;
++            // Never erase a certified sign contradiction with a later replay.
++            if certified && !good {
++                proof["conflict"] = json!(true);
++            }
+             if good || proof[side]["accepted"] != true {
+                 proof[side] =
+                     json!({"point":q,"nav":v.value,"proof":cert,"accepted":good,"replayed":replay});
+             }
+         }
+-        proof["certified"] =
+-            json!(proof["inside"]["accepted"] == true && proof["outside"]["accepted"] == true);
++        proof["certified"] = json!(proof["conflict"] != true
++            && proof["inside"]["accepted"] == true && proof["outside"]["accepted"] == true);
+         if replay {
+             self.proofs[step] = proof;
+         } else {
+@@ -212,20 +276,20 @@ impl<S: Number> Scan<S> {
 
      /// A long scan can leave the frozen Ruiz scaling poorly conditioned
      /// for an interior witness. Replay only unresolved pairs in a fresh
@@ -912,8 +965,10 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
 -        self.target.reset_scaling();
          for step in 0..self.proofs.len() {
              let proof = &self.proofs[step];
-             if proof["certified"] == true {
-@@ -226,6 +266,7 @@ impl<S: Number> Scan<S> {
+-            if proof["certified"] == true {
++            if proof["certified"] == true || proof["conflict"] == true {
+                 continue;
+             }
              let pair = ["inside", "outside"]
                  .map(|side| serde_json::from_value(proof[side]["point"].clone()));
              let [a, b] = pair;
@@ -921,7 +976,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
              self.probe_pair(step, [a?, b?], true)?;
          }
          Ok(())
-@@ -271,22 +312,35 @@ impl<S: Number> Scan<S> {
+@@ -271,22 +335,35 @@ impl<S: Number> Scan<S> {
          self.record(m, first, initial)?;
          let z = |p| mv2(inverse, vsub(p, center));
          let (mut p, mut e) = (first, initial);
@@ -964,7 +1019,7 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
                          }
                      }
                  }
-@@ -297,25 +351,29 @@ impl<S: Number> Scan<S> {
+@@ -297,25 +374,32 @@ impl<S: Number> Scan<S> {
              };
              let (u, w) = (z(p), z(q));
              angle += (u[0] * w[1] - u[1] * w[0]).atan2(vdot(u, w));
@@ -984,6 +1039,9 @@ index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..a72789e0228ce0d0987e6ddc4d229b47
                  let start = unit(mtv2(m, initial.grad)).unwrap();
                  let last = unit(mtv2(m, e.grad)).unwrap();
                  if vdot(start, last) > 0.65 {
++                    if !joins_forward(vsub(z(first), z(p)), start, last, dir) {
++                        return Ok("ClosureFailed");
++                    }
                      return Ok("Closed");
                  }
              }

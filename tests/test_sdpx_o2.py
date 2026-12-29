@@ -249,7 +249,7 @@ class Navigator(TempCase):
                             functional=["0.25"] * 63 + ["0"] * 84)
         self.assertEqual(nav.sign(row), "outside")
         for change in (dict(components=62), dict(blocks=33), dict(functional=["0"] * 147),
-                       dict(functional=["1"] * 147), dict(candidate_iterations=-1),
+                       dict(functional=["1"] * 147), dict(candidate_iterations=-1), dict(initial=None),
                        dict(functional=["1"] * 63), dict(support="s"), dict(initial=dict(certified=True))):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 nav.sign(row | dict(proof=row["proof"] | change))

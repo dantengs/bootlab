@@ -122,6 +122,10 @@ def check_loop(points, normals, direction):
             and sum(a * b for a, b in zip(normals[0], normals[-1])) > 0.65, "closure criteria not met")
     if first == last:
         points = points[:-1]
+    else:
+        dx, dy = first[0] - last[0], first[1] - last[1]
+        require(all(direction * (nx * dy - ny * dx) > 0 for nx, ny in (normals[0], normals[-1])),
+                "closing chord reverses direction")
     require(len(set(map(tuple, points))) == len(points), "repeated point in loop")
 
     def side(a, b, p):
@@ -157,10 +161,14 @@ def check_evaluations(rows, cfg):
                 all(abs(number(x) - D.from_float(y)) < (D("1e-74") if bits == 256 else D("1e-151"))
                     for x, y in zip(row["point"], xy)), "wrong trace evaluation coordinates")
         if row["accepted"] is not True:
-            require(row["accepted"] is False and (fast or cached) and i + 1 < len(rows)
-                    and row["attempts"][-1]["accepted"] is False
+            require(row["accepted"] is False and row["attempts"] and row["attempts"][-1]["accepted"] is False
                     and row["iterations"] == sum(a["iterations"] for a in row["attempts"]),
                     "rejected boundary evaluation")
+            if phase.startswith("CERT"):
+                # Only check_arc can substitute a successful solve at this exact point.
+                require(not row.get("proof") and "nav" not in row, "evidence from a rejected solve")
+                continue
+            require((fast or cached) and i + 1 < len(rows), "rejected boundary evaluation")
             retry = rows[i + 1]
             require([retry[k] for k in ("phase", "tag", "ds", "de")] == [phase, tag, *xy]
                     and retry["accepted"] is True and not retry["cruise"] and not retry["cached"],
@@ -171,6 +179,11 @@ def check_evaluations(rows, cfg):
         if fast:
             gap, feas = ("1e-8", "1e-12") if cfg["cutoff"] == 11 else ("1e-12", "1e-18")
         nav.check_solve(row, gap, feas, cfg["vector"], trace=not phase.startswith("CERT"))
+        if phase.startswith("CERT"):
+            proof = row.get("proof")
+            require(isinstance(proof, dict) and type(proof.get("certified")) is bool, "missing sign attempt")
+            if proof["certified"]:
+                require(nav.sign(row) == tag.split("_")[-1], "contradictory certified sign")
         require(row["grad"] == [float(g) for g in row["gradient"]] and all(math.isfinite(g) for g in row["grad"]),
                 "incorrect tangent gradient")
     return fallback
@@ -189,6 +202,9 @@ def check_arc(report, cfg, tol):
     require(len(certs) == sum(r["phase"].startswith("CERT") for r in rows)
             and {k for phase, k in certs if phase == "CERT"} == expected
             and all(k in expected for _, k in certs), "wrong or duplicate sign test")
+    def good(row):
+        return row["accepted"] is True and row["proof"]["certified"] is True
+
     # Retry unresolved pairs after tracing, at exactly the old coordinates.
     # A failed replay cannot displace a previously successful witness.
     replay = [r for r in rows if r["phase"] == "CERT_REPLAY"]
@@ -199,14 +215,14 @@ def check_arc(report, cfg, tol):
                 "unpaired witness replay")
         for i in which:
             first = [rows[certs["CERT", f"{i}_{s}"]] for s in ("inside", "outside")]
-            require(any(r["proof"]["certified"] is not True or r["proof"]["side"] != s
-                        for r, s in zip(first, ("inside", "outside"))), "unnecessary witness replay")
+            require(not all(map(good, first)), "unnecessary witness replay")
+            reset = rows[certs["CERT_REPLAY", f"{i}_inside"]]
+            require(reset["reused"] is False and reset["warm_start"] is False, "expected fresh replay scaling")
         for row in replay:
             first = rows[certs["CERT", row["tag"]]]
             require(first["point"] == row["point"], "replay moved the witness")
             index, side = row["tag"].split("_")
-            good = row["proof"]["certified"] is True and row["proof"]["side"] == side
-            require(proofs[int(index)][side]["replayed"] is good, "wrong replay selection")
+            require(proofs[int(index)][side]["replayed"] is good(row), "wrong replay selection")
     require(rows[-1]["phase"] in ("CERT", "CERT_REPLAY"), "unfinished correction")
     if cfg["seed"]:
         require(rows[0]["phase"] == "TRACE" and [rows[0]["ds"], rows[0]["de"]] == list(map(float, cfg["seed"])),
@@ -249,7 +265,8 @@ def check_arc(report, cfg, tol):
         err = abs(root["nav"]) / norm
         require(abs(root["nav"]) <= tol and err <= 0.005, "trace correction out of tolerance")
         shift = mv(matrix, [x * max(4 * err, 0.0001) for x in n])
-        require(pair["index"] == i and pair["certified"] is True, "missing boundary sign certificate")
+        require(pair["index"] == i and pair["certified"] is True and not pair.get("conflict"),
+                "missing boundary sign certificate")
         entry = dict(index=i, evaluation=j - 1, point=root["point"], navigator=root["dual_objective"],
                      gradient=root["gradient"])
         for side, sign in (("inside", -1), ("outside", 1)):
@@ -258,7 +275,7 @@ def check_arc(report, cfg, tol):
             key = "CERT_REPLAY" if witness["replayed"] else "CERT", f"{i}_{side}"
             require(key in certs, "missing sign replay")
             row = rows[certs[key]]
-            require(witness["accepted"] is True and row["precision"] == 512 and not row["cached"]
+            require(good(row) and witness["accepted"] is True and row["precision"] == 512 and not row["cached"]
                     and not row["cruise"] and nav.sign(row) == side and row["proof"] == witness["proof"]
                     and witness["nav"] == row["nav"] and witness["point"] == [row["ds"], row["de"]]
                     and witness["point"] == list(map(float, row["point"])), "mismatched boundary witness")

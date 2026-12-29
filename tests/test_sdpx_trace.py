@@ -81,6 +81,11 @@ class Trace(TempCase):
         with self.assertRaisesRegex(ValueError, "self-intersecting"):
             trace.check_loop(points, [(1., 0.)] * len(points), 1)
 
+    def test_loop_cannot_close_backwards_even_with_one_winding(self):
+        points = [(1., 0.), (.5, 1.), (-.5, 1.), (-1., 0.), (-.5, -1.), (.5, -1.), (1.1, .1)]
+        with self.assertRaisesRegex(ValueError, "closing chord"):
+            trace.check_loop(points, points, 1)
+
     def test_edge_requires_wide_mode_an_outward_step_and_open_status(self):
         cfg, report = sample([[0.50065, 1.51136], [0.50045, 1.51138]])
         cfg.update(wide=True, arc_steps=None, max_phi=3.)
@@ -193,15 +198,21 @@ class Trace(TempCase):
                           "--output", str(self.work / "reject")])
         self.assertFalse((self.work / "reject").exists())
 
-    def test_recheck_only_failed_pair_without_moving(self):
+    def replay(self):
         cfg, report = sample()
         rows = report["history"]
         rows.extend(deepcopy(rows[1:3]))
+        rows[-2]["reused"] = False
         for row in rows[-2:]:
             row["phase"] = "CERT_REPLAY"
         for side in ("inside", "outside"):
             report["certificates"][0][side]["replayed"] = True
-        report.update(evaluations=8, iterations=24, reused=7)
+        report.update(evaluations=8, iterations=24, reused=6)
+        return cfg, report
+
+    def test_recheck_only_failed_pair_without_moving(self):
+        cfg, report = self.replay()
+        rows = report["history"]
         with self.assertRaisesRegex(ValueError, "unnecessary"):
             trace.validate(report, cfg)
         rows[1]["proof"] = {"certified": False, "side": "unknown", "reason": "primal spectral margin"}
@@ -215,3 +226,40 @@ class Trace(TempCase):
         rows[-2]["point"][0] = str(Decimal.from_float(rows[-2]["ds"]))
         with self.assertRaisesRegex(ValueError, "moved"):
             trace.validate(report, cfg)
+
+    def test_rejected_solve_requires_success_at_identical_coordinates(self):
+        cfg, report = self.replay()
+        rows = report["history"]
+
+        def reject(row):
+            row["accepted"] = row["attempts"][-1]["accepted"] = False
+            for k in ("nav", "grad", "gradient", "proof"):
+                del row[k]
+
+        reject(rows[1])
+        reject(rows[7])
+        # The first outside solve survives a failed replay. The replay supplies the inside solve.
+        report["certificates"][0]["outside"]["replayed"] = False
+        _, arc = trace.validate(report, cfg)
+        self.assertEqual([arc[0][s]["evaluation"] for s in ("inside", "outside")], [6, 2])
+        rows[6]["warm_start"] = True
+        with self.assertRaisesRegex(ValueError, "fresh replay"):
+            trace.validate(report, cfg)
+        rows[6]["warm_start"] = False
+        reject(rows[6])
+        report["certificates"][0]["inside"]["replayed"] = False
+        with self.assertRaisesRegex(ValueError, "mismatched boundary"):
+            trace.validate(report, cfg)
+
+    def test_neither_a_replacement_nor_a_discarded_attempt_may_contradict_a_certified_sign(self):
+        for i in (1, 7):
+            cfg, report = self.replay()
+            rows = report["history"]
+            if i == 7:
+                rows[1]["proof"] = dict(certified=False, side="unknown")
+                report["certificates"][0]["outside"]["replayed"] = False
+            opposite = make_row(i == 1)
+            for key in ("objective", "dual_objective", "nav", "proof"):
+                rows[i][key] = opposite[key]
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "contradictory certified sign"):
+                trace.validate(report, cfg)
