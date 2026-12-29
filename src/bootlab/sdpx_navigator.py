@@ -27,6 +27,16 @@ def sign(row):
     else:
         require(proof["test"] in ("dual_gram", "bernstein_pmp") and number(proof["lower"]) > 0,
                 "invalid outside witness")
+    if "candidate_initial" in proof or "candidate_tolerances" in proof:
+        prior = proof.get("candidate_initial")
+        targets = proof.get("candidate_tolerances")
+        require(not inside and isinstance(prior, dict) and prior.get("certified") is False
+                and type(prior.get("candidate_iterations")) is int and type(proof.get("candidate_iterations")) is int
+                and 0 <= prior["candidate_iterations"] < proof["candidate_iterations"]
+                and isinstance(targets, list) and len(targets) == 3, "invalid candidate retry")
+        for value, limit in zip(targets, ("1e-20", "1e-20", "1e-28")):
+            v = number(value)
+            require(v > 0 and v - D(limit) <= D(limit) * D("1e-149"), "invalid candidate tolerance")
     if any(k in proof for k in ("candidate_iterations", "functional", "support", "trace_penalty")):
         first = proof.get("initial")
         require(type(proof.get("candidate_iterations")) is int and proof["candidate_iterations"] > 0

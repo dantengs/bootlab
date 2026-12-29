@@ -248,6 +248,14 @@ class Navigator(TempCase):
                             initial=dict(certified=False), subintervals=503, candidate_iterations=108,
                             functional=["0.25"] * 63 + ["0"] * 84)
         self.assertEqual(nav.sign(row), "outside")
+        stricter = row["proof"] | dict(candidate_initial=dict(certified=False, candidate_iterations=50),
+                                        candidate_tolerances=["1e-20", "1e-20", "1e-28"])
+        self.assertEqual(nav.sign(row | dict(proof=stricter)), "outside")
+        for change in (dict(candidate_tolerances=["1e-20", "1e-16", "1e-28"]), dict(candidate_tolerances=[]),
+                       dict(candidate_initial=None), dict(candidate_iterations=50),
+                       dict(candidate_initial=dict(certified=True, candidate_iterations=50))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                nav.sign(row | dict(proof=stricter | change))
         for change in (dict(components=62), dict(blocks=33), dict(functional=["0"] * 147),
                        dict(functional=["1"] * 147), dict(candidate_iterations=-1), dict(initial=None),
                        dict(functional=["1"] * 63), dict(support="s"), dict(initial=dict(certified=True))):
