@@ -213,6 +213,20 @@ def make_report(mode, rows):
 
 
 class Navigator(TempCase):
+    def test_relative_gap_uses_both_unshifted_objectives(self):
+        row = make_row(True)
+        row.update(objective="7.8", dual_objective="7.8000000000000005", nav=float("7.8000000000000005"),
+                   objective_offset="-0.2")
+        row["residuals"].update(gap="5e-16", gap_limit="8e-16")
+        nav.check_row(row, "1e-16", "1e-24", False)
+        for key, value in (("gap", "0"), ("gap_limit", "8.0000000000000005e-16")):
+            bad = deepcopy(row)
+            bad["residuals"][key] = value
+            with self.assertRaises(ValueError):
+                nav.check_row(bad, "1e-16", "1e-24", False)
+        with self.assertRaises(ValueError):
+            nav.check_row(row | dict(objective_offset="7.8"), "1e-16", "1e-24", False)
+
     def test_reject_bad_witness_or_residual(self):
         for change in (dict(accepted=False), dict(precision=256), dict(cruise=True), dict(cached=True),
                        dict(objective="1"), dict(tol_gap="1e-4"), dict(gradient=["NaN", "0"])):

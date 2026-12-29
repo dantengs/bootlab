@@ -46,15 +46,21 @@ def check_solve(row, gap, feas, vector, *, trace=False):
     require(attempts[-1]["accepted"] is True and attempts[-1]["status"] == "Solved" and
             attempts[-1]["residuals"] == r and row["iterations"] == sum(a["iterations"] for a in attempts),
             "solve and retry history disagree")
+    rounding = D("1e-72") if row["precision"] == 256 else D("1e-149")
     for key, tol in (("tol_gap", gap), ("tol_feas", feas)):
-        rounding = D("1e-72") if row["precision"] == 256 else D("1e-149")
         require(abs(number(row[key]) / D(tol) - 1) < rounding, "wrong solver tolerance")
     p, d, limit = number(row["objective"]), number(row["dual_objective"]), number(r["gap_limit"])
     # A trace root may have a gap straddling zero. Only the two offset solves supply signs.
     require((trace or p * d > 0) and row["nav"] == float(d), "primal and dual objectives disagree")
     require(all(0 <= number(r[k]) <= number(row["tol_feas"]) for k in ("primal", "dual")), "infeasible solve")
-    require(0 < limit <= number(row["tol_gap"]) * max(1, abs(p), abs(d)) and
-            all(0 <= number(r[k]) <= limit for k in ("gap", "complementarity")) and abs(p - d) <= limit,
+    # benchmarks/audit.rs scales the relative gap before adding the constant
+    # from eliminating the normalization coordinate. The sign uses that constant.
+    offset = number(row["objective_offset"])
+    bound = number(row["tol_gap"]) * max(1, min(abs(p - offset), abs(d - offset)))
+    error = rounding * max(1, abs(offset), abs(p), abs(d))
+    require(0 < limit and limit - bound <= rounding * bound and
+            all(0 <= number(r[k]) <= limit for k in ("gap", "complementarity")) and
+            abs(abs(p - d) - number(r["gap"])) <= error and abs(p - d) - limit <= error,
             "gap or complementarity over tolerance")
 
 
