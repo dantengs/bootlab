@@ -1,0 +1,186 @@
+#pragma once
+
+// Single-threaded per MPI rank. Only the innermost active stage accrues
+// time. The application can call solve twice to calibrate its block layout,
+// so the main solve alone calls start(), after that optional calibration.
+#include <El.hpp>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+
+namespace bootlab_stage
+{
+  enum Stage {
+    total, objectives, xy_cholesky, pairings, residuals, s_assembly,
+    s_cholesky, p_trsm, q_syrk, q_cholesky, predictor, corrector,
+    recovery, step_length, update, grid, external, other, count
+  };
+  enum class Detail {
+    preparation, forward, transpose_mv, reduce, q_solve, broadcast, normal_mv,
+    backward, schur_rhs, x_solve, remainder, count
+  };
+  constexpr int details = static_cast<int>(Detail::count);
+  constexpr int slots = count + 2*details;
+  using Clock = std::chrono::steady_clock;
+  using Times = std::array<Clock::duration, slots>;
+
+  struct State
+  {
+    bool enabled = false, active = false;
+    Stage current = other;
+    Detail detail = Detail::remainder;
+    int iterations = 0;
+    Times elapsed{}, pending{};
+    Clock::time_point begin{}, last{};
+  };
+
+  inline State &state()
+  {
+    static State s;
+    return s;
+  }
+
+  inline void start()
+  {
+    const char *v = std::getenv("BOOTLAB_STAGE_TIMING");
+    const int flag = !v || !std::strcmp(v, "0") ? 0
+                     : !std::strcmp(v, "1") ? 1 : -1;
+    // Validate once before solving. No collectives in the timed regions.
+    int flags[2] = {flag,-flag};
+    MPI_Allreduce(MPI_IN_PLACE, flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(flags[0]<0 || flags[0]!=-flags[1])
+      throw std::invalid_argument("BOOTLAB_STAGE_TIMING must be 0 or 1 on every rank");
+    state() = State{};
+    state().enabled = flag == 1;
+  }
+
+  // One clock sample at each boundary. Every interval belongs to exactly
+  // one top-level stage and, within a direction, exactly one detail.
+  inline void charge(State &s, Clock::time_point t)
+  {
+    const auto dt = t-s.last;
+    s.pending[s.current] += dt;
+    if(s.current==predictor || s.current==corrector)
+      s.pending[count + (s.current==corrector ? details : 0) + int(s.detail)] += dt;
+    s.last = t;
+  }
+
+  inline void enter(Stage next)
+  {
+    auto &s = state();
+    if(!s.active) return;
+    charge(s,Clock::now());
+    s.current = next;
+  }
+
+  struct Scope
+  {
+    Stage previous;
+    explicit Scope(Stage next) : previous(state().current) { enter(next); }
+    ~Scope() { enter(previous); }
+    Scope(const Scope &) = delete;
+    Scope &operator=(const Scope &) = delete;
+  };
+
+  // Schur solves from other contexts (e.g. grid derivatives) do not enter
+  // these counters. Nested calls restore the enclosing substage on return.
+  struct DetailScope
+  {
+    Detail previous;
+    explicit DetailScope(Detail next) : previous(state().detail) { set(next); }
+    void set(Detail next)
+    {
+      auto &s = state();
+      if(!s.active || (s.current!=predictor && s.current!=corrector)) return;
+      charge(s,Clock::now());
+      s.detail = next;
+    }
+    ~DetailScope() { set(previous); }
+    DetailScope(const DetailScope &) = delete;
+    DetailScope &operator=(const DetailScope &) = delete;
+  };
+
+  struct Iteration
+  {
+    bool completed = false;
+    Iteration()
+    {
+      auto &s = state();
+      if(!s.enabled) return;
+      s.pending = Times{};
+      s.current = other;
+      s.detail = Detail::remainder;
+      s.active = true;
+      s.begin = s.last = Clock::now();
+    }
+    ~Iteration()
+    {
+      auto &s = state();
+      if(!s.active) return;
+      s.active = false;
+      if(!completed) return; // No update on the final termination check.
+      const auto t = Clock::now();
+      charge(s,t);
+      s.pending[total] = t-s.begin;
+      for(int i=0; i<slots; ++i) s.elapsed[i] += s.pending[i];
+      ++s.iterations;
+    }
+    Iteration(const Iteration &) = delete;
+    Iteration &operator=(const Iteration &) = delete;
+  };
+
+  inline void report()
+  {
+    const auto &s = state();
+    if(!s.enabled) return;
+    const char *names[] = {
+      "total","objectives","xy_cholesky","pairings","residuals","s_assembly",
+      "s_cholesky","p_trsm","q_syrk","q_cholesky","predictor","corrector",
+      "recovery","step_length","update","grid","external","other"
+    };
+    static_assert(sizeof(names)/sizeof(names[0])==count,"stage name mismatch");
+    const char *subnames[] = {
+      "preparation","forward","transpose_mv","reduce","q_solve","broadcast",
+      "normal_mv","backward","schur_rhs","x_solve","remainder"
+    };
+    static_assert(sizeof(subnames)/sizeof(subnames[0])==details,"detail name mismatch");
+    int it[2] = {s.iterations,-s.iterations};
+    MPI_Allreduce(MPI_IN_PLACE,it,2,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if(it[0]!=-it[1]) throw std::runtime_error("stage iteration count differs by rank");
+    double local[slots], sums[slots]={};
+    for(int i=0; i<slots; ++i)
+      local[i] = std::chrono::duration<double>(s.elapsed[i]).count();
+    MPI_Reduce(local,sums,slots,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
+    if(El::mpi::Rank()!=0) return;
+    const int ranks = El::mpi::Size();
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(17) << "BOOTLAB_STAGE_TIMING {\"iterations\":"
+        << s.iterations << ",\"ranks\":" << ranks;
+    for(int pass=0; pass<2; ++pass)
+      {
+        out << (pass ? ",\"mean_s\":{" : ",\"sum_s\":{");
+        for(int i=0; i<count; ++i)
+          out << (i ? ",\"" : "\"") << names[i] << "\":" << sums[i]/(pass ? ranks : 1);
+        out << '}';
+        out << (pass ? ",\"detail_mean_s\":{" : ",\"detail_sum_s\":{");
+        for(int p=0; p<2; ++p)
+          {
+            out << (p ? ",\"corrector\":{" : "\"predictor\":{");
+            for(int j=0; j<details; ++j)
+              out << (j ? ",\"" : "\"") << subnames[j] << "\":"
+                  << sums[count+p*details+j]/(pass ? ranks : 1);
+            out << '}';
+          }
+        out << '}';
+      }
+    out << "}\n";
+    std::cerr << out.str();
+  }
+}

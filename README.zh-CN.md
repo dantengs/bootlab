@@ -8,6 +8,8 @@
 **首次运行**可用 [单 μ 示例](examples/ising/run-single-mu.toml)。它显式选择普通求解器。
 自适应双 μ、低 μ 多 β 提议与稀疏扰动需要另行安装并登记相应内核。
 
+单 μ 还可选用 [Skydive 的 SDPX 加速内核](tools/sdpx_skydive/README.zh-CN.md)，包含精确点积、带复核的步长选择和单节点 MPI 优化。已有站点和标准镜像的求解器保持原样。
+
 **运行前请检查双 μ 内核。** 新建的标量 Navigator 最小化默认分阶段搜索，先用单 μ，再进入自适应双 μ。
 在已加载 Apptainer 的环境运行 `bootlab check-dual-mu --site <站点> --optimized`。新建适用卡默认使用统一回代、矩阵积复用和逐块筛查。[档位说明](docs/zh/hybrid-mu.md)包括批量求解、原算法对照和旧版续算。缺少指定内核时会提前报错。
 在 `[skydive]` 中写 `dual_mu = false` 可沿用原单 μ 程序和默认阈值。续算读取原卡。
@@ -165,7 +167,7 @@ bootlab 怎样选择：
 
 ## 致谢
 
-bootlab 是新写的代码，不含下列项目的任何源代码。它的设计借鉴了这些项目的思路，它的执行层镜像按各自的（MIT）许可证运行它们的程序。
+BootLab 驱动借鉴了下列项目的设计，执行层镜像按各自的 MIT 许可证运行它们的程序。[可选的 Skydive 构建工具](tools/sdpx_skydive/README.zh-CN.md)包含 SDPB 补丁和改编自 SDPX.rs 的代码。
 
 - **simpleboot**，作者 Ning Su（[gitlab.com/bootstrapcollaboration/simpleboot](https://gitlab.com/bootstrapcollaboration/simpleboot)），
   做自举计算的 Mathematica 框架。bootlab 沿用了 simpleboot 的 Skydive 驱动语义与选项含义、交叉方程的 VBlock 约定（即 `bt-model/2`
@@ -201,5 +203,7 @@ bootlab 是新写的代码，不含下列项目的任何源代码。它的设计
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。Copyright (c) 2026 dantengs。
+
+可选的 [Skydive 内核](tools/sdpx_skydive/README.zh-CN.md) 改编了 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs) 的部分代码，保留 [Apache-2.0 许可](tools/sdpx_skydive/LICENSE-SDPX)和[原始声明](tools/sdpx_skydive/NOTICE-SDPX)。SDPB 补丁中的上游代码保留 [MIT 声明](tools/sdpx_skydive/LICENSE-SDPB)。
 
 执行层镜像里的程序（SDPB、scalar_blocks、Hyperion 及建在它上面的库）保留各自的 MIT 许可证和版权声明。

@@ -1,0 +1,215 @@
+diff --git a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
+index 4cad8b5e47cb87aa911208f2eb5cc8ea24291800..b851414b2dabd51a9abcbbb1e82cef3514adee72 100644
+--- a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
+@@ -2,6 +2,8 @@
+
+ #include <chrono>
+
++#include <optional>
++#include <tuple>
+ #include <vector>
+ #include <filesystem>
+ #include <boost/algorithm/string.hpp>
+@@ -258,17 +260,31 @@ void compute_grad_p_grad_mixed_Hpp_Hmixed(
+   El::BigFloat &mu, El::Matrix<El::BigFloat> &hess_pp,
+   El::Matrix<El::BigFloat> &hess_mixed, El::Matrix<El::BigFloat> &hess_Exact);
+
+-void save_load_beta_scan_best_state(
+-  Block_Vector &dx, Block_Vector &dy, Block_Diagonal_Matrix &dX,
+-  Block_Diagonal_Matrix &dY, El::BigFloat &primal_step_length,
+-  El::BigFloat &dual_step_length, El::BigFloat &beta,
+-  El::Matrix<El::BigFloat> &hess_BFGS, El::Matrix<El::BigFloat> &grad_mixed,
++// The SDP directions and the undamped external direction describe one step.
++// Bind the fields once so that saving and restoring cannot silently diverge.
++namespace
++{
++template <class... Fields> class Beta_Winner
++{
++  std::tuple<Fields &...> current;
++  std::optional<std::tuple<Fields...>> saved;
++  El::BigFloat best_score;
++
++public:
++  explicit Beta_Winner(Fields &...fields) : current(fields...) {}
+
+-  Block_Vector &dx_best, Block_Vector &dy_best, Block_Diagonal_Matrix &dX_best,
+-  Block_Diagonal_Matrix &dY_best, El::BigFloat &primal_step_length_best,
+-  El::BigFloat &dual_step_length_best, El::BigFloat &beta_best,
+-  El::Matrix<El::BigFloat> &hess_BFGS_best,
+-  El::Matrix<El::BigFloat> &grad_mixed_best);
++  void consider(const El::BigFloat &score)
++  {
++    if(!saved || score > best_score) // first candidate wins ties
++      {
++        saved.emplace(current);
++        best_score = score;
++      }
++  }
++
++  void restore() { current = saved.value(); }
++};
++}
+
+ void extrapolate_gradient_as_target_mu(
+   const El::BigFloat &primal_step_length, const El::BigFloat &dual_step_length,
+@@ -657,12 +673,6 @@ void Dynamical_Solver::dynamical_step(
+
+   // from here, the solver is on the central path. We must try to hop.
+
+-  Block_Diagonal_Matrix dX_best(X), dY_best(Y);
+-  Block_Vector dx_best(x), dy_best(y);
+-  El::BigFloat primal_step_length_best, dual_step_length_best, beta_best;
+-  El::BigFloat primal_step_length_prev, dual_step_length_prev, beta_prev;
+-  El::Matrix<El::BigFloat> hess_BFGS_best, grad_mixed_best;
+-
+   int n_external_parameters = dynamical_parameters.n_external_parameters;
+   std::vector<std::pair<Block_Vector, Block_Vector>> H_xp, Delta_xy;
+   El::Matrix<El::BigFloat> eplus(n_external_parameters, 1),
+@@ -714,10 +724,17 @@ void Dynamical_Solver::dynamical_step(
+   if(dynamical_parameters.finite_dGap_target > 0)
+     beta_scan_begin_El = beta_scan_end_El = 1;
+
++  Beta_Winner winner(beta, dx, dy, dX, dY, primal_step_length, dual_step_length,
++                     external_step, grad_p, grad_mixed, hess_BFGS, hess_BFGS_pp,
++                     hess_Exact, hess_BFGS_updateQ, lag_shifted, mulogdetX,
++                     findMinimumQ, external_step_save, hess_BFGS_lowest_mu);
++  const bool initial_update = hess_BFGS_updateQ;
++
+   // beta scan
+   for(beta = beta_scan_begin_El; beta <= beta_scan_end_El;
+       beta += beta_scan_step_El)
+     {
++      hess_BFGS_updateQ = initial_update;
+       internal_predictor_direction_dxdydXdY(
+         block_info, sdp, *this, schur_complement_cholesky, schur_off_diagonal,
+         X_cholesky, beta, mu, primal_residue_p, Q, grad_x, grad_y, internal_dx,
+@@ -818,19 +835,7 @@ void Dynamical_Solver::dynamical_step(
+                     << std::flush;
+           std::cout.precision(prec);
+         }
+-
+-      // save the best beta
+-      if(beta == beta_scan_begin_El
+-         || El::Max(primal_step_length, dual_step_length)
+-              > El::Max(primal_step_length_best, dual_step_length_best))
+-        {
+-          // save best state
+-          save_load_beta_scan_best_state(
+-            dx_best, dy_best, dX_best, dY_best, primal_step_length_best,
+-            dual_step_length_best, beta_best, hess_BFGS_best, grad_mixed_best,
+-            dx, dy, dX, dY, primal_step_length, dual_step_length, beta,
+-            hess_BFGS, grad_mixed);
+-        }
++      winner.consider(El::Max(primal_step_length, dual_step_length));
+
+       if(El::mpi::Rank() == 0)
+         {
+@@ -860,11 +865,7 @@ void Dynamical_Solver::dynamical_step(
+         break;
+     }
+
+-  // load best state
+-  save_load_beta_scan_best_state(
+-    dx, dy, dX, dY, primal_step_length, dual_step_length, beta, hess_BFGS,
+-    grad_mixed, dx_best, dy_best, dX_best, dY_best, primal_step_length_best,
+-    dual_step_length_best, beta_best, hess_BFGS_best, grad_mixed_best);
++  winner.restore();
+
+   if(El::mpi::Rank() == 0)
+     std::cout << "best scan result : best beta = " << beta << " step-len : ("
+@@ -891,6 +892,19 @@ void Dynamical_Solver::dynamical_step(
+               > dynamical_parameters.dualityGap_upper_limit))
+     {
+       // hopping step
++      if(El::mpi::Rank() == 0)
++        {
++          const auto prec = std::cout.precision(20);
++          std::cout << "beta_winner_v1=" << beta << "\n";
++          if(dynamical_parameters.find_boundary)
++            {
++              // The driver reads the last boundary marker, before damping.
++              std::cout << (findMinimumQ ? "ext-step_zero=" : "ext-step_plus=");
++              print_vector(external_step);
++              std::cout << "\n";
++            }
++          std::cout.precision(prec);
++        }
+
+       if(dynamical_parameters.external_corrector_Q)
+         {
+diff --git a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx
+index 5c9d67e56ff00260b29b82a7b4769003967db7e5..a4b0aeb849f4214e4086e803e65beff058c8f3e8 100644
+--- a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx
+@@ -771,29 +771,6 @@ void read_prev_grad_step_hess(
+     }
+ }
+
+-void save_load_beta_scan_best_state(
+-  Block_Vector &dx, Block_Vector &dy, Block_Diagonal_Matrix &dX,
+-  Block_Diagonal_Matrix &dY, El::BigFloat &primal_step_length,
+-  El::BigFloat &dual_step_length, El::BigFloat &beta,
+-  El::Matrix<El::BigFloat> &hess_BFGS, El::Matrix<El::BigFloat> &grad_mixed,
+-
+-  Block_Vector &dx_best, Block_Vector &dy_best, Block_Diagonal_Matrix &dX_best,
+-  Block_Diagonal_Matrix &dY_best, El::BigFloat &primal_step_length_best,
+-  El::BigFloat &dual_step_length_best, El::BigFloat &beta_best,
+-  El::Matrix<El::BigFloat> &hess_BFGS_best,
+-  El::Matrix<El::BigFloat> &grad_mixed_best)
+-{
+-  dX = dX_best;
+-  dY = dY_best;
+-  dx = dx_best;
+-  dy = dy_best;
+-  primal_step_length = primal_step_length_best;
+-  dual_step_length = dual_step_length_best;
+-  beta = beta_best;
+-  hess_BFGS = hess_BFGS_best;
+-  grad_mixed = grad_mixed_best;
+-}
+-
+ void extrapolate_gradient_as_target_mu(
+   const El::BigFloat &primal_step_length, const El::BigFloat &dual_step_length,
+   const El::Matrix<El::BigFloat> &grad_p,
+@@ -1336,12 +1313,9 @@ void Dynamical_Solver::strategy_hess_BFGS(
+               //if (El::mpi::Rank() == 0) std::cout << "hess_BFGS_updateQ = " << hess_BFGS_updateQ
+               //	<< " flippedQ=" << flippedQ << " update_hess_only_positive=" << update_hess_only_positive << "\n" << std::flush;
+             }
+-
+-          hess_BFGS_lowest_mu = hess_BFGS;
+-
+-          //if (El::mpi::Rank() == 0) std::cout << "hess_BFGS_lowest_mu saved : " << std::flush;
+-          //print_matrix(hess_BFGS_lowest_mu);
+         }
++      if(lowest_mu_Q)
++        hess_BFGS_lowest_mu = hess_BFGS;
+     }
+
+   //if (El::mpi::Rank() == 0) std::cout << "hess_BFGS_lowest_mu : " << std::flush;
+@@ -1425,6 +1399,7 @@ void Dynamical_Solver::strategy_findboundary_extstep(
+                                search_direction, external_step_plus,
+                                external_step_minus, lambda);
+       external_step = external_step_plus;
++      findMinimumQ = (lambda < 0);
+
+       if(El::mpi::Rank() == 0)
+         {
+@@ -1452,8 +1427,6 @@ void Dynamical_Solver::strategy_findboundary_extstep(
+           else
+             std::cout << "ext-step_plus=";
+
+-          findMinimumQ = (lambda < 0);
+-
+           print_vector(external_step_plus);
+           std::cout << "\n" << std::flush;
+         }
+@@ -1461,8 +1434,6 @@ void Dynamical_Solver::strategy_findboundary_extstep(
+       external_step_save = external_step;
+       external_step_specified_Q = true;
+     }
+-
+-  external_step_size = El::Nrm2(external_step);
+ }
+
+ void Dynamical_Solver::strategy_update_grad_BFGS(

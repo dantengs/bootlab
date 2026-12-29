@@ -1,0 +1,1362 @@
+diff --git a/src/dynamical_sdp/main.cxx b/src/dynamical_sdp/main.cxx
+index b8e13ec6bce080124fd61f7e1f7e85d898cb1d1f..a956f3dc4ad3060575f7dcef925db105261d75fc 100644
+--- a/src/dynamical_sdp/main.cxx
++++ b/src/dynamical_sdp/main.cxx
+@@ -1,3 +1,4 @@
++#include "stage_timer.hxx"
+ //=======================================================================
+ // Copyright 2014-2015 David Simmons-Duffin.
+ // Distributed under the MIT License.
+@@ -6,6 +7,7 @@
+ //=======================================================================
+
+ #include "Dynamical_Parameters.hxx"
++#include "diagnostics.hxx"
+
+ #include <El.hpp>
+
+@@ -64,6 +66,7 @@ int main(int argc, char **argv)
+   try
+     {
+       Dynamical_Parameters parameters(argc, argv);
++      bootlab_sdpx::validate();
+       if(!parameters.is_valid())
+         {
+           return 0;
+@@ -182,8 +185,11 @@ int main(int argc, char **argv)
+           //std::cout << "after copy_file \n " << std::flush;
+         }
+       El::Matrix<int32_t> block_timings_ms;
++      bootlab_stage::start();
+       Timers timers(
+         solve(block_info, parameters, env, start_time, block_timings_ms));
++      bootlab_stage::report();
++      bootlab_sdpx::report();
+       if(parameters.verbosity >= Verbosity::debug)
+         {
+           try
+diff --git a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
+index bedbc56dbce918afc4338511531022e653bfa369..fa76e36476b5cf8ed087d07a05941b7455679b1f 100644
+--- a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
+@@ -1,4 +1,5 @@
+ #include "dynamical_solve/Dynamical_Solver.hxx"
++#include "tuning.hxx"
+
+ Dynamical_Solver::Dynamical_Solver(
+   const Dynamical_Solver_Parameters &dynamical_parameters,
+@@ -21,6 +22,8 @@ Dynamical_Solver::Dynamical_Solver(
+   if(!load_checkpoint(dynamical_parameters.solver_parameters.checkpoint_in,
+                       block_info, verbosity, require_initial_checkpoint))
+     {
++      if(sdpx_tune::lift || sdpx_tune::ridge)
++        throw std::invalid_argument("a warm-start shift requires a loaded solution");
+       X.set_zero();
+       Y.set_zero();
+       for(auto &block : x.blocks)
+@@ -40,6 +43,35 @@ Dynamical_Solver::Dynamical_Solver(
+         dynamical_parameters.solver_parameters.initial_matrix_scale_dual);
+     }
+
++  else if(sdpx_tune::lift || sdpx_tune::ridge)
++    {
++      using F=El::BigFloat;
++      const int digits=sdpx_tune::lift+sdpx_tune::ridge;
++      F tau(1);
++      for(int i=0;i<digits;++i) tau/=10;
++      const F root=El::Sqrt(tau);
++      auto shift=[](El::DistMatrix<F> &a,const F &delta)
++      {
++        for(El::Int j=0;j<a.LocalWidth();++j)
++          if(a.IsLocalRow(a.GlobalCol(j)))
++            a.Matrix()(a.LocalRow(a.GlobalCol(j)),j)+=delta;
++      };
++      for(size_t b=0;b<X.blocks.size();++b)
++        {
++          auto &xp=X.blocks[b], &yp=Y.blocks[b];
++          if(!xp.Height()) continue;
++          F dx(tau),dy(tau);
++          if(sdpx_tune::lift)
++            {
++              dx/=El::MaxAbs(yp)+root;
++              dy/=El::MaxAbs(xp)+root;
++            }
++          shift(xp,dx);
++          shift(yp,dy);
++        }
++      if(!El::mpi::Rank())
++        std::cerr<<"BOOTLAB_SHIFT lift="<<sdpx_tune::lift<<" ridge="<<sdpx_tune::ridge<<"\n";
++    }
+   hess_BFGS_updateQ = false;
+   p_step = 1;
+   d_step = 1;
+diff --git a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
+index b851414b2dabd51a9abcbbb1e82cef3514adee72..e09f3d9f0ee310c9e394ee01ac30b23be9ed92e6 100644
+--- a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS.cxx
+@@ -1,3 +1,7 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
++#include "stage_timer.hxx"
++#include "pc_solve.hxx"
+ #include <unistd.h>
+
+ #include <chrono>
+@@ -493,10 +497,14 @@ void Dynamical_Solver::dynamical_step(
+   Block_Diagonal_Matrix schur_complement_cholesky(
+     block_info.schur_block_sizes(), block_info.block_indices,
+     block_info.num_points.size(), grid);
+-  Block_Matrix schur_off_diagonal(sdp.free_var_matrix);
++  Block_Matrix schur_off_diagonal;
++  if(!sdpx_tune::pcopy || (dynamical_parameters.external_corrector_Q &&
++                           external_corrector_jump_to_newSDP))
++    schur_off_diagonal=sdp.free_var_matrix;
+   El::DistMatrix<El::BigFloat> Q(sdp.dual_objective_b.Height(),
+                                  sdp.dual_objective_b.Height());
+
++  sdpx_pc::Frame pc_frame(Q,env.num_nodes()==1);
+   if(!(dynamical_parameters.external_corrector_Q
+        && external_corrector_jump_to_newSDP))
+     {
+@@ -521,7 +529,8 @@ void Dynamical_Solver::dynamical_step(
+     }
+
+   Scoped_Timer frobenius_timer(timers, "run.step.frobenius_product_symmetric");
+-  El::BigFloat dGap_current = frobenius_product_symmetric(X, Y);
++  El::BigFloat dGap_current = sdpx_res::match(X,Y) ?
++    sdpx_res::current->trace : frobenius_product_symmetric(X, Y);
+   frobenius_timer.stop();
+
+   mu = dGap_current / total_psd_rows;
+@@ -562,6 +571,8 @@ void Dynamical_Solver::dynamical_step(
+      || duality_gap == El::BigFloat(0))
+     {
+       update_sdp = false;
++      if(sdpx_res::match(X,Y) && !(beta_internal>0.9 && beta_internal<1.1))
++        sdpx_res::current->ordinary=true;
+       return internal_step(
+         dynamical_parameters, total_psd_rows, block_info, sdp, grid,
+         X_cholesky, Y_cholesky, timers, schur_complement_cholesky,
+@@ -698,6 +709,8 @@ void Dynamical_Solver::dynamical_step(
+   El::Zeros(hess_Exact, n_external_parameters, n_external_parameters);
+   El::Zeros(grad_mixed, n_external_parameters, 1);
+
++  pc_frame.close();
++  bootlab_stage::Scope stage_external(bootlab_stage::external);
+   read_prev_grad_step_hess(dynamical_parameters, prev_grad, prev_step,
+                            prev_BFGS, prev_BFGS_pp);
+
+diff --git a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx
+index a4b0aeb849f4214e4086e803e65beff058c8f3e8..a65f8a8c9055922bbc46eeab0298f6507f38d4d6 100644
+--- a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/dynamical_step_BFGS_func.cxx
+@@ -1,3 +1,8 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
++#include "stage_timer.hxx"
++#include "xsolve.hxx"
++#include "step_refine.hxx"
+ #include <vector>
+ #include <filesystem>
+ #include <fstream>
+@@ -7,6 +12,9 @@
+ #include "dynamical_solve/dynamical_solve.hxx"
+ #include "pmp_read/pmp_read.hxx"
+ #include "imports.hxx"
++El::BigFloat joint_step(const Block_Diagonal_Matrix &,const Block_Diagonal_Matrix &,
++                       const Block_Diagonal_Matrix &,const Block_Diagonal_Matrix &,
++                       const El::BigFloat &,Timers &);
+ #include "approx_objective/Approx_Objective.hxx"
+
+ //Compute dx and dy of the central sdp as the standard sdp_solver does in predictor phase.
+@@ -304,6 +312,7 @@ void read_sdp_grid(const Dynamical_Solver_Parameters &dynamical_parameters,
+                    std::vector<std::pair<Block_Vector, Block_Vector>> &H_xp,
+                    std::vector<std::pair<Block_Vector, Block_Vector>> &Delta_xy)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::grid);
+   std::chrono::steady_clock::time_point begin
+     = std::chrono::steady_clock::now();
+
+@@ -797,6 +806,7 @@ void Dynamical_Solver::compute_dXdY(
+   El::BigFloat &primal_step_length, El::BigFloat &dual_step_length,
+   El::BigFloat &step_length_reduction)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::recovery);
+   //Block_Diagonal_Matrix dX(X), dY(Y);
+   // dX = PrimalResidues + \sum_p A_p dx[p]
+   constraint_matrix_weighted_sum(block_info, sdp, dx, dX);
+@@ -809,6 +819,14 @@ void Dynamical_Solver::compute_dXdY(
+   dY.symmetrize();
+   dY *= El::BigFloat(-1);
+
++  // Once feasible the solver uses the lesser step on both sides.
++  if(bootlab_sdpx_step::refine && is_primal_and_dual_feasible &&
++     sdpx_tune::supported() && step_length_reduction>El::BigFloat(0))
++    {
++      primal_step_length=joint_step(X_cholesky,dX,Y_cholesky,dY,step_length_reduction,timers);
++      dual_step_length=primal_step_length;
++      return;
++    }
+   // Compute step-lengths that preserve positive definiteness of X, Y
+   primal_step_length = step_length(X_cholesky, dX, step_length_reduction,
+                                    "run.step.stepLength(XCholesky)", timers);
+@@ -833,6 +851,7 @@ void Dynamical_Solver::compute_dXdY(
+   Block_Vector &dx, Block_Vector &dy, Block_Diagonal_Matrix &dX,
+   Block_Diagonal_Matrix &dY, Block_Diagonal_Matrix &R)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::recovery);
+   //Block_Diagonal_Matrix dX(X), dY(Y);
+   // dX = PrimalResidues + \sum_p A_p dx[p]
+   constraint_matrix_weighted_sum(block_info, sdp, dx, dX);
+@@ -1175,11 +1194,41 @@ void Dynamical_Solver::internal_step(
+         primal_step_length, dual_step_length, step_length_reduction);
+     }
+
++  sdpx_xsolve::Frame opt_factors(X_cholesky.blocks);
+   internal_predictor_direction_dxdydXdY(
+     block_info, sdp, *this, schur_complement_cholesky, schur_off_diagonal,
+     X_cholesky, beta, mu, primal_residue_p, Q, grad_x, grad_y, dx, dy, dX, dY,
+     R);
+
++  if(sdpx_res::current && sdpx_res::current->predictor(total_psd_rows,mu))
++    {
++      auto limit_prediction=[&](){
++  // Once feasible the solver uses the lesser step on both sides.
++  if(bootlab_sdpx_step::refine && is_primal_and_dual_feasible &&
++     sdpx_tune::supported() && step_length_reduction>El::BigFloat(0))
++    {
++      primal_step_length=joint_step(X_cholesky,dX,Y_cholesky,dY,step_length_reduction,timers);
++      dual_step_length=primal_step_length;
++      return;
++    }
++  // Compute step-lengths that preserve positive definiteness of X, Y
++  primal_step_length = step_length(X_cholesky, dX, step_length_reduction,
++                                   "run.step.stepLength(XCholesky)", timers);
++
++  dual_step_length = step_length(Y_cholesky, dY, step_length_reduction,
++                                 "run.step.stepLength(YCholesky)", timers);
++
++  if(is_primal_and_dual_feasible)
++    {
++      primal_step_length = El::Min(primal_step_length, dual_step_length);
++      dual_step_length = primal_step_length;
++    }
++      };
++      limit_prediction();
++      execute_step(dx,dy,dX,dY,primal_step_length,dual_step_length);
++      return;
++    }
++
+   internal_corrector_direction(block_info, sdp, *this,
+                                schur_complement_cholesky, schur_off_diagonal,
+                                X_cholesky, beta, mu, primal_residue_p, Q,
+@@ -1198,6 +1247,7 @@ void Dynamical_Solver::execute_step(Block_Vector &dx, Block_Vector &dy,
+                                     El::BigFloat &primal_step_length,
+                                     El::BigFloat &dual_step_length)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::update);
+   for(size_t block = 0; block < x.blocks.size(); ++block)
+     {
+       El::Axpy(primal_step_length, dx.blocks[block], x.blocks[block]);
+diff --git a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/internal_search_direction.cxx b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/internal_search_direction.cxx
+index 36f324324db6677fc5776fa0c38686958034bfa1..9f0823911b994b8280b08e4187fab8b0f9740109 100644
+--- a/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/internal_search_direction.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/dynamical_navigator/internal_search_direction.cxx
+@@ -1,3 +1,6 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
++#include "stage_timer.hxx"
+ #include "sdp_solve/sdp_solve.hxx"
+ #include "dynamical_solve/dynamical_solve.hxx"
+
+@@ -45,6 +48,7 @@ void internal_predictor_direction(
+   Block_Vector &grad_y, Block_Vector &dx, Block_Vector &dy,
+   Block_Diagonal_Matrix &R)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::predictor);
+   //  Block_Diagonal_Matrix R(solver.X);
+
+   scale_multiply_add(El::BigFloat(-1), solver.X, solver.Y, El::BigFloat(0), R);
+@@ -53,10 +57,16 @@ void internal_predictor_direction(
+   Block_Diagonal_Matrix Z(solver.X);
+   multiply(solver.primal_residues, solver.Y, Z);
+   Z -= R;
+-  cholesky_solve(X_cholesky, Z);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::x_solve);
++    cholesky_solve(X_cholesky, Z);
++  }
+   Z.symmetrize();
+
+-  compute_schur_RHS(block_info, sdp, solver.dual_residues, Z, dx);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::schur_rhs);
++    compute_schur_RHS(block_info, sdp, solver.dual_residues, Z, dx);
++  }
+   dy = primal_residue_p;
+
+   grad_x = dx;
+@@ -79,18 +89,25 @@ void internal_predictor_direction_dxdydXdY(
+   Block_Diagonal_Matrix &dX, Block_Diagonal_Matrix &dY,
+   Block_Diagonal_Matrix &R)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::predictor);
+   //  Block_Diagonal_Matrix R(solver.X);
+
+-  scale_multiply_add(El::BigFloat(-1), solver.X, solver.Y, El::BigFloat(0), R);
++  sdpx_res::negative(solver.X,solver.Y,R);
+   R.add_diagonal(beta * mu);
+
+   Block_Diagonal_Matrix Z(solver.X);
+-  multiply(solver.primal_residues, solver.Y, Z);
++  sdpx_res::weighted(solver.primal_residues,solver.Y,Z);
+   Z -= R;
+-  cholesky_solve(X_cholesky, Z);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::x_solve);
++    cholesky_solve(X_cholesky, Z);
++  }
+   Z.symmetrize();
+
+-  compute_schur_RHS(block_info, sdp, solver.dual_residues, Z, dx);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::schur_rhs);
++    compute_schur_RHS(block_info, sdp, solver.dual_residues, Z, dx);
++  }
+   dy = primal_residue_p;
+
+   grad_x = dx;
+@@ -108,7 +125,10 @@ void internal_predictor_direction_dxdydXdY(
+   // dY = Symmetrize(X^{-1} (R - dX Y))
+   multiply(dX, solver.Y, dY);
+   dY -= R;
+-  cholesky_solve(X_cholesky, dY);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::x_solve);
++    cholesky_solve(X_cholesky, dY);
++  }
+   dY.symmetrize();
+   dY *= El::BigFloat(-1);
+ }
+@@ -124,20 +144,27 @@ void internal_corrector_direction(
+   Block_Diagonal_Matrix &dX, Block_Diagonal_Matrix &dY,
+   Block_Diagonal_Matrix &R)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::corrector);
+   //  Block_Diagonal_Matrix R(solver.X);
+
+-  scale_multiply_add(El::BigFloat(-1), solver.X, solver.Y, El::BigFloat(0), R);
++  sdpx_res::negative(solver.X,solver.Y,R);
+   scale_multiply_add(El::BigFloat(-1), dX, dY, El::BigFloat(1), R);
+
+   R.add_diagonal(beta * mu);
+
+   Block_Diagonal_Matrix Z(solver.X);
+-  multiply(solver.primal_residues, solver.Y, Z);
++  sdpx_res::weighted(solver.primal_residues,solver.Y,Z);
+   Z -= R;
+-  cholesky_solve(X_cholesky, Z);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::x_solve);
++    cholesky_solve(X_cholesky, Z);
++  }
+   Z.symmetrize();
+
+-  compute_schur_RHS(block_info, sdp, solver.dual_residues, Z, dx);
++  {
++    bootlab_stage::DetailScope detail_scope(bootlab_stage::Detail::schur_rhs);
++    compute_schur_RHS(block_info, sdp, solver.dual_residues, Z, dx);
++  }
+   dy = primal_residue_p;
+
+   grad_x = dx;
+diff --git a/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx b/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx
+index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad4f271bbf 100644
+--- a/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx
++++ b/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx
+@@ -1,3 +1,7 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
++#include "stage_timer.hxx"
++#include "basis_cache.hxx"
+ #include "dynamical_solve/Dynamical_Solver.hxx"
+ #include "sdp_solve/sdp_solve.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+@@ -176,11 +180,16 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+         }
+     }
+
++  bool change_precision=false;
+   size_t iteration = 1;
+   bool find_zeros = false;
+   El::BigFloat mu;
++  sdpx_b::Storage opt_b(sdp.free_var_matrix.blocks);
++  sdpx_basis::Cache opt_bases(sdp.bilinear_bases);
+   for(;; ++iteration)
+     {
++      sdpx_tune::iteration=int(iteration);
++      bootlab_stage::Iteration measured_iteration;
+       Scoped_Timer iteration_timer(timers,
+                                    "iter_" + std::to_string(iteration));
+       if(verbosity >= Verbosity::trace && El::mpi::Rank() == 0)
+@@ -222,9 +231,11 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+             parameter_properties);
+           last_checkpoint_time = std::chrono::high_resolution_clock::now();
+         }
++      bootlab_stage::enter(bootlab_stage::objectives);
+       compute_objectives(sdp, x, y, primal_objective, dual_objective,
+                          duality_gap, timers);
+
++      bootlab_stage::enter(bootlab_stage::xy_cholesky);
+       {
+         Scoped_Timer cholesky_decomposition_timer(timers,
+                                                   "choleskyDecomposition");
+@@ -232,22 +243,38 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+         cholesky_decomposition(Y, Y_cholesky, block_info, "Y");
+       }
+
++      bootlab_stage::enter(bootlab_stage::pairings);
+       compute_bilinear_pairings(block_info, X_cholesky, Y, sdp.bases_blocks,
+                                 A_X_inv, A_Y, timers);
+
++      bootlab_stage::enter(bootlab_stage::residuals);
++      sdpx_res::Frame opt_frame(X,Y);
++      sdpx_tune::Timer opt_clock(sdpx_tune::dual);
+       compute_dual_residues_and_error(block_info, sdp, y, A_Y, dual_residues,
+                                       dual_error, timers);
++      opt_clock.next(sdpx_tune::matrix);
+       compute_primal_residues_and_error_P_Ax_X(
+         block_info, sdp, x, X, primal_residues, primal_error_P, timers);
+
+       // use y to set the sizes of primal_residue_p.  The data is
+       // overwritten in compute_primal_residues_and_error_p.
++      opt_clock.next(sdpx_tune::vector);
+       Block_Vector primal_residue_p(y);
+       compute_primal_residues_and_error_p_b_Bx(
+         block_info, sdp, x, primal_residue_p, primal_error_p);
+
+-      compute_R_error(total_psd_rows, X, Y, R_error, timers);
++      opt_clock.next(sdpx_tune::center);
++      if(sdpx_res::current)
++        opt_frame.finish(total_psd_rows,dual_error,primal_error_P,R_error);
++      else compute_R_error(total_psd_rows, X, Y, R_error, timers);
++      opt_clock.next(sdpx_tune::stages);
+
++      bootlab_stage::enter(bootlab_stage::other);
++      if(change_precision)
++        {
++          terminate_reason=Dynamical_Solver_Terminate_Reason::PrecisionTransition;
++          break;
++        }
+       bool terminate_now, is_primal_and_dual_feasible;
+       compute_feasible_and_termination(
+         dynamical_parameters.solver_parameters, primal_error(), dual_error,
+@@ -313,6 +340,18 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+           iteration_timer.start_time(), Q_cond_number, max_block_cond_number,
+           max_block_cond_number_name, verbosity);
+
++      measured_iteration.completed = true;
++      if(sdpx_tune::guard && El::gmp::Precision()<512 && !update_sdp)
++        {
++          int request=0;
++          if(!El::mpi::Rank())
++            {
++              const auto floor=El::BigFloat(1) << (El::gmp::Precision()-sdpx_tune::guard);
++              request=El::Max(Q_cond_number,max_block_cond_number)>=floor;
++            }
++          El::mpi::Broadcast(request,0,El::mpi::COMM_WORLD);
++          change_precision=request!=0;
++        }
+       if(update_sdp)
+         {
+           terminate_reason = Dynamical_Solver_Terminate_Reason::UpdateSDPs;
+diff --git a/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx b/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx
+index 1577a7b6495a0f6d5e4e0853af95c631e8d714ea..81679cd750c2496e15e1cd3e29cdc537f6398ae6 100644
+--- a/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx
++++ b/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx
+@@ -19,6 +19,7 @@ enum class Dynamical_Solver_Terminate_Reason
+   DualStepTooSmall,
+   UpdateSDPs,
+   SIGTERM_Received,
++  PrecisionTransition,
+ };
+
+ std::ostream &
+diff --git a/src/dynamical_solve/Dynamical_Solver_Terminate_Reason/ostream.cxx b/src/dynamical_solve/Dynamical_Solver_Terminate_Reason/ostream.cxx
+index c7cdc4b17123b49d404cdb03a7a363ef867bdcce..9e592a0ddbb3eadc45a7f6a58c79f3214bc47b10 100644
+--- a/src/dynamical_solve/Dynamical_Solver_Terminate_Reason/ostream.cxx
++++ b/src/dynamical_solve/Dynamical_Solver_Terminate_Reason/ostream.cxx
+@@ -39,6 +39,9 @@ operator<<(std::ostream &os, const Dynamical_Solver_Terminate_Reason &r)
+     case Dynamical_Solver_Terminate_Reason::UpdateSDPs:
+       os << "met criteria to update sdp input files";
+       break;
++    case Dynamical_Solver_Terminate_Reason::PrecisionTransition:
++      os << "precision transition requested";
++      break;
+     case Dynamical_Solver_Terminate_Reason::SIGTERM_Received:
+       os << "SIGTERM signal received";
+       break;
+diff --git a/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx b/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx
+index 36b85dfe8212becf3ea1c1744343ae7389a823c2..7f8e995660649d2e9c92d28c94e61143f47030ec 100644
+--- a/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx
++++ b/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx
+@@ -27,6 +27,8 @@ public:
+       Verbosity _verbosity)> &create_job_schedule
+     = create_blas_job_schedule);
+
++  auto &input_scratch() { return *input_grouped_block_residues_window_A; }
++
+   // Calculate Q := P^T P
+   //
+   // P and Q are distributed among shared memory communicator, context.shared_memory_comm
+diff --git a/src/sdp_solve/SDP_Solver/run/bigint_syrk/Matrix_Normalizer.cxx b/src/sdp_solve/SDP_Solver/run/bigint_syrk/Matrix_Normalizer.cxx
+index e91fe4161daa8a8f49c523b16d478efe4a37141d..9b0b4eff72d4b5b72bb0ec336d96e0f8946d1469 100644
+--- a/src/sdp_solve/SDP_Solver/run/bigint_syrk/Matrix_Normalizer.cxx
++++ b/src/sdp_solve/SDP_Solver/run/bigint_syrk/Matrix_Normalizer.cxx
+@@ -1,4 +1,5 @@
+ #include "Matrix_Normalizer.hxx"
++#include "tuning.hxx"
+
+ #include "sdpb_util/assert.hxx"
+
+@@ -79,6 +80,21 @@ namespace
+       El::Output("local_norms_squared.size() != matrix.Width(): ",
+                  local_norms_squared.size(), " ", matrix.Width());
+     ASSERT_EQUAL(local_norms_squared.size(), matrix.Width());
++    if(sdpx_tune::qnorm)
++      {
++        El::BigFloat tmp;
++        for(int jLoc=0;jLoc<local_width(matrix);++jLoc)
++          {
++            auto sum=local_norms_squared.at(global_col(matrix,jLoc)).gmp_float.get_mpf_t();
++            for(int iLoc=0;iLoc<local_height(matrix);++iLoc)
++              {
++                auto v=get_local_cref(matrix,iLoc,jLoc).gmp_float.get_mpf_t();
++                mpf_mul(tmp.gmp_float.get_mpf_t(),v,v);
++                mpf_add(sum,sum,tmp.gmp_float.get_mpf_t());
++              }
++          }
++        return;
++      }
+     for(int iLoc = 0; iLoc < local_height(matrix); ++iLoc)
+       for(int jLoc = 0; jLoc < local_width(matrix); ++jLoc)
+         {
+diff --git a/src/sdp_solve/SDP_Solver/run/cholesky_decomposition.cxx b/src/sdp_solve/SDP_Solver/run/cholesky_decomposition.cxx
+index d2270ab7471a8577a141d682ceb50fb7bc88f575..76efaaa7349a8fec9ae2a70c90e11bb462a56d2f 100644
+--- a/src/sdp_solve/SDP_Solver/run/cholesky_decomposition.cxx
++++ b/src/sdp_solve/SDP_Solver/run/cholesky_decomposition.cxx
+@@ -1,5 +1,6 @@
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
+ #include "sdp_solve/Block_Info.hxx"
++#include "s_factor.hxx"
+
+ // Compute L (lower triangular) such that A = L L^T
+ void cholesky_decomposition(const Block_Diagonal_Matrix &A,
+@@ -13,14 +14,23 @@ void cholesky_decomposition(const Block_Diagonal_Matrix &A,
+       L.blocks[b] = A.blocks[b];
+       try
+         {
+-          Cholesky(El::UpperOrLowerNS::LOWER, L.blocks[b]);
++          if(!sdpx_s::factor(L.blocks[b],nullptr,true))
++            Cholesky(El::UpperOrLowerNS::LOWER, L.blocks[b]);
++          else if(sdpx_tune::verify)
++            {
++              sdpx_dot::D ref(A.blocks[b]);
++              El::Cholesky(El::LOWER,ref);
++              sdpx_s::check(L.blocks[b],ref,true);
++            }
+         }
+       catch(std::exception &e)
+         {
+           RUNTIME_ERROR("Error when computing Cholesky decomposition of "
+                         "Block_Diagonal_Matrix ",
+                         name,
+-                        ", block index = ", block_info.block_indices.at(b),
++                        ", constraint index = ", block_info.block_indices.at(
++                          A.blocks.size()==2*block_info.block_indices.size() ? b/2 : b),
++                        ", local cone = ", b,
+                         ": ", e.what());
+         }
+     }
+diff --git a/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_A_Y.cxx b/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_A_Y.cxx
+index 05554d9ff5b8f9b41cbcfc2c98c0488e1e475f9e..bf6637a58ac9ca728a68b498df089f256627e11e 100644
+--- a/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_A_Y.cxx
++++ b/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_A_Y.cxx
+@@ -1,3 +1,4 @@
++#include "exact_dot.hxx"
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
+ #include "sdp_solve/Block_Info.hxx"
+
+@@ -29,10 +30,10 @@ void compute_A_Y(
+
+       El::DistMatrix<El::BigFloat> Y_Q(block),
+         A_Y_matrix_temp(block.Width(), block.Width(), block.Grid());
+-      Gemm(El::Orientation::NORMAL, El::Orientation::NORMAL, El::BigFloat(1),
++      sdpx_dot::gemm(El::Orientation::NORMAL, El::Orientation::NORMAL, El::BigFloat(1),
+            Y_block, block, El::BigFloat(0), Y_Q);
+
+-      Gemm(El::Orientation::TRANSPOSE, El::Orientation::NORMAL,
++      sdpx_dot::gemm(El::Orientation::TRANSPOSE, El::Orientation::NORMAL,
+            El::BigFloat(1), block, Y_Q, El::BigFloat(0), A_Y_matrix_temp);
+
+       const size_t block_size(
+diff --git a/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_bilinear_pairings.cxx b/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_bilinear_pairings.cxx
+index 84ea2b9fa7c486ddb380ab9613c5016e4fb059bd..e50f838e16d9079d71527219dd504d80a9c5a400 100644
+--- a/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_bilinear_pairings.cxx
++++ b/src/sdp_solve/SDP_Solver/run/compute_bilinear_pairings/compute_bilinear_pairings.cxx
+@@ -1,4 +1,5 @@
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
++#include "pairings.hxx"
+ #include "sdp_solve/Block_Info.hxx"
+ #include "sdpb_util/Timers/Timers.hxx"
+
+@@ -25,6 +26,8 @@ void compute_bilinear_pairings(
+   Timers &timers)
+ {
+   Scoped_Timer congruence_timer(timers, "bilinear_pairings");
++  if(sdpx_pair::run(block_info, X_cholesky, Y, bases_blocks, A_X_inv, A_Y))
++    return;
+   compute_A_X_inv(block_info, X_cholesky, bases_blocks, A_X_inv);
+
+   compute_A_Y(block_info, Y, bases_blocks, A_Y);
+diff --git a/src/sdp_solve/SDP_Solver/run/compute_dual_residues_and_error.cxx b/src/sdp_solve/SDP_Solver/run/compute_dual_residues_and_error.cxx
+index d269f0b3f2cfb87b896c129e34df7ec4d3e9e6d4..bbbe482ff70d678745f9d926aab545a316a7f904 100644
+--- a/src/sdp_solve/SDP_Solver/run/compute_dual_residues_and_error.cxx
++++ b/src/sdp_solve/SDP_Solver/run/compute_dual_residues_and_error.cxx
+@@ -1,3 +1,5 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+
+ // dual_residues[p] = c[p] - A[p,a,b] Y[a,b] - B[p,a] y[a]
+@@ -46,14 +48,17 @@ void compute_dual_residues_and_error(
+         }
+       // dualResidues -= B * y
+       // TODO: Shouldn't this be Gemv since y is a vector?
+-      El::Gemm(El::Orientation::NORMAL, El::Orientation::NORMAL,
+-               El::BigFloat(-1), *free_var_matrix_block, *y_block,
+-               El::BigFloat(1), *dual_residues_block);
++      sdpx_b::multiply(*free_var_matrix_block,*y_block,*dual_residues_block,false);
+       // dualResidues += c
+       El::Axpy(El::BigFloat(1), *primal_objective_c_block,
+                *dual_residues_block);
+
+-      local_max = El::Max(local_max, El::MaxAbs(*dual_residues_block));
++      if(sdpx_res::defer())
++        {
++          if(dual_residues_block->LocalWidth() && dual_residues_block->LocalHeight())
++            local_max=El::Max(local_max,El::MaxAbs(dual_residues_block->LockedMatrix()));
++        }
++      else local_max=El::Max(local_max,El::MaxAbs(*dual_residues_block));
+
+       ++primal_objective_c_block;
+       ++y_block;
+@@ -62,5 +67,5 @@ void compute_dual_residues_and_error(
+       ++Q_index;
+     }
+   dual_error
+-    = El::mpi::AllReduce(local_max, El::mpi::MAX, El::mpi::COMM_WORLD);
++    = sdpx_res::defer() ? local_max : El::mpi::AllReduce(local_max, El::mpi::MAX, El::mpi::COMM_WORLD);
+ }
+diff --git a/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_P_Ax_X.cxx b/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_P_Ax_X.cxx
+index f12d27ece7cd947320f111fe011ee84cee02c48f..e3ff29da059468b3cdc03571e41a4102c791896c 100644
+--- a/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_P_Ax_X.cxx
++++ b/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_P_Ax_X.cxx
+@@ -1,3 +1,5 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
+ #include "constraint_matrix_weighted_sum.hxx"
+
+ // PrimalResidues = \sum_p A_p x[p] - X
+@@ -10,5 +12,5 @@ void compute_primal_residues_and_error_P_Ax_X(
+   Scoped_Timer primal_residues_timer(timers, "computePrimalResidues");
+   constraint_matrix_weighted_sum(block_info, sdp, x, primal_residues);
+   primal_residues -= X;
+-  primal_error = primal_residues.max_abs();
++  primal_error = sdpx_res::defer() ? sdpx_res::local_abs(primal_residues) : primal_residues.max_abs();
+ }
+diff --git a/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_p_b_Bx.cxx b/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_p_b_Bx.cxx
+index 5dfb6e2a68ff777022e0836f560b2246e8f43505..492b46dc4168e6fc79887ddeded3c452db7cd66a 100644
+--- a/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_p_b_Bx.cxx
++++ b/src/sdp_solve/SDP_Solver/run/compute_primal_residues_and_error_p_b_Bx.cxx
+@@ -1,3 +1,5 @@
++#include "residual.hxx"
++#include "b_cache.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+
+ // Compute the residue
+@@ -22,7 +24,9 @@ void compute_primal_residues_and_error_p_b_Bx(const Block_Info &block_info,
+
+   for(auto &block_index : block_info.block_indices)
+     {
+-      El::Gemv(El::OrientationNS::TRANSPOSE, El::BigFloat(-1),
++      if(sdpx_tune::btx)
++        sdpx_b::multiply(*free_var_matrix_block,*x_block,*primal_residue_p_block,true);
++      else El::Gemv(El::OrientationNS::TRANSPOSE, El::BigFloat(-1),
+                *free_var_matrix_block, *x_block, El::BigFloat(0),
+                *primal_residue_p_block);
+
+@@ -53,6 +57,15 @@ void compute_primal_residues_and_error_p_b_Bx(const Block_Info &block_info,
+       ++primal_residue_p_block;
+     }
+
++  sdpx_tune::Timer opt_reduce(sdpx_tune::reduce);
++  if(sdpx_tune::sum && primal_residue_local.Width()==1)
++    {
++      El::mpi::AllReduce(primal_residue_local.Buffer(),primal_residue_local.Height(),
++                         El::mpi::SUM,El::mpi::COMM_WORLD);
++      primal_error=El::MaxAbs(primal_residue_local);
++      ++sdpx_tune::hits[sdpx_tune::summed];
++      return;
++    }
+   // Send out updates for the primal residue
+   El::DistMatrix<El::BigFloat> primal_residue_dist;
+   Zeros(primal_residue_dist, primal_residue_local.Height(),
+diff --git a/src/sdp_solve/SDP_Solver/run/constraint_matrix_weighted_sum.cxx b/src/sdp_solve/SDP_Solver/run/constraint_matrix_weighted_sum.cxx
+index d1484792ddbfed73a5bdfb76546d7e128c9f6851..57d714690522bb843ef9e3c742b9dba2e71954d3 100644
+--- a/src/sdp_solve/SDP_Solver/run/constraint_matrix_weighted_sum.cxx
++++ b/src/sdp_solve/SDP_Solver/run/constraint_matrix_weighted_sum.cxx
+@@ -1,3 +1,5 @@
++#include "exact_dot.hxx"
++#include "basis_cache.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+
+ // result = \sum_p a[p] A_p,
+@@ -22,9 +24,18 @@ void constraint_matrix_weighted_sum(const Block_Info &block_info,
+   for(auto &block_index : block_info.block_indices)
+     {
+       const size_t block_size(block_info.num_points[block_index]);
++      const bool custom=sdpx_basis::weighted(*a_block,&*bilinear_bases_block,
++         &*result_block,block_size,block_info.dimensions[block_index]);
++      if(custom && !sdpx_tune::verify)
++        {
++          result_block+=2; bilinear_bases_block+=2; ++a_block;
++          continue;
++        }
+       for(size_t parity = 0; parity < 2; ++parity)
+         {
+           // TODO: Remove this because it gets zero'd out in Gemm?
++          std::unique_ptr<sdpx_dot::D> saved;
++          if(custom) saved=std::make_unique<sdpx_dot::D>(*result_block);
+           El::Zero(*result_block);
+           for(size_t column_block = 0;
+               column_block < block_info.dimensions[block_index];
+@@ -49,7 +60,7 @@ void constraint_matrix_weighted_sum(const Block_Info &block_info,
+                 El::DistMatrix<El::BigFloat> result_sub_block(
+                   El::View(*result_block, row_offset, column_offset,
+                            result_block_size, result_block_size));
+-                El::Gemm(El::Orientation::NORMAL, El::Orientation::TRANSPOSE,
++                sdpx_dot::gemm(El::Orientation::NORMAL, El::Orientation::TRANSPOSE,
+                          El::BigFloat(column_block == row_block ? 1 : 0.5),
+                          *bilinear_bases_block, scaled_bases, El::BigFloat(0),
+                          result_sub_block);
+@@ -58,6 +69,11 @@ void constraint_matrix_weighted_sum(const Block_Info &block_info,
+             {
+               El::MakeSymmetric(El::UpperOrLowerNS::UPPER, *result_block);
+             }
++          if(custom)
++            {
++              sdpx_basis::check(*saved,*result_block);
++              *result_block=*saved;
++            }
+           ++result_block;
+           ++bilinear_bases_block;
+         }
+diff --git a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/cholesky_solve.cxx b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/cholesky_solve.cxx
+index 3657bfd89a842329d33af53aa48a1fa57def5516..6fc89e7d6ffb0ea676106fef53f578d3eb4dab36 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/cholesky_solve.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/cholesky_solve.cxx
+@@ -1,4 +1,5 @@
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
++#include "xsolve.hxx"
+
+ // X := ACholesky^{-T} ACholesky^{-1} X = A^{-1} X
+ void cholesky_solve(const Block_Diagonal_Matrix &ACholesky,
+@@ -6,6 +7,8 @@ void cholesky_solve(const Block_Diagonal_Matrix &ACholesky,
+ {
+   for(size_t b = 0; b < X.blocks.size(); b++)
+     {
++      if(sdpx_xsolve::enabled && sdpx_xsolve::try_solve(ACholesky.blocks[b],X.blocks[b]))
++        continue;
+       El::cholesky::SolveAfter(El::UpperOrLowerNS::LOWER,
+                                El::OrientationNS::NORMAL, ACholesky.blocks[b],
+                                X.blocks[b]);
+diff --git a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/compute_schur_RHS.cxx b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/compute_schur_RHS.cxx
+index d89d3432f241786533616d68f165db1aa64db318..26f30aa56d6a47ccab9a269e96aa41f3db316bde 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/compute_schur_RHS.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/compute_schur_RHS.cxx
+@@ -1,3 +1,5 @@
++#include "exact_dot.hxx"
++#include "basis_cache.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+
+ // Compute the vector r_x on the right-hand side of the Schur
+@@ -36,6 +38,22 @@ void compute_schur_RHS(const Block_Info &block_info, const SDP &sdp,
+       *dx_block *= -1;
+       const size_t dx_block_size(block_info.num_points[block_index]);
+
++      const bool custom=sdpx_basis::projected(&*Z_block,&*bilinear_bases_block,
++         *dx_block,dx_block_size,block_info.dimensions[block_index]);
++      std::unique_ptr<sdpx_dot::D> saved;
++      if(custom)
++        {
++          if(!sdpx_tune::verify)
++            {
++              Z_block+=2; bilinear_bases_block+=2;
++              ++dual_residues_block; ++dx_block;
++              continue;
++            }
++          saved=std::make_unique<sdpx_dot::D>(*dx_block);
++          *dx_block=*dual_residues_block;
++          *dx_block*=-1;
++        }
++
+       // dx[p] -= Tr(A_p Z)
+       // Not sure whether it is better to first loop over blocks in
+       // the result or over sub-blocks in Z
+@@ -43,7 +61,8 @@ void compute_schur_RHS(const Block_Info &block_info, const SDP &sdp,
+         {
+           const size_t Z_block_size(bilinear_bases_block->Height());
+           El::DistMatrix<El::BigFloat> ones(Z_block->Grid());
+-          El::Ones(ones, Z_block_size, 1);
++          const bool direct=sdpx_tune::rhs && Z_block->Grid().Size()==1;
++          if(!direct) El::Ones(ones, Z_block_size, 1);
+
+           for(size_t column_block = 0;
+               column_block < block_info.dimensions[block_index];
+@@ -58,14 +77,13 @@ void compute_schur_RHS(const Block_Info &block_info, const SDP &sdp,
+                                  Z_block_size, Z_block_size)),
+                   Z_times_q(Z_block_size, dx_block_size, Z_block->Grid());
+                 El::Zero(Z_times_q);
+-                El::DistMatrix<El::BigFloat> q_Z_q(Z_times_q);
+-                El::Zero(q_Z_q);
+
+-                El::Gemm(El::Orientation::NORMAL, El::Orientation::NORMAL,
++
++                sdpx_dot::gemm(El::Orientation::NORMAL, El::Orientation::NORMAL,
+                          El::BigFloat(1), Z_sub_block, *bilinear_bases_block,
+                          El::BigFloat(0), Z_times_q);
+
+-                El::Hadamard(Z_times_q, *bilinear_bases_block, q_Z_q);
++
+
+                 const size_t dx_row_offset(
+                   ((column_block * (column_block + 1)) / 2 + row_block)
+@@ -73,6 +91,25 @@ void compute_schur_RHS(const Block_Info &block_info, const SDP &sdp,
+                 El::DistMatrix<El::BigFloat> dx_sub_block(
+                   El::View(*dx_block, dx_row_offset, 0, dx_block_size, 1));
+
++                if(direct)
++                  {
++                    El::BigFloat tmp;
++                    for(size_t i=0;i<dx_block_size;++i)
++                      {
++                        auto dest=dx_sub_block.Matrix()(i,0).gmp_float.get_mpf_t();
++                        for(size_t r=0;r<Z_block_size;++r)
++                          {
++                            mpf_mul(tmp.gmp_float.get_mpf_t(),Z_times_q.LockedMatrix()(r,i).gmp_float.get_mpf_t(),
++                                    bilinear_bases_block->LockedMatrix()(r,i).gmp_float.get_mpf_t());
++                            mpf_sub(dest,dest,tmp.gmp_float.get_mpf_t());
++                          }
++                      }
++                    sdpx_tune::hits[sdpx_tune::rhs_dots]+=dx_block_size;
++                    continue;
++                  }
++                El::DistMatrix<El::BigFloat> q_Z_q(Z_times_q);
++                El::Zero(q_Z_q);
++                El::Hadamard(Z_times_q, *bilinear_bases_block, q_Z_q);
+                 El::Gemv(El::Orientation::TRANSPOSE, El::BigFloat(-1), q_Z_q,
+                          ones, El::BigFloat(1), dx_sub_block);
+               }
+@@ -80,6 +117,11 @@ void compute_schur_RHS(const Block_Info &block_info, const SDP &sdp,
+           ++bilinear_bases_block;
+         }
+
++      if(custom)
++        {
++          sdpx_basis::check(*saved,*dx_block);
++          *dx_block=*saved;
++        }
+       ++dual_residues_block;
+       ++dx_block;
+     }
+diff --git a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/scale_multiply_add.cxx b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/scale_multiply_add.cxx
+index 21f47941a67139eb257b9dbf94e1b4fba57d982a..bc32247a80e1ec912b4a3ba490ec678c117b63e6 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/scale_multiply_add.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/scale_multiply_add.cxx
+@@ -1,3 +1,4 @@
++#include "exact_dot.hxx"
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
+
+ // C := alpha*A*B + beta*C
+@@ -8,7 +9,7 @@ void scale_multiply_add(const El::BigFloat &alpha,
+ {
+   for(size_t block = 0; block < A.blocks.size(); ++block)
+     {
+-      El::Gemm(El::OrientationNS::NORMAL, El::OrientationNS::NORMAL, alpha,
++      sdpx_dot::gemm(El::OrientationNS::NORMAL, El::OrientationNS::NORMAL, alpha,
+                A.blocks[block], B.blocks[block], beta, C.blocks[block]);
+     }
+ }
+diff --git a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/solve_schur_complement_equation.cxx b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/solve_schur_complement_equation.cxx
+index 86ce61c67fabf98ed7aebd999fc8cb9370420079..5f93ca2f2500db73a501d0e7cc5f6c1a9b587e10 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/solve_schur_complement_equation.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/compute_search_direction/solve_schur_complement_equation.cxx
+@@ -1,3 +1,5 @@
++#include "stage_timer.hxx"
++#include "pc_solve.hxx"
+ #include "lower_triangular_solve.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+ #include "sdp_solve/lower_triangular_transpose_solve.hxx"
+@@ -13,14 +15,16 @@
+ // The equation is solved using the block-decomposition described in
+ // the manual.
+ //
+-void solve_schur_complement_equation(
++static void native_schur_solve(
+   const Block_Diagonal_Matrix &schur_complement_cholesky,
+   const Block_Matrix &schur_off_diagonal,
+   const El::DistMatrix<El::BigFloat> &Q, Block_Vector &dx, Block_Vector &dy)
+ {
+   // dx = schur_complement^{-1}.dx
++  bootlab_stage::DetailScope old_stage(bootlab_stage::Detail::forward);
+   lower_triangular_solve(schur_complement_cholesky, dx);
+
++  old_stage.set(bootlab_stage::Detail::reduce);
+   El::DistMatrix<El::BigFloat> dy_dist;
+   Zeros(dy_dist, Q.Height(), 1);
+   {
+@@ -29,10 +33,12 @@ void solve_schur_complement_equation(
+
+     for(size_t block = 0; block < schur_off_diagonal.blocks.size(); ++block)
+       {
++        old_stage.set(bootlab_stage::Detail::transpose_mv);
+         Gemv(El::OrientationNS::TRANSPOSE, El::BigFloat(-1),
+              schur_off_diagonal.blocks[block], dx.blocks[block],
+              El::BigFloat(1), dy.blocks[block]);
+
++        old_stage.set(bootlab_stage::Detail::reduce);
+         // Locally sum contributions to dy
+         for(int64_t row = 0; row < dy.blocks[block].LocalHeight(); ++row)
+           {
+@@ -60,20 +66,34 @@ void solve_schur_complement_equation(
+   }
+   dy_dist.ProcessQueues();
+
++  old_stage.set(bootlab_stage::Detail::q_solve);
+   // dy_dist = Q^{-1}.dy_dist
+   El::cholesky::SolveAfter(El::UpperOrLowerNS::UPPER,
+                            El::OrientationNS::NORMAL, Q, dy_dist);
++  old_stage.set(bootlab_stage::Detail::broadcast);
+   El::DistMatrix<El::BigFloat, El::STAR, El::STAR> dy_local(dy_dist);
+
+   // dx += schur_off_diagonal.dy
+   for(size_t block = 0; block < schur_off_diagonal.blocks.size(); ++block)
+     {
++      old_stage.set(bootlab_stage::Detail::broadcast);
+       copy_matrix(dy_local, dy.blocks[block]);
++      old_stage.set(bootlab_stage::Detail::normal_mv);
+       Gemv(El::OrientationNS::NORMAL, El::BigFloat(1),
+            schur_off_diagonal.blocks[block], dy.blocks[block], El::BigFloat(1),
+            dx.blocks[block]);
+     }
+
++  old_stage.set(bootlab_stage::Detail::backward);
+   // dx = schur_complement^{-T}.dx
+   lower_triangular_transpose_solve(schur_complement_cholesky, dx);
++  old_stage.set(bootlab_stage::Detail::remainder);
++}
++
++void solve_schur_complement_equation(
++  const Block_Diagonal_Matrix &L, const Block_Matrix &P,
++  const El::DistMatrix<El::BigFloat> &Q, Block_Vector &dx, Block_Vector &dy)
++{
++  if(!sdpx_pc::dispatch(L,P,Q,dx,dy,native_schur_solve))
++    native_schur_solve(L,P,Q,dx,dy);
+ }
+diff --git a/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_Q.cxx b/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_Q.cxx
+index ad2e3e516ea912991b99e72f44f06a5e12a62ccc..34991bc4e1f47addba8d692e6c9f27ac5afc2171 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_Q.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_Q.cxx
+@@ -1,3 +1,6 @@
++#include "stage_timer.hxx"
++#include "diagnostics.hxx"
++#include "s_factor.hxx"
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
+ #include "sdp_solve/SDP.hxx"
+ #include "sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx"
+@@ -20,16 +23,28 @@ void initialize_schur_off_diagonal(
+   for(size_t block = 0; block < num_blocks_local; ++block)
+     {
+       const auto global_block_index = block_info.block_indices.at(block);
++      std::unique_ptr<sdpx_s::Replica> retained;
++      sdpx_tune::Sample opt_cost(global_block_index);
++      if(sdpx_tune::profile && global_block_index<sdpx_tune::limit)
++        sdpx_tune::occupancy[global_block_index]=1;
+       auto block_index_string = std::to_string(global_block_index);
+       {
++        bootlab_stage::Scope stage_s(bootlab_stage::s_cholesky);
+         Scoped_Timer cholesky_timer(timers, "cholesky_" + block_index_string);
+         schur_complement_cholesky.blocks[block]
+           = schur_complement.blocks[block];
+
+         try
+           {
+-            Cholesky(El::UpperOrLowerNS::LOWER,
+-                     schur_complement_cholesky.blocks[block]);
++            sdpx_tune::Timer timer(sdpx_tune::s_factor);
++            auto &opt_l=schur_complement_cholesky.blocks[block];
++            if(!sdpx_s::factor(opt_l,&retained)) Cholesky(El::LOWER,opt_l);
++            else if(sdpx_tune::verify)
++              {
++                sdpx_dot::D ref(schur_complement.blocks[block]);
++                Cholesky(El::LOWER,ref);
++                sdpx_s::check(opt_l,ref,true);
++              }
+           }
+         catch(std::exception &e)
+           {
+@@ -42,10 +57,27 @@ void initialize_schur_off_diagonal(
+       }
+
+       // schur_off_diagonal = L^{-1} B
++      bootlab_stage::Scope stage_p(bootlab_stage::p_trsm);
+       Scoped_Timer solve_timer(timers, "solve_" + block_index_string);
+
+       schur_off_diagonal.blocks.push_back(sdp.free_var_matrix.blocks[block]);
+-      El::Trsm(El::LeftOrRightNS::LEFT, El::UpperOrLowerNS::LOWER,
++      sdpx_tune::Timer timer(sdpx_tune::p_solve);
++      auto &opt_l=schur_complement_cholesky.blocks[block];
++      auto &opt_p=schur_off_diagonal.blocks[block];
++      if(sdpx_s::solve(opt_l,opt_p,block,std::move(retained),
++                       &sdp.free_var_matrix.blocks[block]))
++        {
++          if(sdpx_tune::verify)
++            {
++              sdpx_dot::D ref(sdp.free_var_matrix.blocks[block]);
++              El::Trsm(El::LEFT,El::LOWER,El::NORMAL,El::NON_UNIT,El::BigFloat(1),opt_l,ref);
++              sdpx_s::check(opt_p,ref,false);
++            }
++        }
++      else if(!bootlab_sdpx::use_trsm ||
++         !sdpx_schur::try_trsm(schur_complement_cholesky.blocks[block],
++                               schur_off_diagonal.blocks[block]))
++        El::Trsm(El::LeftOrRightNS::LEFT, El::UpperOrLowerNS::LOWER,
+                El::OrientationNS::NORMAL, El::UnitOrNonUnitNS::NON_UNIT,
+                El::BigFloat(1), schur_complement_cholesky.blocks[block],
+                schur_off_diagonal.blocks[block]);
+@@ -91,7 +123,7 @@ void check_normalized_Q_diagonal(El::DistMatrix<El::BigFloat> &Q,
+ }
+
+ // Q = P^T P = (L^{-1} B)^T (L^{-1} B) = schur_off_diagonal^T schur_off_diagonal
+-void syrk_Q(const Environment &env, Block_Matrix &schur_off_diagonal,
++void syrk_Q(const Environment &env, const Block_Info &info, Block_Matrix &schur_off_diagonal,
+             BigInt_Shared_Memory_Syrk_Context &bigint_syrk_context,
+             El::DistMatrix<El::BigFloat> &Q, Timers &timers,
+             El::Matrix<int32_t> &block_timings_ms, const Verbosity verbosity)
+@@ -101,6 +133,7 @@ void syrk_Q(const Environment &env, Block_Matrix &schur_off_diagonal,
+     = schur_off_diagonal.blocks;
+
+   // Normalize P columns and multiply by 2^N
++  sdpx_tune::Timer opt_norm(sdpx_tune::q_norm);
+   int block_width = Q.Width();
+   Scoped_Timer normalizer_ctor_timer(timers, "Matrix_Normalizer_ctor");
+   Matrix_Normalizer normalizer(P_blocks, block_width, El::gmp::Precision(),
+@@ -112,21 +145,46 @@ void syrk_Q(const Environment &env, Block_Matrix &schur_off_diagonal,
+         get_allocated_bytes(normalizer.column_norms));
+     }
+   normalizer_ctor_timer.stop();
++  opt_norm.next(sdpx_tune::stages);
++  if(bootlab_sdpx::use_q && sdpx_q::fused(env,info,
++       bigint_syrk_context.input_scratch(),P_blocks,Q,normalizer,bootlab_sdpx::verify_q,
++       [&](auto &normalized){
++         El::DistMatrix<El::BigFloat> ref(Q);
++         El::Zero(ref);
++         bigint_syrk_context.bigint_syrk_blas(El::UPPER,normalized,ref,timers,block_timings_ms);
++         sdpx_q::check(Q,ref);
++       }))
++    {
++      if(sdpx_pc::current && &sdpx_pc::current->q==&Q) sdpx_pc::current->kept=true;
++      return;
++    }
+   {
+     Scoped_Timer normalizer_timer(timers, "normalize_P");
++    sdpx_tune::Timer opt_shift(sdpx_tune::q_pack);
+     normalizer.normalize_and_shift_P_blocks(P_blocks);
+   }
+
+   // Calculate Q = P^T P
+   auto uplo = El::UPPER;
+-  bigint_syrk_context.bigint_syrk_blas(uplo, P_blocks, Q, timers,
+-                                       block_timings_ms);
++  if(!bootlab_sdpx::use_q ||
++     !sdpx_q::try_q(env, info, bigint_syrk_context.input_scratch(), P_blocks, Q))
++    bigint_syrk_context.bigint_syrk_blas(uplo, P_blocks, Q, timers,
++                                         block_timings_ms);
++  else if(bootlab_sdpx::verify_q)
++    {
++      El::DistMatrix<El::BigFloat> reference(Q);
++      El::Zero(reference);
++      bigint_syrk_context.bigint_syrk_blas(uplo, P_blocks, reference, timers,
++                                           block_timings_ms);
++      sdpx_q::check(Q, reference);
++    }
+
+   // Check that Q_ii = 2^2N
+   check_normalized_Q_diagonal(Q, normalizer, timers);
+
+   // Remove normalization
+   Scoped_Timer restore_timer(timers, "restore_P_Q");
++  sdpx_tune::Timer opt_restore(sdpx_tune::q_restore);
+   normalizer.restore_P_blocks(P_blocks);
+   normalizer.restore_Q(uplo, Q);
+ }
+@@ -146,6 +204,7 @@ void compute_Q(const Environment &env, const SDP &sdp,
+   initialize_schur_off_diagonal(env, sdp, block_info, schur_complement,
+                                 schur_off_diagonal, schur_complement_cholesky,
+                                 timers, block_timings_ms, verbosity);
+-  syrk_Q(env, schur_off_diagonal, bigint_syrk_context, Q, timers,
++  bootlab_stage::Scope stage_q(bootlab_stage::q_syrk);
++  syrk_Q(env, block_info, schur_off_diagonal, bigint_syrk_context, Q, timers,
+          block_timings_ms, verbosity);
+ }
+\ No newline at end of file
+diff --git a/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_schur_complement.cxx b/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_schur_complement.cxx
+index 016f46668cf77a8338b9ea688b6d168af2b68d9f..f23067ed9035f2391df7b6ada413c744d5a649a5 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_schur_complement.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/compute_schur_complement.cxx
+@@ -1,4 +1,5 @@
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
++#include "tuning.hxx"
+ #include "sdp_solve/Block_Info.hxx"
+ #include "sdpb_util/Timers/Timers.hxx"
+
+@@ -27,9 +28,10 @@ void compute_schur_complement(
+   auto schur_complement_block(schur_complement.blocks.begin());
+   size_t Q_index(0);
+   // Put these BigFloats at the beginning to avoid memory churn
+-  El::BigFloat element, product;
++  El::BigFloat element, product, second, partial;
+   for(auto &block_index : block_info.block_indices)
+     {
++      sdpx_tune::Sample opt_cost(block_index);
+       const size_t block_size(block_info.num_points[block_index]),
+         dim(block_info.dimensions[block_index]);
+
+@@ -51,12 +53,59 @@ void compute_schur_complement(
+                   for(size_t row_block_1 = 0; row_block_1 <= column_block_1;
+                       ++row_block_1)
+                     {
++                      const auto offset1=((column_block_1*(column_block_1+1))/2+row_block_1)*block_size;
++                      if(sdpx_tune::assembly && result_row_offset<offset1) continue;
++                      if(sdpx_tune::assembly) ++sdpx_tune::hits[sdpx_tune::assembled];
+                       for(int64_t row(0); row < temp_result.LocalHeight();
+                           ++row)
+                         {
+                           for(int64_t column(0);
+                               column < temp_result.LocalWidth(); ++column)
+                             {
++                              if(sdpx_tune::assembly && result_row_offset==offset1 &&
++                                 temp_result.GlobalRow(row)<temp_result.GlobalCol(column)) continue;
++                              const bool compress=sdpx_tune::duplicates &&
++                                (row_block_0==column_block_0 || row_block_1==column_block_1);
++                              if(compress)
++                                {
++                                  partial.Zero();
++                                  for(size_t p=0;p<2;++p)
++                                    {
++                                      const auto &x=A_X_inv[p][Q_index];
++                                      const auto &y=A_Y[p][Q_index];
++                                      const auto r=row_block_0,c=column_block_0;
++                                      const auto u=row_block_1,v=column_block_1;
++                                      product=x[c][u].GetLocalCRef(row,column);
++                                      product*=y[v][r].GetLocalCRef(row,column);
++                                      partial+=product;
++                                      if(r==c)
++                                        {
++                                          partial+=product;
++                                          if(u!=v)
++                                            {
++                                              product=x[c][v].GetLocalCRef(row,column);
++                                              product*=y[u][r].GetLocalCRef(row,column);
++                                            }
++                                          partial+=product;
++                                          partial+=product;
++                                        }
++                                      else
++                                        {
++                                          second=x[r][u].GetLocalCRef(row,column);
++                                          second*=y[v][c].GetLocalCRef(row,column);
++                                          partial+=second;
++                                          partial+=product;
++                                          partial+=second;
++                                        }
++                                      sdpx_tune::hits[sdpx_tune::saved]+=2+int(r==c && u==v);
++                                    }
++                                  partial/=4;
++                                  if(!sdpx_tune::verify)
++                                    {
++                                      temp_result.SetLocal(row,column,partial);
++                                      continue;
++                                    }
++                                }
+                               element.Zero();
+                               for(size_t parity(0); parity < 2; ++parity)
+                                 {
+@@ -100,6 +149,8 @@ void compute_schur_complement(
+                                   element += product;
+                                 }
+                               element /= 4;
++                              if(compress && element!=partial)
++                                throw std::runtime_error("Schur assembly mismatch");
+                               temp_result.SetLocal(row, column, element);
+                             }
+                         }
+diff --git a/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/initialize_schur_complement_solver.cxx b/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/initialize_schur_complement_solver.cxx
+index 8c5604c0fc4044dcc5dd77292ef72267f864b9c3..cc9bdb87ab940b7804884dbce6272ffe1c96222d 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/initialize_schur_complement_solver.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/initialize_schur_complement_solver/initialize_schur_complement_solver.cxx
+@@ -1,3 +1,6 @@
++#include "stage_timer.hxx"
++#include "q_column.hxx"
++#include "diagnostics.hxx"
+ #include "sdp_solve/SDP.hxx"
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
+ #include "sdpb_util/Timers/Timers.hxx"
+@@ -86,16 +89,27 @@ void initialize_schur_complement_solver(
+       print_allocation_message_per_node(env, "schur_complement",
+                                         get_allocated_bytes(schur_complement));
+     }
++  bootlab_stage::enter(bootlab_stage::s_assembly);
+   compute_schur_complement(block_info, A_X_inv, A_Y, schur_complement, timers);
+
++  bootlab_stage::enter(bootlab_stage::other);
++  sdpx_q::Layout opt_layout(Q,bootlab_sdpx::use_chol &&
++                             (sdpx_tune::qcols || sdpx_tune::qrows));
+   compute_Q(env, sdp, block_info, schur_complement, schur_off_diagonal,
+             schur_complement_cholesky, bigint_syrk_context, Q, timers,
+             block_timings_ms, verbosity);
+
++  bootlab_stage::Scope stage_q(bootlab_stage::q_cholesky);
+   Scoped_Timer Cholesky_timer(timers, "Cholesky_Q");
++  if(sdpx_tune::capture && sdpx_pc::current && &sdpx_pc::current->q==&Q)
++    sdpx_pc::current->snapshot();
+   try
+     {
+-      Cholesky(El::UpperOrLowerNS::UPPER, Q);
++      if(!bootlab_sdpx::use_chol ||
++         !sdpx_column::factor_or_blocked(Q,sdpx_pc::Frame::destination(Q)))
++        Cholesky(El::UpperOrLowerNS::UPPER, Q);
++      else if(sdpx_pc::current && &sdpx_pc::current->q==&Q)
++        sdpx_pc::current->factored=true;
+     }
+   catch(std::exception &e)
+     {
+diff --git a/src/sdp_solve/SDP_Solver/run/step/step_length/lower_triangular_inverse_congruence.cxx b/src/sdp_solve/SDP_Solver/run/step/step_length/lower_triangular_inverse_congruence.cxx
+index a6a98785095727efa339d442bd923790f4fe2e0e..2f059d6432287465edc8903175f0792616b4b985 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/step_length/lower_triangular_inverse_congruence.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/step_length/lower_triangular_inverse_congruence.cxx
+@@ -1,4 +1,5 @@
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
++#include "step_congruence.hxx"
+
+ // A := L^{-1} A L^{-T}
+ void lower_triangular_inverse_congruence(const Block_Diagonal_Matrix &L,
+@@ -6,6 +7,7 @@ void lower_triangular_inverse_congruence(const Block_Diagonal_Matrix &L,
+ {
+   for(size_t b = 0; b < A.blocks.size(); b++)
+     {
++      if(bootlab_sdpx_step::transform(L.blocks[b],A.blocks[b])) continue;
+       El::Trsm(El::LeftOrRight::RIGHT, El::UpperOrLowerNS::LOWER,
+                El::Orientation::TRANSPOSE, El::UnitOrNonUnit::NON_UNIT,
+                El::BigFloat(1), L.blocks[b], A.blocks[b]);
+diff --git a/src/sdp_solve/SDP_Solver/run/step/step_length/min_eigenvalue.cxx b/src/sdp_solve/SDP_Solver/run/step/step_length/min_eigenvalue.cxx
+index 1b4211d696e8548ac8c752bfdc74a058d6c53e2b..731b380fe2290604da4187eedcefc7433073daac 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/step_length/min_eigenvalue.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/step_length/min_eigenvalue.cxx
+@@ -1,15 +1,14 @@
+ #include "sdp_solve/Block_Diagonal_Matrix.hxx"
++#include "fast_step.hxx"
+
+ // Minimum eigenvalue of A.  A is assumed to be symmetric.
+
+ // Annoyingly, El::HermitianEig modifies 'block'.  It is OK, because
+ // it is only called from step_length(), which passes in a temporary.
+ // Still ugly.
+-El::BigFloat min_eigenvalue(Block_Diagonal_Matrix &A)
++El::BigFloat min_eigenvalue(Block_Diagonal_Matrix &A, const El::BigFloat &cap)
+ {
+-  El::BigFloat local_min(El::limits::Max<El::BigFloat>());
+-
+-  for(auto &block : A.blocks)
++  const auto full = [](El::DistMatrix<El::BigFloat> &block) -> El::BigFloat
+     {
+       El::DistMatrix<El::BigFloat, El::VR, El::STAR> eigenvalues(block.Grid());
+       /// There is a bug in El::HermitianEig when there is more than
+@@ -27,7 +26,13 @@ El::BigFloat min_eigenvalue(Block_Diagonal_Matrix &A)
+       hermitian_eig_ctrl.tridiagEigCtrl.dcCtrl.secularCtrl.maxIterations = 16384;
+       El::HermitianEig(El::UpperOrLowerNS::LOWER, block, eigenvalues,
+                        hermitian_eig_ctrl);
+-      local_min = El::Min(local_min, El::Min(eigenvalues));
+-    }
++      return El::Min(eigenvalues);
++    };
++  if(bootlab_sdpx_step::enabled())
++    return bootlab_sdpx_step::minimum(A, full, &cap);
++
++  El::BigFloat local_min(El::limits::Max<El::BigFloat>());
++  for(auto &block : A.blocks)
++    local_min = El::Min(local_min, full(block));
+   return El::mpi::AllReduce(local_min, El::mpi::MIN, El::mpi::COMM_WORLD);
+ }
+diff --git a/src/sdp_solve/SDP_Solver/run/step/step_length/step_length.cxx b/src/sdp_solve/SDP_Solver/run/step/step_length/step_length.cxx
+index dcf9cab256d211678300a5acc8086ff3a851b567..5480902c2fcc9dffae73d5064a4591644ea970fa 100644
+--- a/src/sdp_solve/SDP_Solver/run/step/step_length/step_length.cxx
++++ b/src/sdp_solve/SDP_Solver/run/step/step_length/step_length.cxx
+@@ -1,3 +1,4 @@
++#include "stage_timer.hxx"
+ #include "sdp_solve/SDP_Solver.hxx"
+
+ // min(gamma \alpha(M, dM), 1), where \alpha(M, dM) denotes the
+@@ -22,7 +23,7 @@
+ void lower_triangular_inverse_congruence(const Block_Diagonal_Matrix &L,
+                                          Block_Diagonal_Matrix &A);
+
+-El::BigFloat min_eigenvalue(Block_Diagonal_Matrix &A);
++El::BigFloat min_eigenvalue(Block_Diagonal_Matrix &A, const El::BigFloat &cap);
+
+ El::BigFloat step_length(const Block_Diagonal_Matrix &MCholesky,
+                          const Block_Diagonal_Matrix &dM,
+@@ -30,11 +31,12 @@ El::BigFloat step_length(const Block_Diagonal_Matrix &MCholesky,
+                          const std::string &timer_name,
+                          Timers &timers)
+ {
++  bootlab_stage::Scope stage_scope(bootlab_stage::step_length);
+   Scoped_Timer step_length_timer(timers, timer_name);
+   // MInvDM = L^{-1} dM L^{-T}, where M = L L^T
+   Block_Diagonal_Matrix MInvDM(dM);
+   lower_triangular_inverse_congruence(MCholesky, MInvDM);
+-  const El::BigFloat lambda(min_eigenvalue(MInvDM));
++  const El::BigFloat lambda(min_eigenvalue(MInvDM,-gamma));
+   if(lambda > -gamma)
+     {
+       return 1;
+@@ -44,3 +46,18 @@ El::BigFloat step_length(const Block_Diagonal_Matrix &MCholesky,
+       return -gamma / lambda;
+     }
+ }
++
++El::BigFloat joint_step(const Block_Diagonal_Matrix &lx,const Block_Diagonal_Matrix &dx,
++                       const Block_Diagonal_Matrix &ly,const Block_Diagonal_Matrix &dy,
++                       const El::BigFloat &gamma,Timers &timers)
++{
++  bootlab_stage::Scope stage_scope(bootlab_stage::step_length);
++  Scoped_Timer timer(timers,"run.step.stepLength(XYCholesky)");
++  Block_Diagonal_Matrix a(dx), b(dy);
++  lower_triangular_inverse_congruence(lx,a);
++  lower_triangular_inverse_congruence(ly,b);
++  a.blocks.reserve(a.blocks.size()+b.blocks.size());
++  for(auto &m:b.blocks) a.blocks.emplace_back(std::move(m));
++  const auto lambda=min_eigenvalue(a,-gamma);
++  return -gamma/lambda;
++}

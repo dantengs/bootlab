@@ -136,7 +136,7 @@ class Run:
             if optimized:
                 result["dual_mu_profile"] = self.opts["dual_mu_profile"]
         elif getattr(self.site, "dynamical_sdp_sha256", None) and self.dynamical_sdp == self.site.dynamical_sdp:
-            result["dynamical_sdp_sha256"] = self.site.dynamical_sdp_sha256
+            result.update(run_identity.single_versions(self.site))
         return result
 
     def solver_options(self, bits: int, threshold: str) -> tuple:
