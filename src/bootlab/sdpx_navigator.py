@@ -66,9 +66,13 @@ def check_functional(proof, sampled):
             and any(a[:3 * n]) and not any(a[3 * n:]), "invalid lifted functional")
 
 
-def check_row(row, gap, feas, vector):
+def check_direct(row, gap, feas, vector):
     require(row["precision"] == 512 and row["cached"] is False and row["cruise"] is False, "incomplete solve")
     check_solve(row, gap, feas, vector)
+
+
+def check_row(row, gap, feas, vector):
+    check_direct(row, gap, feas, vector)
     if row.get("proof"):
         sign(row)
 
@@ -165,6 +169,36 @@ def summary(row):
                 side=sign(row), test=row["proof"]["test"])
 
 
+def check_slice_attempts(rows, gap, feas, vector):
+    """A failed sign check can only trigger a strict cold pair at the original endpoints."""
+    replay = rows[-1]["phase"] == "CERT_REPLAY"
+    count = 4 if replay else 2
+    phases = ["CERT", "CERT"] + (["CERT_REPLAY"] * 2 if replay else [])
+    require(len(rows) >= count + 2 and [r["phase"] for r in rows[-count:]] == phases
+            and not any(r["phase"].startswith("CERT") for r in rows[:-count]), "invalid slice sign sequence")
+    for r in rows[:-count]:
+        check_row(r, gap, feas, vector)
+    if replay:
+        unresolved = False
+        for side, first, second in zip(("inside", "outside"), rows[-4:-2], rows[-2:]):
+            require(first["tag"] == second["tag"] == f"0_{side}" and first["point"] == second["point"]
+                    and second["reused"] is False and second["warm_start"] is False, "invalid slice replay")
+            proof = first.get("proof")
+            require(isinstance(proof, dict) and type(proof.get("certified")) is bool, "missing first slice check")
+            if proof["certified"]:
+                require(sign(first) == side, "contradictory slice witness")
+            else:
+                unresolved = True
+            check_direct(first, gap, feas, vector)
+            require((number(first["dual_objective"]) < 0) == (side == "inside"), "slice sign changed")
+            o2.cold_difference(first["dual_objective"], second["dual_objective"], side)
+        require(unresolved, "unnecessary slice replay")
+        gap, feas = o2.tolerances("point", strict=True)
+    for row in rows[-2:]:
+        check_row(row, gap, feas, vector)
+    return replay
+
+
 def validate(folder, report, *, mode, cutoff, threads, vector, point, outside, strict):
     """Check SDPX's own witnesses and receipts. This does not reconstruct polynomial positivity proofs."""
     o2.check_model(report, cutoff, vector)
@@ -178,8 +212,11 @@ def validate(folder, report, *, mode, cutoff, threads, vector, point, outside, s
                 retries=sum(len(row["attempts"]) - 1 for row in rows), solve_seconds=report["solve_s"])
     with localcontext() as ctx:
         ctx.prec = 185
-        for row in rows:
-            check_row(row, gap, feas, vector)
+        if mode == "slice":
+            replay = check_slice_attempts(rows, gap, feas, vector)
+        else:
+            for row in rows:
+                check_row(row, gap, feas, vector)
         if mode in ("point", "check"):
             require(all(abs(number(a) - number(b)) < D("1e-151") for a, b in zip(rows[0]["point"], point, strict=True)),
                     "wrong starting point")
@@ -201,11 +238,12 @@ def validate(folder, report, *, mode, cutoff, threads, vector, point, outside, s
                                            for row in rows)
                     and [float(r["point"][1]) for r in rows[:2]] == [s, float(outside)]
                     and rows[0]["nav"] < 0 < rows[1]["nav"]
-                    and all(r["phase"] == "CERT" for r in rows[-2:]) and not report["closed"]
+                    and not report["closed"] and not cert.get("conflict")
                     and cert["certified"] is True, "missing slice endpoints")
             for row, side in zip(rows[-2:], ("inside", "outside")):
                 witness = cert[side]
-                require(sign(row) == side and witness["accepted"] is True and witness["proof"] == row["proof"]
+                require(sign(row) == side and witness["accepted"] is True and witness.get("replayed", False) is replay
+                        and witness["proof"] == row["proof"]
                         and witness["point"] == list(map(float, row["point"])) and witness["nav"] == row["nav"],
                         "slice certificate disagrees with evaluation")
             ends = sorted((summary(row) for row in rows[-2:]), key=lambda v: number(v["point"][1]))

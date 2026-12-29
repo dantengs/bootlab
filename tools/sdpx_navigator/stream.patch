@@ -30,7 +30,7 @@ index 0736e0b7f0b25ae652aac5e52eefba874b92516e..551743750799197bc8ced099748b264c
 +tar = "=0.4.46"
 +rustix = { version = "=1.1.4", features = ["fs"] }
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
-index ac3282e9bdfa8dcae1fe22fbcbb52034e1652473..e8946b3f686bc634098bd4f13ab7604cfd937d53 100644
+index ed2e217f86e5636273df2c96fbcb547ec83eb1de..6fbda37bc9d51002156e168a7465c39d9fc46de1 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
 @@ -57,6 +57,8 @@ impl NavConfig {
@@ -42,7 +42,7 @@ index ac3282e9bdfa8dcae1fe22fbcbb52034e1652473..e8946b3f686bc634098bd4f13ab7604c
  mod cache;
  mod model;
 
-@@ -570,6 +572,12 @@ fn main() -> Result<()> {
+@@ -574,6 +576,12 @@ fn main() -> Result<()> {
      rayon::ThreadPoolBuilder::new()
          .num_threads(opts.threads)
          .build_global()?;

@@ -341,6 +341,37 @@ class Navigator(TempCase):
         with self.assertRaisesRegex(ValueError, "certificate disagrees"):
             nav.validate(self.work, report, **settings)
 
+    def test_slice_witness_replay_is_cold_strict_and_fixed(self):
+        rows = [make_row(), make_row(True, "1.49"), make_row(False, "1.5000005"), make_row(True, "1.5")]
+        cert = dict(certified=True)
+        for side, first in zip(("inside", "outside"), rows[-2:]):
+            first.update(phase="CERT", tag="0_" + side)
+            retry = deepcopy(first)
+            retry.update(phase="CERT_REPLAY", tol_gap="1e-20", tol_feas="1e-28", reused=False)
+            retry["residuals"].update(primal="1e-30", dual="1e-30", gap_limit="1e-20")
+            rows.append(retry)
+            cert[side] = dict(accepted=True, replayed=True, point=list(map(float, retry["point"])),
+                              nav=retry["nav"], proof=retry["proof"])
+        rows[2]["proof"] = dict(certified=False, reason="primal spectral margin")
+        report = make_report("slice", rows)
+        report.update(status="Bracketed", closed=False, certificates=[cert])
+        settings = dict(mode="slice", cutoff=11, threads=1, vector=False, point=o2.REFERENCE, outside="1.49", strict=False)
+        result = nav.validate(self.work, report, **settings)
+        self.assertEqual(result["evaluations"], 6)
+        self.assertEqual([r["side"] for r in result["bracket"]], ["outside", "inside"])
+        for i, change in ((2, {"proof": make_row()["proof"]}), (2, {"accepted": False}), (2, {"cached": True}),
+                          (3, {"phase": "SLICE"}), (3, {"point": ["0.519088", "1.5000001"]}),
+                          (3, {"proof": make_row()["proof"]}), (3, {"proof": None}), (4, {"warm_start": True}),
+                          (4, {"tol_gap": "1e-16"}), (5, {"reused": True}), (5, {"tol_feas": "1e-24"}),
+                          (5, {"tag": "0_inside"}), (5, {"phase": "CERT"})):
+            broken = deepcopy(report)
+            broken["history"][i].update(change)
+            with self.subTest(index=i, change=change), self.assertRaises(ValueError):
+                nav.validate(self.work, broken, **settings)
+        cert["inside"]["replayed"] = False
+        with self.assertRaisesRegex(ValueError, "certificate disagrees"):
+            nav.validate(self.work, report, **settings)
+
     def test_cli_rejects_ignored_options(self):
         for options in (["center", "--phi", "0.518"], ["profile", "--outside", "1.5"],
                         ["panels", "--vector-only"], ["slice", "--outside", "1.51136"],

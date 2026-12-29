@@ -123,6 +123,8 @@ python3 tools/sdpx_navigator/check_trace.py trace --cold cold-pairs
 
 ## 独立切片复核
 
+切片的两个端点都求解成功，但仍有符号未通过复核时，若已有见证无冲突，程序会在原坐标上分别冷启动，重新计算缩放，将间隙和可行性容差分别加严到 10⁻²⁰ 和 10⁻²⁸。两端的新见证都必须通过，前后 N 的绝对差都必须小于 10⁻¹⁵。首次检查和复算分别记为 `CERT` 与 `CERT_REPLAY`，都保留在 `result.json`。
+
 在 Δφ = 0.519088 固定时，从 Δs = 1.51136 分别向下、向上找变号点。两组谱假设相同，增大 Λ 时径向截断和自旋上限也随之增加。[复算命令](TRACE.md#independent-slice-checks)使用 `navigator slice`，独立于追踪折线。
 
 | Λ | 下侧的 Δs（排除、允许） | 上侧的 Δs（允许、排除） |

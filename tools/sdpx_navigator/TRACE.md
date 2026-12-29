@@ -79,6 +79,8 @@ The report keeps the first failed mixed check under `initial` when a replacement
 
 ## Independent slice checks
 
+An unsuccessful sign check at a slice endpoint triggers a fresh solve of **both** endpoints if the original solves succeeded and neither witness contradicted the requested sign. Each new solve starts without a warm start or reused scaling, at gap 10⁻²⁰ and feasibility 10⁻²⁸. The coordinates stay fixed. Both new witnesses must pass. BootLab checks the original solves, the history of sign checks and the agreement in N to within 10⁻¹⁵. The `CERT` and `CERT_REPLAY` entries remain in `result.json`. A failed or contradictory replay cannot certify a bracket.
+
 The mixed model uses the same gaps at both cutoffs. Increasing Λ from 11 to 19 also changes the radial cutoff from 14 to 20 and the maximum spin from 12 to 24. The following independent `slice` calls begin at (0.519088, 1.51136). With the options above, run both sides in separate directories.
 
 ```bash
