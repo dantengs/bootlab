@@ -57,7 +57,7 @@ def cold_pairs(folder, dest, program=None, sha256=None, threads=1):
                                  cutoff=cfg["cutoff"], vector_only=cfg["vector"], threads=threads,
                                  strict=True, outside=None, phi=phi, singlet=singlet)
             if program is not None:
-                nav.run(settings)
+                nav.run(settings, quiet=True)
             record = json.loads((point / "run.json").read_bytes())
             settings.threads = record["settings"]["threads"]
             expected = nav.options(settings)

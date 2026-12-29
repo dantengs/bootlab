@@ -332,6 +332,16 @@ class Navigator(TempCase):
         nav.write(path / "result.json", report)
         nav.write(path / "solution.json", dict(x=["1"], s=["1"], z=["0"]))
 
+    def test_nested_point_writes_a_receipt_without_an_extra_json_document(self):
+        folder = self.work / "nested"
+        opts = SimpleNamespace(mode="point", program=sys.executable, sha256=o2.file_sha256(sys.executable),
+                               threads=1, cutoff=11, vector_only=False, site=None, output=folder,
+                               phi=None, singlet=None, outside=None, strict=False)
+        with patch.object(o2, "launch", side_effect=self.fake), redirect_stdout(io.StringIO()) as output:
+            nav.run(opts, quiet=True)
+        self.assertEqual(output.getvalue(), "")
+        self.assertTrue(json.loads((folder / "run.json").read_bytes())["verified"])
+
     def test_cli_receipt_and_cold_solution(self):
         folder = self.work / "run"
         with patch.object(o2, "launch", side_effect=self.fake) as launch, redirect_stdout(io.StringIO()):

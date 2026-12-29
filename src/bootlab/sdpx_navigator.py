@@ -285,7 +285,7 @@ def options(args):
                 point=point, outside=outside, strict=args.strict)
 
 
-def run(args):
+def run(args, *, quiet=False):
     """Output belongs to one invocation, including a failed or interrupted one."""
     folder = Path(args.output).absolute()
     try:
@@ -315,7 +315,8 @@ def run(args):
     finally:
         record["wall_seconds"] = time.monotonic() - start
         write(folder / "run.json", record)
-    print(json.dumps({"run": str(folder / "run.json"), **data}, indent=2))
+    if not quiet:
+        print(json.dumps({"run": str(folder / "run.json"), **data}, indent=2))
 
 
 def add_parser(sub):
