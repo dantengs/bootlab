@@ -1,5 +1,5 @@
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
-index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..1eb20eba85d53c569e1b4c966040dd14a8a4f6bd 100644
+index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..9ca8003ac4fb334e6e1bd255263b562238d056e4 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
 +++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
 @@ -1,3 +1,4 @@
@@ -7,7 +7,45 @@ index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..1eb20eba85d53c569e1b4c966040dd14
  //! Three-dimensional crossing vectors and radial pole recursion.
  use crate::{jet::Field, NavConfig};
  use rayon::prelude::*;
-@@ -876,7 +877,11 @@ pub(crate) fn build_ising_blocks<T: Field>(
+@@ -337,13 +338,18 @@ pub(crate) fn radial_seeds<T: Field>(
+         residue: T,
+         pole_val: T,
+     }
++    // The two mixed tables have d12 = +/-d34 != 0. An isolated zero
++    // residue at a (half-)integer difference is a removable pole. Keep
++    // the common denominator and the same sampling rule as its neighbors.
++    // Identical-field tables still omit the symmetry-forbidden terms.
++    let mixed = d12 != T::zero() && d34 != T::zero();
+     let mut pol_list: Vec<Vec<PoleInfo<T>>> = Vec::with_capacity(l_tot);
+     for l in 0..l_tot {
+         let mut cur = Vec::new();
+         for k in 1..=k_max {
+             if l + k <= l_max + k_max {
+                 let r1 = delta_residue::<T>(nu, k, l, d12, d34, 1);
+-                if r1 != T::zero() {
++                if mixed || r1 != T::zero() {
+                     cur.push(PoleInfo {
+                         n_shift: k,
+                         l_new: l + k,
+@@ -354,7 +360,7 @@ pub(crate) fn radial_seeds<T: Field>(
+             }
+             if k % 2 == 0 {
+                 let r2 = delta_residue::<T>(nu, k / 2, l, d12, d34, 2);
+-                if r2 != T::zero() {
++                if mixed || r2 != T::zero() {
+                     cur.push(PoleInfo {
+                         n_shift: k,
+                         l_new: l,
+@@ -365,7 +371,7 @@ pub(crate) fn radial_seeds<T: Field>(
+             }
+             if k <= l {
+                 let r3 = delta_residue::<T>(nu, k, l, d12, d34, 3);
+-                if r3 != T::zero() {
++                if mixed || r3 != T::zero() {
+                     cur.push(PoleInfo {
+                         n_shift: k,
+                         l_new: l - k,
+@@ -876,7 +882,11 @@ pub(crate) fn build_ising_blocks<T: Field>(
 
      // Helper: construct z2-even-l-even 2x2 block at even spin l
      let make_even_2x2 = |l: usize| -> (Vec<T>, Vec<Vec<Vec<Poly<T>>>>) {
@@ -20,7 +58,7 @@ index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..1eb20eba85d53c569e1b4c966040dd14
          let f_m_ds = convolve_entry::<T>(g1, e1, false, ds, cfg);
          let f_m_de = convolve_entry::<T>(g1, e1, false, de, cfg);
          let f_m_av = convolve_entry::<T>(g1, e1, false, d_avg, cfg);
-@@ -1047,3 +1052,102 @@ pub(crate) fn build_ising_blocks<T: Field>(
+@@ -1047,3 +1057,102 @@ pub(crate) fn build_ising_blocks<T: Field>(
 
      (unit, blocks)
  }
@@ -123,6 +161,50 @@ index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..1eb20eba85d53c569e1b4c966040dd14
 +        .all(|v| v.len() == n));
 +    (unit, blocks)
 +}
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs
+index 63148b58151c3cd8de9e64a61ae77085a9cbfa6d..5992a3dadd132847f485aae683bbc1fe39cabefd 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/cache.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! g₂(δ,−δ), g₃(−δ,−δ). Interpolate the four radial seed polynomials
+ //! per spin, before expanding them into the much larger table of (m,n)
+ //! derivatives. This skips the entire pole recursion on a cache hit.
+@@ -129,6 +130,34 @@ mod tests {
+     use num_traits::One;
+     use sdpx_arithmetic::Bits256 as Real;
+
++    #[test]
++    fn mixed_poles_and_jets_are_continuous_at_zero_residues() {
++        let cfg = NavConfig { k_max: 4, l_max: 2, ..NavConfig::from_lambda(11) };
++        let one = Real::one();
++        let h = one.scale_pow2(-62);
++        let seeds = |v| direct(cfg, Jet { v, d: [-one, one] });
++        for i in 1..=4 {
++            let d = Real::i(i).scale_pow2(-1);
++            let (lo, mid, hi) = (seeds(d - h), seeds(d), seeds(d + h));
++            for ((a, b), c) in lo.iter().flatten().zip(mid.iter().flatten()).zip(hi.iter().flatten()) {
++                assert_eq!(a.poles, b.poles);
++                assert_eq!(b.poles, c.poles);
++                for j in 0..4 {
++                    for u in [-1, 0, 2, 5] {
++                        let x = Jet::constant(Real::i(u));
++                        let v = b.h[j].eval(x);
++                        let (p, q) = (a.h[j].eval(x).v, c.h[j].eval(x).v);
++                        let tol = one.scale_pow2(-96);
++                        assert!((v.v - (p + q).scale_pow2(-1)).abs() < (one + v.v.abs()) * tol);
++                        let deriv = (q - p).scale_pow2(61);
++                        assert!((v.d[1] - deriv).abs() < (one + deriv.abs()) * tol);
++                        assert_eq!(v.d[0], -v.d[1]);
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn interpolation_matches_direct_jets_and_respects_window() {
+         let cfg = NavConfig {
 diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs
 index bef2b3bb510a34661916a4ee2e9e1669abd40149..688a02ccebe954b836a4fda566416265821581ad 100644
 --- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/certificate.rs

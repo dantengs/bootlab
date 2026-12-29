@@ -52,7 +52,7 @@ class Model(TempCase):
             ("run-left.toml", "dual_mu = false", "dual_mu = true"),
             ("run-left.toml", "dual_mu = false", "dual_mu = false\nmixed_precision = true"),
             ("run-left.toml", "low = false", "low = true"),
-            ("run-left.toml", '"1.51136"', '"1.519088"'),
+            ("run-left.toml", '"1.51136"', '"0.519088"'),
             ("run-left.toml", '"1e-30"', "1e-30"),
             ("run-left.toml", '"1e-3"', '"1e-17"'),
         ]:
@@ -76,10 +76,14 @@ class Model(TempCase):
             sdpx_skydive.generator(site)
 
     def test_reject_unsupported_points(self):
-        for phi, s in (("0.51", "1.51"), ("0.49", "1.5"), ("0.5", "1.1"), ("1.1", "1.1"),
+        for phi, s in (("0.49", "1.5"), ("0.5", "1.1"), ("1.1", "1.1"),
                        ("NaN", "1.52"), ("0.519", "Infinity")):
             with self.assertRaises(ValueError):
                 o2.validate_point([phi, s])
+
+    def test_removable_mixed_poles(self):
+        for s in ("1.01", "1.51", "2.01", "2.51"):
+            o2.validate_point(["0.51", s])
         o2.validate_point(["0.51", "1.51"], vector=True)
         o2.validate_point(["0.51", "1.510000000000000000000000000001"])
 

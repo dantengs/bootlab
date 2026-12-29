@@ -54,7 +54,7 @@ opts=(--program "$nav" --sha256 "$digest" --threads 24)
 "${cmd[@]}" panels "${opts[@]}" --output panels
 ```
 
-- `point` uses `--phi 0.519088 --singlet 1.51136` by default. These are the dimensions Δφ and Δs of the vector and lowest singlet scalar. The domain is 1/2 < Δφ < Δs < 3. Avoid Δs − Δφ = 1 for the mixed correlators, where the pole table changes.
+- `point` uses `--phi 0.519088 --singlet 1.51136` by default. These are the dimensions Δφ and Δs of the vector and lowest singlet scalar. The domain is 1/2 < Δφ < Δs < 3. When Δs − Δφ is 1/2, 1, 3/2 or 2, the mixed radial recursion keeps the zero residues to use the same denominator and sampling rule as at neighboring points.
 - `center` uses a BFGS quasi-Newton search from (0.515, 1.508). `used_reference` records any fallback to the reference point. `Interior` means the endpoint has a negative witness. Its gradient can still be nonzero.
 - `slice` fixes Δφ and uses safeguarded Newton steps from an inside `--singlet` to an outside `--outside` on either side (default 1.72). Both final endpoints have sign checks. A bracket locates an observed sign change. It establishes neither uniqueness nor a closed island.
 - `check` compares analytic derivatives to fixed-solution differences and four reoptimized solves. `taylor` halves displacements on both axes to test the first-order Taylor remainder. `profile` replays five fixed points. A failed check exits nonzero and preserves the raw report.

@@ -2,7 +2,7 @@
 //! Only the 512-bit sampled values are needed. SDPB reads its usual JSON
 //! members from a sealed archive passed by the driver over a Unix socket.
 use crate::{jet::Field, Model, Options, Result};
-use num_traits::{One, Zero};
+use num_traits::Zero;
 use rayon::prelude::*;
 use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 use sdpx_arithmetic::{Bits512 as S, Scalar};
@@ -221,9 +221,7 @@ pub fn serve(opts: Options) -> Result<()> {
     for (index, line) in io::stdin().lock().lines().enumerate() {
         drop(owner.take());
         let point: [S; 2] = serde_json::from_str(&line?)?;
-        if !(S::f(0.5) < point[0] && point[0] < point[1] && point[1] < S::i(3))
-            || point[1] - point[0] == S::one()
-        {
+        if !(S::f(0.5) < point[0] && point[0] < point[1] && point[1] < S::i(3)) {
             return Err("point outside mixed O(2) domain".into());
         }
         let t = Instant::now();

@@ -2,7 +2,7 @@
 import json
 import os
 import subprocess
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .builtin import file_sha256
@@ -33,9 +33,6 @@ def validate_point(point, vector=False):
     phi, singlet = map(number, point)
     # SDPX checks this domain in the binary64 scan coordinates, even in exact point mode.
     require(0.5 < float(phi) < float(singlet) < 3, "expected 1/2 < Delta_phi < Delta_s < 3")
-    with localcontext() as ctx:
-        ctx.prec = 180
-        require(vector or abs(singlet - phi) != 1, "mixed external difference 1 changes the pole table")
 
 
 def executable(program, sha256):
