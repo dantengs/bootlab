@@ -118,6 +118,22 @@ Python 外层使用 80 位十进制运算，一个常驻 [SDPX.rs](https://arxiv
 
 ## 追踪边界并复核
 
+从内点开始时，先运行 `left`，再用 `check_left.py --seed` 自动核验和传递终点。下面的两次计算使用同一程序、相同的谱和截断。第一步最小化 Δφ，第二步独立复算起步点并追踪整条边界。最后检查返回的 `status` 和 `closed`。
+
+```bash
+set -euo pipefail
+export PYTHONPATH="$PWD/src"
+common=(--program "$nav" --sha256 "$digest" --threads 32 --lambda 19)
+python3 -m bootlab.cli navigator left "${common[@]}" --phi 0.519088 --singlet 1.51136 --output left19
+seed=$(python3 tools/sdpx_navigator/check_left.py left19 --seed)
+read -r phi singlet <<< "$seed"
+python3 -m bootlab.cli navigator trace "${common[@]}" --phi "$phi" --singlet "$singlet" \
+  --direction -1 --prediction relaxed --wide --output from-left19
+python3 tools/sdpx_navigator/check_trace.py from-left19
+```
+
+也可以单独追踪轮廓。
+
 沿用上文的程序路径和摘要，也可用 `--site 站点名` 替代 `--program` 和 `--sha256`。以下命令在计算节点运行，每个输出目录应当是新目录。
 
 ```bash

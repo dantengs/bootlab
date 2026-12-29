@@ -32,7 +32,13 @@ def check(folder):
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--seed", action="store_true", help="print the verified Delta_phi and Delta_s for trace")
+    args = parser.parse_args()
     try:
-        print(json.dumps(check(parser.parse_args().folder), indent=2))
+        summary = check(args.folder)
+        if args.seed:
+            print(*summary["point"])
+        else:
+            print(json.dumps(summary, indent=2))
     except (OSError, KeyError, TypeError, ValueError, IndexError, ArithmeticError) as exc:
         raise SystemExit(f"Validation failed: {exc}") from exc

@@ -26,7 +26,7 @@ for direction in -1 1; do
   python3 tools/sdpx_navigator/check_trace.py "wide_${direction}"
 done
 
-# Start near the result of the mixed-correlator Skydive left search.
+# Optional short cross-check at an independently computed Skydive endpoint.
 "${cmd[@]}" "${opts[@]}" --output from-left --direction -1 --arc-steps 3 \
   --phi 0.51695684425377168041465 --singlet 1.476536176945699815077314
 
@@ -36,6 +36,24 @@ done
 ```
 
 For an existing site, `--site NAME` replaces `--program ... --sha256 ...`. It uses the registered `[generators.sdpx-o2]` executable. A trace runs the SDPX navigator directly. Skydive's MPI process grid and barrier state are independent of this command.
+
+### From one interior point to a full contour
+
+Start with [the constrained search](README.md#minimize-delta-phi-from-one-interior-point). It minimizes Δφ with Δs free. Only a verified result supplies the initial coordinates for the trace. Use the same executable, fields and truncation in both commands. The trace re-evaluates the first point in binary64 scan coordinates.
+
+```bash
+set -euo pipefail
+export PYTHONPATH="$PWD/src"
+common=(--program "$nav" --sha256 "$digest" --threads 32 --lambda 19)
+python3 -m bootlab.cli navigator left "${common[@]}" --phi 0.519088 --singlet 1.51136 --output left19
+seed=$(python3 tools/sdpx_navigator/check_left.py left19 --seed)
+read -r phi singlet <<< "$seed"
+python3 -m bootlab.cli navigator trace "${common[@]}" --phi "$phi" --singlet "$singlet" \
+  --direction -1 --prediction relaxed --wide --output from-left19
+python3 tools/sdpx_navigator/check_trace.py from-left19
+```
+
+### Starting coordinates and stopping conditions
 
 Without a seed the program searches for an interior point using BFGS (a quasi-Newton method) from (0.515, 1.508), then corrects a ray to the first root. If the search ends with a nonnegative value after at most 14 updates, the code tries the reference coordinates directly. It proceeds only if that solve succeeds with a negative value. The history records this fallback with the tag `reference`. Specifying both coordinates starts near a root and skips BFGS. After scaling the axes using [the native chart](o2.patch), it predicts along the tangent and corrects along the normal. In the default local window the step is at most 0.36 in chart units. `--direction -1` reverses orientation. The seed and search coordinates use binary64, even with 512-bit solves. For a high-precision point evaluation use `navigator point` with decimal strings.
 
