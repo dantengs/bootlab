@@ -90,6 +90,8 @@ Supply both starting coordinates or omit both to use the values above. The first
 
 [BootLab's constrained BFGS search](../../src/bootlab/sdpx_left.py) follows [Reehorst et al., §6.1, Algorithm 2](https://arxiv.org/pdf/2104.09518#page=38) with direction (−1, 0). BFGS uses successive gradients to estimate the inverse Hessian of N. The optimizer eliminates the singlet displacement from the local quadratic model and selects the smaller Δφ root. If the model has no zero, the next trial is its minimum. Trials are limited to two scaled chart units. If N at the trial exceeds twice the previous |N|, a safeguarded cubic interpolation shortens the step.
 
+At a nonstationary start the long axis of the initial inverse Hessian follows the tangent to the local level set. The normal length scale is one quarter of the short chart scale. A zero initial gradient keeps the original chart axes and scales. These choices initialize BFGS and leave both coordinates free.
+
 Python uses 80 decimal digits for the external moves. One [SDPX.rs](https://arxiv.org/pdf/2612.33256) process reuses the sampled solver between evaluations, with direct 512-bit recursion, gap tolerance 10⁻²⁴ and feasibility tolerance 10⁻³¹. The offline command replays all proposals, including rejected trials, against the recorded responses and checks the hashes and probe files. It launches no solver.
 
 For g = ∇N the stopping tests require gφ < 0, |gₛ| ≤ 10⁻¹⁰ and |gₛ/gφ| ≤ 10⁻⁸. Both primal and dual estimates must satisfy |N| ≤ 10⁻¹⁶ and |N/gφ| ≤ 10⁻¹³. Four new cold solves then test the local geometry.

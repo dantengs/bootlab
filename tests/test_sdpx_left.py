@@ -39,6 +39,24 @@ def sample():
 
 
 class Left(TempCase):
+    def test_nonstationary_seed_uses_local_tangent_and_keeps_singlet_free(self):
+        h, u, v = left.initial_inverse((D(8), D(4)), D(-5), (D(-3), D(4)))
+        # The local normal and tangent have scales 1 and 8, respectively.
+        self.assertEqual((4*u-3*h, 4*v-3*u), (D("-0.3"), D("0.4")))
+        self.assertEqual((4*h+3*u, 4*u+3*v), (D("25.6"), D("19.2")))
+        points = []
+
+        def evaluate(point, first):
+            self.assertEqual(first, not points)
+            self.assertLess(len(points), 100)
+            points.append(point)
+            return ellipse(point)
+
+        path = left.search(["0.5205", "1.5049"], 11, evaluate)
+        x, y = points[path[-1]]
+        self.assertLess(abs(x-D("0.518")), D("1e-16"))
+        self.assertLess(abs(y-D("1.484")), D("1e-13"))
+
     def test_direction_selects_negative_root_and_handles_empty_model(self):
         inverse = D(1), D(0), D(1)
         self.assertEqual(left.direction(inverse, D(-2), (D(0), D(0))), (-2, 0))

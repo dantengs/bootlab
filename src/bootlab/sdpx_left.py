@@ -25,11 +25,20 @@ def subtract(a, b):
 
 
 def initial_inverse(scales, value, grad):
-    # M M^T, where M has the same scaled axes (1,10), (-10,1) as the tracer.
-    a, b = (s*s / 101 for s in scales)
-    h, u, v = a+100*b, 10*(a-b), 100*a+b
+    # Use the local level-set tangent as the long axis, the gradient as
+    # the short axis. At a stationary seed keep the original chart axes.
     x, y = grad
-    scale = max(2*abs(value), (a*(x+10*y)**2 + b*(y-10*x)**2).sqrt())
+    size = (x*x + y*y).sqrt()
+    major, minor = scales
+    # Start cautiously across the local level set. This affects the
+    # initial inverse Hessian only. Secants determine subsequent curvature.
+    if size:
+        minor /= 4
+    a, b = major*major, minor*minor
+    tx, ty = (y, -x) if size else (D(1), D(10))
+    gain = (a-b)/(tx*tx + ty*ty)
+    h, u, v = b + gain*tx*tx, gain*tx*ty, b + gain*ty*ty
+    scale = max(2*abs(value), minor*size)
     return h/scale, u/scale, v/scale
 
 
