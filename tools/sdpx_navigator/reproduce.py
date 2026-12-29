@@ -4,7 +4,6 @@ import json
 import subprocess
 import sys
 from argparse import Namespace
-from decimal import Decimal
 from pathlib import Path
 
 
@@ -16,6 +15,7 @@ def main():
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    from bootlab.sdpx_o2 import cold_difference
     dest = args.output.absolute()
     if args.verify:
         from bootlab.sdpx_navigator import digests, options as settings, validate
@@ -54,10 +54,9 @@ def main():
     def cold(name, row, vector=False):
         phi, singlet = row["point"]
         solved, = run(name, "point", "--strict", "--phi", phi, "--singlet", singlet, vector=vector)
-        delta = abs(Decimal(solved["dual_objective"]) - Decimal(row["dual_objective"]))
-        if solved["point"] != row["point"] or solved["nav"] * row["nav"] <= 0 or delta >= Decimal("1e-15"):
+        if solved["point"] != row["point"] or solved["nav"] * row["nav"] <= 0:
             raise ValueError(f"{name}: cold and search solves disagree")
-        differences[name] = str(delta)
+        differences[name] = cold_difference(solved["dual_objective"], row["dual_objective"], name)
 
     run("mixed-point", "point")
     run("vector-point", "point", vector=True)

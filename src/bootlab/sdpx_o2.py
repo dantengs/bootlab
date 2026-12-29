@@ -2,7 +2,7 @@
 import json
 import os
 import subprocess
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 
 from .builtin import file_sha256
@@ -33,6 +33,15 @@ def validate_point(point, vector=False):
     phi, singlet = map(number, point)
     # SDPX checks this domain in the binary64 scan coordinates, even in exact point mode.
     require(0.5 < float(phi) < float(singlet) < 3, "expected 1/2 < Delta_phi < Delta_s < 3")
+
+
+def cold_difference(a, b, label):
+    """Compare before rounding, then keep the original 28-digit receipt format."""
+    with localcontext(Context(prec=185)) as ctx:
+        error = abs(number(a) - number(b))
+        require(error < Decimal("1e-15"), f"cold comparison failed at {label}")
+        ctx.prec = 28
+        return str(+error)
 
 
 def executable(program, sha256):
@@ -98,6 +107,13 @@ def launch(args, log, stall=None, *, exit_codes=(0,)):
     return code
 
 
+def block_count(cutoff, vector):
+    # S has even spins, T and A split all spins, V has all spins, and
+    # the isolated operators share one constant block.
+    spin = CUTOFFS[cutoff][1]
+    return spin // 2 + 1 + (1 if vector else 2) * (spin + 1) + 1
+
+
 def check_model(report, cutoff, vector):
     require(report["schema"] == "sdpx.benchmark.v1" and report["benchmark"] == "pmp_o2_3d" and
             report.get("bound", "navigator") == report["variant"] == "navigator" and report["precision"] == 512 and
@@ -105,6 +121,9 @@ def check_model(report, cutoff, vector):
             report["fields"] == ("phi" if vector else "phi,s") and report["axes"] == AXES and
             report["sigma_anchor"] == [0.515, 1.508], "wrong model, cutoffs, axes or normalization")
     require(report["evaluations"] == len(report["history"]) > 0, "incomplete evaluation history")
+    # Each continuum block has two parities. The isolated block has one.
+    expected = 2 * block_count(cutoff, vector) - 1
+    require(all(row.get("sampled") == expected for row in report["history"]), "wrong sampled block count")
 
 
 def check_export(path, report, point, vector=False):

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from bootlab import sdpx_navigator as nav, sdpx_trace as trace
-from bootlab.sdpx_o2 import AXES, CUTOFFS, executable, require
+from bootlab.sdpx_o2 import AXES, CUTOFFS, cold_difference, executable, require
 
 
 def check(folder):
@@ -66,10 +66,9 @@ def cold_pairs(folder, dest, program=None, sha256=None, threads=1):
                     and record["files"] == nav.digests(point), f"invalid cold receipt {key}")
             report = json.loads((point / "result.json").read_bytes())
             solved = nav.validate(point, report, **expected)
-            delta = abs(Decimal(solved["navigator"]) - Decimal(witness["navigator"]))
-            require(solved == record["summary"] and solved["point"] == witness["point"] and solved["side"] == side
-                    and delta < Decimal("1e-15"), f"cold comparison failed at {key}")
-            differences[key] = str(delta)
+            require(solved == record["summary"] and solved["point"] == witness["point"] and solved["side"] == side,
+                    f"cold comparison failed at {key}")
+            differences[key] = cold_difference(solved["navigator"], witness["navigator"], key)
     return differences
 
 

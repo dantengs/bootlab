@@ -44,9 +44,9 @@ def check_functional(proof, sampled):
     """Check the shape of a lifted functional. SDPX verifies positivity on the mixed polynomials."""
     # At odd Lambda, each of the seven rows has the same triangular number of derivatives.
     dimensions = {}
-    for cutoff, (_, spin) in o2.CUTOFFS.items():
+    for cutoff in o2.CUTOFFS:
         k = (cutoff + 1) // 2
-        blocks = 5 * spin // 2 + 4
+        blocks = o2.block_count(cutoff, False)
         dimensions[2 * blocks - 1] = (blocks, k * (k + 1) // 2)
     require(sampled in dimensions, "unknown mixed block count")
     blocks, n = dimensions[sampled]

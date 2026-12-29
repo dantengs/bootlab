@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
+from decimal import localcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -202,7 +203,7 @@ def make_row(positive=False, s="1.51136"):
     value = "0.2" if positive else "-0.2"
     residuals = dict(primal="1e-25", dual="1e-25", gap="0", complementarity="0", gap_limit="1e-16")
     attempt = dict(accepted=True, status="Solved", residuals=residuals, iterations=3)
-    return dict(point=["0.519088", s], accepted=True, status="Solved", cached=False, cruise=False,
+    return dict(point=["0.519088", s], accepted=True, status="Solved", cached=False, cruise=False, sampled=67,
                 warm_start=False, attempts=[attempt], iterations=3, objective=value, dual_objective=value,
                 nav=float(value), precision=512, gradient=["-1", "0"], proof=proof,
                 objective_offset="2", tol_gap="1e-16", tol_feas="1e-24", phase="POINT", tag="base",
@@ -217,6 +218,29 @@ def make_report(mode, rows):
 
 
 class Navigator(TempCase):
+    def test_cold_comparison_is_independent_of_caller_precision(self):
+        for precision in (8, 28, 190):
+            with self.subTest(precision=precision), localcontext() as ctx:
+                ctx.prec = precision
+                value = o2.cold_difference("1.234567891234567891234567891234e-18", "0", "x")
+                self.assertEqual(value, "1.234567891234567891234567891E-18")
+                o2.cold_difference("9.99999999999999999999999999999e-16", "0", "x")
+                with self.assertRaisesRegex(ValueError, "cold comparison failed"):
+                    o2.cold_difference("1.000000000000001", "1", "x")
+
+    def test_all_evaluations_use_the_requested_block_count(self):
+        for cutoff, counts in ((11, (67, 41)), (19, (127, 77)), (27, (157, 95))):
+            for vector, sampled in zip((False, True), counts):
+                report = make_report("trace", [make_row(), make_row()])
+                k_max, l_max = o2.CUTOFFS[cutoff]
+                report.update({"lambda": cutoff}, k_max=k_max, l_max=l_max, fields="phi" if vector else "phi,s")
+                for row in report["history"]:
+                    row["sampled"] = sampled
+                o2.check_model(report, cutoff, vector)
+                report["history"][-1]["sampled"] -= 2
+                with self.assertRaisesRegex(ValueError, "sampled block count"):
+                    o2.check_model(report, cutoff, vector)
+
     def test_auxiliary_candidate_keeps_the_mixed_model(self):
         row = make_row(True)
         row["sampled"] = 67
