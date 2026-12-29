@@ -171,7 +171,9 @@ The installed `bootlab navigator trace` command reproduced both `arc.json` files
 
 Each entry is one run on 24 physical EPYC 9755 cores. The two native columns use `total_s` with the node assignments exchanged. The installed runs were timed separately from process start to exit. All times include the search for an interior point, corrections and both sign checks. Queue time, builds and additional cold solves are excluded.
 
-## Two independent wide traces at Λ = 19
+## Optional wide trace commands at Λ = 19
+
+To obtain the minimum of Δφ with Δs free, run [`navigator left`](README.md#minimize-delta-phi-from-one-interior-point) alone. The commands below illustrate a separate contour calculation. No Λ = 19 closure result is claimed here.
 
 The forward run searches from the Σ anchor. The reverse run corrects a different starting point near the boundary. Neither has a prescribed number of steps. Use the indicated numbers of physical cores or adjust `--threads` to match each allocation.
 

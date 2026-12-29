@@ -78,7 +78,16 @@ python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 
 ## Minimize Delta phi from one interior point
 
-`left` minimizes Δφ subject to N(Δφ, Δs) ≤ 0. The singlet dimension Δs is free. Use a new output directory and the executable built above. The installed equivalent is `bootlab navigator left` with the same arguments, or with `--site SITE` in place of `--program` and `--sha256`.
+`left` minimizes Δφ subject to N(Δφ, Δs) ≤ 0. The singlet dimension Δs is free. This single command includes the search and all four cold checks. It uses one multithreaded SDPX process at a time, with no MPI, Skydive or contour tracing. Use a new output directory.
+
+For an installed site called `experiment`, set `program` and `sha256` in `[generators.sdpx-o2]` in the site's `site.toml`. On a node with 32 allocated cores run
+
+```bash
+bin/bootlab navigator left --site experiment --lambda 19 --threads 32 \
+  --phi 0.519088 --singlet 1.51136 --output minimum19
+```
+
+Read `minimum19/run.json`. A successful search has `verified=true`, `summary.status="LeftBoundaryEstimate"` and `summary.point=[Δφ, Δs]`. The following example runs from a checkout at Λ = 11 with the executable built above. The second command is an optional offline check.
 
 ```bash
 python3 -m bootlab.cli navigator left --program "$nav" --sha256 "$digest" \
@@ -118,6 +127,8 @@ The final (N, ∂N/∂Δs) was (−3.11 × 10⁻²⁸, −2.11 × 10⁻¹⁵) at
 As a separate check we started cold at each estimate with gap and feasibility tolerances 10⁻²⁷ and 10⁻³⁴. Four additional solves per cutoff gave centered gradient differences at displacements 10⁻⁸ and 10⁻⁹ for Λ = 11 and 19 respectively. The relative errors were 5.11 × 10⁻⁷ and 6.23 × 10⁻⁸. The two singlet probes gave positive local curvature estimates for Δφ as a function of Δs in both cases. These checks measure numerical consistency at fixed truncation.
 
 ## Follow a boundary
+
+This separate command samples a contour. The Λ = 19 examples give settings for exploratory scans. The measured left endpoints and slice brackets do not establish a closed loop.
 
 Use the same pinned program or a site's registered one. [Tracing and verification](TRACE.md) covers the prediction policies, tracing from a known point, open segments, independent cold sign comparisons and measurements.
 

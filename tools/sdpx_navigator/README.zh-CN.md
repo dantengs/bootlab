@@ -92,7 +92,16 @@ python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 
 ## 从一个内点最小化 Δφ
 
-`left` 在 N(Δφ, Δs) ≤ 0 下最小化 Δφ，Δs 可自由变化。使用上面构建的程序和新的输出目录。安装后可用 `bootlab navigator left`，也可用 `--site 站点名` 代替 `--program` 和 `--sha256`。
+`left` 在 N(Δφ, Δs) ≤ 0 下最小化 Δφ，Δs 可自由变化。一条命令完成搜索和四次冷启动复核。每次只运行一个多线程 SDPX 进程，无需 MPI、Skydive 或边界追踪。输出目录须为新目录。
+
+以已安装的 `experiment` 站点为例，在该站点 `site.toml` 的 `[generators.sdpx-o2]` 中填写 `program` 和 `sha256`。在分配了 32 核的节点上运行
+
+```bash
+bin/bootlab navigator left --site experiment --lambda 19 --threads 32 \
+  --phi 0.519088 --singlet 1.51136 --output minimum19
+```
+
+查看 `minimum19/run.json`。成功时 `verified=true`，`summary.status="LeftBoundaryEstimate"`，`summary.point` 按 [Δφ, Δs] 给出终点。下面演示从源码目录运行 Λ = 11 并显式指定程序。第二条命令可选，用于离线复核。
 
 ```bash
 python3 -m bootlab.cli navigator left --program "$nav" --sha256 "$digest" \
@@ -133,7 +142,7 @@ Python 外层使用 80 位十进制运算，一个常驻 [SDPX.rs](https://arxiv
 
 ## 追踪边界并复核
 
-从内点开始时，先运行 `left`，再用 `check_left.py --seed` 自动核验和传递终点。下面的两次计算使用同一程序、相同的谱和截断。第一步最小化 Δφ，第二步独立复算起步点并追踪整条边界。最后检查返回的 `status` 和 `closed`。
+需要沿零线采样时，可以另外使用 `trace`。以下示例用 `check_left.py --seed` 把已核验的左端传给追踪器。两个命令使用相同的程序、谱和截断。追踪器独立复算起步点，结束后请检查 `status` 和 `closed`。Λ = 19 的左端和切片实测只验证各自的目标，尚未验证闭合。
 
 ```bash
 set -euo pipefail

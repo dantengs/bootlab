@@ -2,9 +2,10 @@
 
 **bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
 The three-dimensional Ising examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables.
-The optional [O(2) Σ-navigator experiment](tools/sdpx_navigator/README.md) supports direct SDPX solves,
-[minimizing Δφ from an interior point](tools/sdpx_navigator/README.md#minimize-delta-phi-from-one-interior-point),
-sign brackets on slices, [boundary tracing](tools/sdpx_navigator/TRACE.md) and single-μ Skydive on the same mixed model.
+For the mixed O(2) model, [`bootlab navigator left`](tools/sdpx_navigator/README.md#minimize-delta-phi-from-one-interior-point)
+starts from one interior point, minimizes Δφ with Δs free and checks the result in four independent solves.
+It uses SDPX directly. [Point and slice solves](tools/sdpx_navigator/README.md),
+[contour tracing](tools/sdpx_navigator/TRACE.md) and single-μ Skydive are separate options.
 
 [中文说明](README.zh-CN.md) · [What's new](CHANGELOG.md) · [Quick start](#quick-start)
 
