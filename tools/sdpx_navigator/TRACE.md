@@ -103,7 +103,7 @@ done
 
 These are rounded endpoints. Use the strings in `run.json` for replay. The signs were checked at the two ends of each bracket. The separation between the observed crossings at Λ = 19 is about 30.1% of the separation at Λ = 11 along this particular slice. A slice alone cannot establish uniqueness or closure. At Λ = 19 the analytic gradient at the reference point agreed with four separate re-optimizations at displacements of ±10⁻⁹ to a relative error of 1.07 × 10⁻¹⁰ or less.
 
-## Wide traces at Λ = 11
+## Wide traces at Lambda 11
 
 The mixed model with `--wide --prediction relaxed` gave two open arcs starting at the same corrected point, approximately (0.519837973, 1.524978930). The internal scan domain is 1/2 < Δφ < Δs < 3.
 
@@ -113,6 +113,15 @@ The mixed model with `--wide --prediction relaxed` gave two open arcs starting a
 | +1 | 105 | 210 | 0.992955567 | 0.993280440 | Δs − Δφ ≈ 0.000325 |
 
 Both runs ended with `DomainEdge`. The 169 distinct points form an open polygonal path without self-intersections. There is no closing segment along the domain edge. These runs do not establish that no other component exists.
+
+The installed `bootlab navigator trace` command reproduced both `arc.json` files byte for byte. All recorded evaluations also agreed after excluding timing fields. A separate pair using `--prediction full` reached the same two stopping conditions with the same counts. Its largest absolute pointwise differences from relaxed prediction were below 9.73 × 10⁻⁹ in Δφ and 3.26 × 10⁻⁸ in Δs. These differences compare the two sampled paths, without controlling for physical truncation error.
+
+| Direction | Full, native (s) | Relaxed, native (s) | Relaxed, installed CLI (s) |
+|---:|---:|---:|---:|
+| −1 | 7,902.90 | 7,364.57 | 7,339.72 |
+| +1 | 1,950.30 | 1,822.62 | 1,714.74 |
+
+Each entry is one run on 24 physical EPYC 9755 cores. The two native columns use `total_s` with the node assignments exchanged. The installed runs were timed separately from process start to exit. All times include the search for an interior point, corrections and both sign checks. Queue time, builds and additional cold solves are excluded.
 
 ## Two independent wide traces at Λ = 19
 
