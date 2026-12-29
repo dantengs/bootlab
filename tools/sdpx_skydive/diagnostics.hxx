@@ -65,6 +65,34 @@ namespace bootlab_sdpx
       throw std::invalid_argument("Schur requires IFMA, verification requires Schur Q");
   }
 
+  // Counters and verification budgets belong to one solve, even when
+  // process-local allocation workspaces survive across requests.
+  inline void reset()
+  {
+    sdpx_dot::stats() = {};
+    sdpx_schur::stats() = {};
+    sdpx_q::entries = sdpx_q::verified = 0;
+    sdpx_chol::counts = {};
+    sdpx_pc::stats = {};
+    sdpx_pc::pc_local_stats() = {};
+    sdpx_pair::stats = {};
+    sdpx_pair::solves = {};
+    sdpx_xsolve::counts = {};
+    sdpx_xsolve::checked = sdpx_xsolve::distributed = 0;
+    sdpx_xsolve::max_error = 0;
+    bootlab_sdpx_step::stats() = {};
+    bootlab_sdpx_step::work = {};
+    bootlab_sdpx_step::congruences = {};
+    bootlab_sdpx_step::transform_error = 0;
+    bootlab_sdpx_step::checked_transforms = 0;
+    using namespace sdpx_tune;
+    iteration = 0;
+    std::fill_n(hits, counters, 0);
+    std::fill_n(seconds, stages, 0);
+    std::fill_n(block_seconds, limit, 0);
+    std::fill_n(occupancy, limit, 0);
+  }
+
   inline void report()
   {
     sdpx_tune::report();

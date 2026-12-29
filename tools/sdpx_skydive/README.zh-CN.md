@@ -21,6 +21,8 @@
 
 单节点 Linux 构建还支持 [O(2) 采样输入的内存传输](../sdpx_navigator/TRANSPORT.md)。文件输入默认保持原样。设置 `BOOTLAB_STAGE_TIMING=1` 后，`input_mean_s` 为构建和重置 SDP 的进程平均耗时，`nested_input_mean_s` 为已计入更新的部分，`panels_mean` 为每个进程平均装载次数。
 
+在同一 Run 中可以[复用 MPI 进程和各进程的内点变量](../sdpx_navigator/README.zh-CN.md#让-skydive-在一次-run-内常驻)。仅为采样 O(2) 示例提供这个选项，需显式启用。
+
 ## 构建并测试
 
 在 Linux 上使用 LF 换行的源码、Git、Python 3.12 及以上版本、支持 C++17 的 MPI 编译器和
@@ -50,7 +52,7 @@ JOBS=4 bash "$tool/build.sh" "$src" "$binary"
 ```
 
 安装器在临时目录试打补丁，核对 Git 文件摘要后才替换源码。请使用全新的检出目录。
-`--check` 只读核对 27 个修改文件和 20 个新增头文件。需要单独的基准程序时，在第二个全新检出目录执行
+`--check` 只读核对 31 个修改文件和 24 个新增头文件。需要单独的基准程序时，在第二个全新检出目录执行
 `install.py --beta-only`，再用 `build.sh` 写入另一个以 `_3.0sky` 结尾的文件。
 已有基准补丁的源码可以用 `--beta-applied` 继续安装。`build.sh` 的额外参数会传给 `waf configure`。
 运行 MPI 测试前需加载编译器和依赖库，确保已分配足够的计算资源。

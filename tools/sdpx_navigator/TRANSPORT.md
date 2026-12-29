@@ -17,6 +17,8 @@ transport = "memory"
 
 The default is `"files"`. Existing sites, direct `bootlab navigator` commands and unrelated generators keep their file interfaces. The driver rejects transport changes on resume. Complete older trajectories with their original binaries and site. A failed handoff stops the step. Select the file path in a separate site for a fresh comparison.
 
+[Resident execution](RESIDENT.md) optionally extends this transport to reuse an MPI allocation and checkpoint state between external steps. The two comparisons below use a fresh solver process per step.
+
 ## What moves
 
 1. At most three Rust workers live for one Run. Each fixes the Σ anchor once. For each center and positive displacement in the order `Delta_phi, Delta_s`, they evaluate the same crossing equations and pivot 119. The generator uses scalar values in place of derivative jets. The separate native navigator still uses the jets.

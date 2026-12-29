@@ -80,6 +80,9 @@ def check_build(config, binary, sha256):
             if (config.get("generators", {}).get("sdpx-o2", {}).get("transport") == "memory"
                     and image.find(b"BootLab memory panel is unavailable") < 0):
                 raise ValueError("memory transport requires a solver built with the SDPX panel reader")
+            if (config.get("generators", {}).get("sdpx-o2", {}).get("execution", "process") != "process"
+                    and image.find(b"BootLab session unavailable") < 0):
+                raise ValueError("resident execution requires the BootLab session solver")
             # Check individual getenv names for partially enabled builds.
             return (image.find(b"BOOTLAB_SDPX_IFMA batches=") >= 0,
                     *(image.find(key.encode()+b"\0") >= 0 for key in KEYS[3:]),

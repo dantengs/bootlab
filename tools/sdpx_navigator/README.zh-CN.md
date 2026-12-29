@@ -15,6 +15,20 @@
 
 [计时方法和复现命令](TRANSPORT.md)包括文件与内存两组完整的 `bootlab run`，使用相同分块权重和求解器。两轮交叉测量中，输入阶段从 181.44 秒降到 16.64 秒，端到端从 335.36 秒降到 170.06 秒。输入加速包括复用锚点、简化模型构造、格式转换和内存交接。固定新生成器、只改变末端交接方式的两组对照中，本地临时文件和内存分别用时 172.60 和 173.43 秒。内存交接每轮免写约 7.15 GB 的中间文件，单独看这一步没有观察到净提速。
 
+## 让 Skydive 在一次 Run 内常驻
+
+单节点内存传输还可以复用 MPI 进程和每个进程上的内点变量。先按下文构建 SDPX，并按[单 μ 内核说明](../sdpx_skydive/README.zh-CN.md)重新构建求解器。在新站点的 `[generators.sdpx-o2]` 中保留 `program` 和 `sha256`，设置以下选项，再登记求解器。
+
+```toml
+transport = "memory"
+execution = "resident"
+checkpoint_stride = 1
+```
+
+在 `run-left.toml` 的 `[skydive]` 中把 `block_timings` 设为 [L11.txt](../sdpx_skydive/weights/L11.txt) 的绝对路径。选择该站点后，照常执行 `bootlab run examples/o2-sdpx/run-left.toml`。每个 Run 启动一组 MPI 进程。运行结束即退出，没有后台服务。独立的 `bootlab navigator` 命令沿用 SDPX 原生路径。
+
+默认的 `execution = "process"` 仍逐次启动。选择 `resident` 后默认每步保留检查点。设为 `checkpoint_stride = 8` 时，首步、每个 8 的倍数步和正常停止处都保存完整快照，其他步在内存中延续。中途退出后用 `bootlab resume` 从已提交位置继续，最多重算 7 个已完成的中间步。终点始终保留所请求的解矩阵。详见[计时、恢复和限制](RESIDENT.md)。
+
 ## 构建独立程序
 
 以下命令从 BootLab 仓库根目录执行。需要 Python 3.12 以上、Git、Rust/Cargo、C 编译工具链、GMP、MPFR 和 Linux 的 OpenBLAS 开发文件。非标准 OpenBLAS 路径可通过 `OPENBLAS_LIB_DIR` 指定。为编译和运行准备兼容的系统库。

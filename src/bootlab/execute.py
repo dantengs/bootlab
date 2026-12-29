@@ -350,7 +350,8 @@ def run_sdpb(site: Site, node: Node, program: str, procs: int, sdp: Path, out_di
 
 
 def run_dynamical_sdp(site: Site, node: Node, procs: int, center: Path, neighbors: list, out_dir: Path,
-                      ck_dir: Path, solver: dict, dynamical: dict, state: dict, log: Path, program: str = None) -> int:
+                      ck_dir: Path, solver: dict, dynamical: dict, state: dict, log: Path, program: str = None,
+                      *, runner=None) -> int:
     """One dynamical_sdp call (site.dynamical_sdp, or program: a built-in model's generator may name its own).
     solver: SDPB options by flag name; dynamical: dynamical_sdp's own options;
     state: total_iterations, prev_step, prev_gradient, prev_hessian (flattened), hessian_guess (flattened),
@@ -365,6 +366,8 @@ def run_dynamical_sdp(site: Site, node: Node, procs: int, center: Path, neighbor
     nsv.write_text("".join(f"{p}\0" for p in neighbors))
     argv = solver_io.dynamical_argv(program, center, nsv, out_dir, ck_dir,
                                     solver, dynamical, state)
+    if runner is not None:
+        return runner(argv, procs, log)
     mem = node.mem_mb - site.driver_reserve_mb
     if node.others:
         # Every node needs the neighbour list and the out directory in the scratch (the checkpoint directory

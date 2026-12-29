@@ -39,9 +39,10 @@ namespace bootlab_stage
     Times elapsed{}, pending{};
     // Input construction is nested in solve(), sometimes within an update.
     // Keep these diagnostics separate from the disjoint per-update stages.
-    Clock::duration input{}, nested_input{};
+    Clock::duration input{}, nested_input{}, termination{};
     int panels = 0;
     Clock::time_point begin{}, last{};
+    long long work_begin = 0, work_end = 0;
   };
 
   inline State &state()
@@ -148,8 +149,12 @@ namespace bootlab_stage
       auto &s = state();
       if(!s.active) return;
       s.active = false;
-      if(!completed) return; // No update on the final termination check.
       const auto t = Clock::now();
+      if(!completed)
+        {
+          s.termination += t-s.begin;
+          return;
+        }
       charge(s,t);
       s.pending[total] = t-s.begin;
       for(int i=0; i<slots; ++i) s.elapsed[i] += s.pending[i];
@@ -184,6 +189,11 @@ namespace bootlab_stage
     local[slots+1] = std::chrono::duration<double>(s.nested_input).count();
     local[slots+2] = s.panels;
     MPI_Reduce(local,sums,slots+3,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
+    // Compare the last entrant and last finisher, only on a single
+    // node sharing one monotonic clock. Do not insert a timed barrier.
+    const long long bounds[]{s.work_begin, s.work_end};
+    long long latest[2]{};
+    MPI_Reduce(bounds,latest,2,MPI_LONG_LONG_INT,MPI_MAX,0,MPI_COMM_WORLD);
     if(El::mpi::Rank()!=0) return;
     const int ranks = El::mpi::Size();
     std::ostringstream out;
@@ -192,7 +202,12 @@ namespace bootlab_stage
         << s.iterations << ",\"ranks\":" << ranks
         << ",\"input_mean_s\":" << sums[slots]/ranks
         << ",\"nested_input_mean_s\":" << sums[slots+1]/ranks
-        << ",\"panels_mean\":" << sums[slots+2]/ranks;
+        << ",\"panels_mean\":" << sums[slots+2]/ranks
+        << ",\"last_workspace_s\":" << (latest[1]-latest[0])*1e-9
+        << ",\"root_to_last_workspace_s\":" << (latest[0]-s.work_begin)*1e-9
+        << ",\"root_updates_s\":" << local[total]
+        << ",\"root_termination_s\":" << std::chrono::duration<double>(s.termination).count()
+        << ",\"root_input_outside_s\":" << local[slots]-local[slots+1];
     for(int pass=0; pass<2; ++pass)
       {
         out << (pass ? ",\"mean_s\":{" : ",\"sum_s\":{");

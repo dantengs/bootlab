@@ -52,10 +52,18 @@ def generator_env():
 
 def generator(site):
     gen = site.generators.get("sdpx-o2", {})
-    if not isinstance(gen, dict) or set(gen) - {"transport"} != {"program", "sha256"}:
+    if not isinstance(gen, dict) or set(gen) - {"transport", "execution", "checkpoint_stride"} != {"program", "sha256"}:
         raise SystemExit("configure program and sha256 in site.toml [generators.sdpx-o2]")
     if gen.get("transport", "files") not in ("files", "memory"):
         raise SystemExit("SDPX transport must be files or memory")
+    mode = gen.get("execution", "process")
+    stride = gen.get("checkpoint_stride", 1)
+    if mode not in ("process", "mpi", "state", "resident"):
+        raise SystemExit("SDPX execution must be process, mpi, state or resident")
+    if mode != "process" and gen.get("transport") != "memory":
+        raise SystemExit("SDPX sessions require memory transport")
+    if type(stride) is not int or stride < 1 or (stride != 1 and mode not in ("state", "resident")):
+        raise SystemExit("positive checkpoint_stride required, use state or resident for values above 1")
     try:
         executable(gen["program"], gen["sha256"])
     except (OSError, ValueError, TypeError) as exc:

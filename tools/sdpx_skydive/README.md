@@ -33,6 +33,9 @@ and the machine. The reference scope is a **single node**.
 
 On Linux this build also supports the [opt-in O(2) memory reader](../sdpx_navigator/TRANSPORT.md). Ordinary files keep the default reader. With `BOOTLAB_STAGE_TIMING=1`, `input_mean_s` measures SDP construction and resets averaged across ranks, `nested_input_mean_s` is the portion already in updates and `panels_mean` counts panel loads per rank.
 
+[Resident execution for sampled O(2)](../sdpx_navigator/RESIDENT.md) can reuse
+one MPI job and each rank's interior-point state across calls. It is opt-in.
+
 ## Build and check
 
 Use a Linux checkout with LF line endings, Git, Python 3.12+, a C++17 MPI compiler and
@@ -63,8 +66,8 @@ JOBS=4 bash "$tool/build.sh" "$src" "$binary"
 ```
 
 The installer stages both patches in a temporary directory and checks Git blob IDs
-before replacing source files. Use a fresh checkout. `--check` only reads the 27 patched
-files and 20 added headers. To build the β-corrected reference use `--beta-only` on
+before replacing source files. Use a fresh checkout. `--check` reads the 31 patched
+files and 24 added headers. To build the β-corrected reference use `--beta-only` on
 a second fresh checkout, then run `build.sh` with a new output ending in `_3.0sky`.
 `--beta-applied` installs the remaining changes over that reference tree.
 Additional arguments to `build.sh` go to `waf configure`. Export the compiler, include

@@ -1,13 +1,14 @@
 diff --git a/src/dynamical_sdp/main.cxx b/src/dynamical_sdp/main.cxx
-index b8e13ec6bce080124fd61f7e1f7e85d898cb1d1f..a956f3dc4ad3060575f7dcef925db105261d75fc 100644
+index b8e13ec6bce080124fd61f7e1f7e85d898cb1d1f..7ccc78f42467eec5df1b531cc139caffaf016e97 100644
 --- a/src/dynamical_sdp/main.cxx
 +++ b/src/dynamical_sdp/main.cxx
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
 +#include "stage_timer.hxx"
++#include "session.hxx"
  //=======================================================================
  // Copyright 2014-2015 David Simmons-Duffin.
  // Distributed under the MIT License.
-@@ -6,6 +7,7 @@
+@@ -6,6 +8,7 @@
  //=======================================================================
 
  #include "Dynamical_Parameters.hxx"
@@ -15,46 +16,267 @@ index b8e13ec6bce080124fd61f7e1f7e85d898cb1d1f..a956f3dc4ad3060575f7dcef925db105
 
  #include <El.hpp>
 
-@@ -64,6 +66,7 @@ int main(int argc, char **argv)
+@@ -26,16 +29,17 @@ void write_block_timings(const fs::path &checkpoint_out,
+
+ void write_profiling(const fs::path &checkpoint_out, const Timers &timers);
+
++static void run_call(int argc, char **argv, const Environment &env, bool resident);
++
+ int main(int argc, char **argv)
+ {
++  bootlab_call::Lifetime life;
++  const bool resident = argc == 5 && std::string(argv[1]) == "--bootlab-session";
++  const std::string key = resident ? argv[2] : "";
+   Environment env(argc, argv);
+-
++  life.initialized = bootlab_call::now();
++  life.root = El::mpi::Rank()==0;
+   PrecParameters prec_parameter(argc, argv);
+-
+-  if(El::mpi::Rank() == 0)
+-    std::cout << "Elemental precision = " << prec_parameter.prec << "\n"
+-              << std::flush;
+-
+   Environment::set_precision(prec_parameter.prec);
+
+   /*
+@@ -62,11 +66,52 @@ int main(int argc, char **argv)
+   */
+
    try
++    {
++      if(resident && prec_parameter.prec != 512)
++        throw std::invalid_argument("BootLab session requires 512 bits");
++      life.ready = bootlab_call::now();
++      auto call = [&](int count, char **args)
++      {
++        bootlab_call::start(life.root);
++        if(life.root)
++          std::cout << "Elemental precision = " << prec_parameter.prec << "\n" << std::flush;
++        run_call(count, args, env, resident);
++        bootlab_call::report();
++      };
++      if(resident) bootlab_session::serve(key, call);
++      else call(argc, argv);
++      life.finish = bootlab_call::now();
++    }
++  catch(std::exception &e)
++    {
++      El::ReportException(e);
++      El::mpi::Abort(El::mpi::COMM_WORLD, 1);
++    }
++  catch(...)
++    {
++      El::mpi::Abort(El::mpi::COMM_WORLD, 1);
++    }
++}
++
++static void run_call(int argc, char **argv, const Environment &env, bool resident)
++{
++  if(resident) bootlab_sdpx::reset();
      {
        Dynamical_Parameters parameters(argc, argv);
 +      bootlab_sdpx::validate();
++      if(resident)
++        {
++          const auto &options = parameters.solver.solver_parameters;
++          auto &dir = bootlab_session::directory;
++          if(dir.empty()) dir = options.checkpoint_out;
++          if(!parameters.is_valid() || parameters.no_final_checkpoint
++             || options.precision != 512 || dir.empty() || options.checkpoint_in != dir
++             || options.checkpoint_out != dir || parameters.solver.external_corrector_Q)
++            throw std::invalid_argument("incompatible BootLab session request");
++        }
        if(!parameters.is_valid())
          {
-           return 0;
-@@ -182,8 +185,11 @@ int main(int argc, char **argv)
+-          return 0;
++          return;
+         }
+
+       //El::gmp::SetPrecision(parameters.solver.solver_parameters.precision);
+@@ -81,10 +126,14 @@ int main(int argc, char **argv)
+                     << parameters << std::endl;
+         }
+
++      bootlab_call::mark("parameters");
+       Block_Info block_info(env, parameters.sdp_path,
+                             parameters.solver.solver_parameters.checkpoint_in,
+                             parameters.proc_granularity, parameters.verbosity);
+
++      if(resident && block_info.block_timings_filename.empty())
++        throw std::invalid_argument("BootLab session requires fixed block timings");
++
+       // Only generate a block_timings file if
+       // 1) We are running in parallel
+       // 2) We did not load a block_timings file
+@@ -118,8 +167,11 @@ int main(int argc, char **argv)
+               timing_parameters.verbosity = Verbosity::none;
+             }
+           El::Matrix<int32_t> block_timings_ms;
++          const bool recorded = bootlab_call::recording;
++          bootlab_call::recording = false;
+           Timers timers(solve(block_info, timing_parameters, env, start_time,
+                               block_timings_ms));
++          bootlab_call::recording = recorded;
+
+           if(block_timings_ms.Height() == 0 && block_timings_ms.Width() == 0)
+             {
+@@ -182,8 +234,13 @@ int main(int argc, char **argv)
            //std::cout << "after copy_file \n " << std::flush;
          }
        El::Matrix<int32_t> block_timings_ms;
 +      bootlab_stage::start();
++      bootlab_call::mark("blocks");
        Timers timers(
          solve(block_info, parameters, env, start_time, block_timings_ms));
++      bootlab_call::mark("cleanup");
 +      bootlab_stage::report();
 +      bootlab_sdpx::report();
        if(parameters.verbosity >= Verbosity::debug)
          {
            try
+@@ -198,13 +255,5 @@ int main(int argc, char **argv)
+             }
+         }
+     }
+-  catch(std::exception &e)
+-    {
+-      El::ReportException(e);
+-      El::mpi::Abort(El::mpi::COMM_WORLD, 1);
+-    }
+-  catch(...)
+-    {
+-      El::mpi::Abort(El::mpi::COMM_WORLD, 1);
+-    }
++  bootlab_call::mark("diagnostics");
+ }
+diff --git a/src/dynamical_sdp/solve.cxx b/src/dynamical_sdp/solve.cxx
+index 8fe6cb682b2f3efd604d6797df8346020246879d..6099529553d6070831e76625ef4dcf395f2bf4c1 100644
+--- a/src/dynamical_sdp/solve.cxx
++++ b/src/dynamical_sdp/solve.cxx
+@@ -1,4 +1,5 @@
+ #include "Dynamical_Parameters.hxx"
++#include "session.hxx"
+ #include "dynamical_solve/dynamical_solve.hxx"
+ #include "sdpb_util/ostream/set_stream_precision.hxx"
+
+@@ -25,6 +26,7 @@ Timers solve(const Block_Info &block_info,
+   Scoped_Timer solve_timer(timers, "dynamical_sdp.solve");
+
+   El::Grid grid(block_info.mpi_comm.value);
++  bootlab_call::mark("grid");
+
+   Scoped_Timer read_sdp_timer(timers, "read_sdp");
+   SDP sdp(parameters.sdp_path, block_info, grid, timers);
+@@ -35,12 +37,14 @@ Timers solve(const Block_Info &block_info,
+              "or exclude z from --writeSolution arguments.");
+     }
+   read_sdp_timer.stop();
++  bootlab_call::mark("input");
+
+   Scoped_Timer solver_ctor_timer(timers, "Dynamical_Solver.ctor");
+   Dynamical_Solver solver(parameters.solver, parameters.verbosity,
+                           parameters.require_initial_checkpoint, block_info,
+                           grid, sdp.dual_objective_b.Height());
+   solver_ctor_timer.stop();
++  bootlab_call::mark("constructor");
+   bool update_sdp = false;
+
+   const boost::property_tree::ptree parameters_tree(
+@@ -51,10 +55,12 @@ Timers solve(const Block_Info &block_info,
+                                        / "externalParamStep.txt");
+   const auto iterations_json_path
+     = parameters.out_directory / "iterations.json";
++  bootlab_call::mark("setup");
+   Dynamical_Solver_Terminate_Reason reason(solver.run_dynamical(
+     env, parameters.solver, parameters.verbosity, sdp, parameters_tree,
+     block_info, grid, iterations_json_path, timers, update_sdp, extParamStep,
+     block_timings_ms));
++  bootlab_call::mark("loop_end");
+
+   if(parameters.verbosity >= Verbosity::regular && El::mpi::Rank() == 0)
+     {
+@@ -76,20 +82,40 @@ Timers solve(const Block_Info &block_info,
+                 << '\n';
+     }
+
+-  if(reason == Dynamical_Solver_Terminate_Reason::SIGTERM_Received
+-     || !parameters.no_final_checkpoint)
+-    {
+-      solver.save_checkpoint(
+-        parameters.solver.solver_parameters.checkpoint_out,
+-        parameters.verbosity, parameters_tree);
+-    }
++  const bool terminated = reason == Dynamical_Solver_Terminate_Reason::SIGTERM_Received;
++  auto checkpoint = [&]()
++  {
++    bootlab_call::mark("write_begin");
++    solver.save_checkpoint(parameters.solver.solver_parameters.checkpoint_out,
++                           parameters.verbosity, parameters_tree);
++    bootlab_call::mark("write_end");
++  };
++  if(terminated || (!parameters.no_final_checkpoint && !bootlab_session::interactive))
++    checkpoint();
+
+   auto runtime = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::high_resolution_clock::now() - start_time)
+                    .count();
++  const bool stepped = reason == Dynamical_Solver_Terminate_Reason::UpdateSDPs;
++  const bool summary_only = bootlab_session::defer_matrices && stepped;
++  bootlab_call::mark(summary_only ? "summary" : "matrices");
+   save_solution(solver, reason, runtime, parameters.out_directory,
+-                parameters.write_solution, block_info.block_indices,
+-                sdp.normalization, parameters.verbosity, extParamStep);
++                summary_only ? Write_Solution{} : parameters.write_solution,
++                block_info.block_indices, sdp.normalization, parameters.verbosity, extParamStep);
++  bootlab_call::mark("output");
++  if(bootlab_session::use_state && !terminated)
++    {
++      const bool publish = bootlab_session::publish();
++      bootlab_call::mark("decision");
++      if(!publish && !stepped)
++        throw std::runtime_error("terminal result requires a binary checkpoint");
++      if(publish) checkpoint();
++      if(stepped)
++        {
++          bootlab_session::snapshot.transfer(solver, block_info, true);
++          bootlab_call::mark("snapshot");
++        }
++    }
+   if(reason == Dynamical_Solver_Terminate_Reason::SIGTERM_Received)
+     {
+       if(El::mpi::Rank() == 0)
 diff --git a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
-index 1a4566baea07004b40122aa6f606f5f94ffc8fa9..475b24a1220bf8fb8b657d166a91e31e2f2b06ad 100644
+index 1a4566baea07004b40122aa6f606f5f94ffc8fa9..f45fb3b3e8f473bf80d85c5c68a06af8e470f469 100644
 --- a/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
 +++ b/src/dynamical_solve/Dynamical_Solver/Dynamical_Solver.cxx
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  #include "dynamical_solve/Dynamical_Solver.hxx"
 +#include "tuning.hxx"
++#include "resident.hxx"
 
  Dynamical_Solver::Dynamical_Solver(
    const Dynamical_Solver_Parameters &dynamical_parameters,
-@@ -23,6 +24,8 @@ Dynamical_Solver::Dynamical_Solver(
-   if(!load_checkpoint(dynamical_parameters.solver_parameters.checkpoint_in,
-                       block_info, verbosity, require_initial_checkpoint))
+@@ -20,9 +22,16 @@ Dynamical_Solver::Dynamical_Solver(
+                     block_info.num_points.size(), grid),
+       current_generation(0)
+ {
+-  if(!load_checkpoint(dynamical_parameters.solver_parameters.checkpoint_in,
+-                      block_info, verbosity, require_initial_checkpoint))
++  bootlab_call::mark("load_begin");
++  const bool cached = bootlab_session::restore(*this, block_info);
++  const bool loaded = cached || load_checkpoint(
++    dynamical_parameters.solver_parameters.checkpoint_in,
++    block_info, verbosity, require_initial_checkpoint);
++  bootlab_call::mark(cached ? "memory" : loaded ? "disk" : "cold");
++  if(!loaded)
      {
 +      if(sdpx_tune::lift || sdpx_tune::ridge)
 +        throw std::invalid_argument("a warm-start shift requires a loaded solution");
        X.set_zero();
        Y.set_zero();
        for(auto &block : x.blocks)
-@@ -42,6 +45,35 @@ Dynamical_Solver::Dynamical_Solver(
+@@ -42,6 +51,35 @@ Dynamical_Solver::Dynamical_Solver(
          dynamical_parameters.solver_parameters.initial_matrix_scale_dual);
      }
 
@@ -371,18 +593,38 @@ index 36f324324db6677fc5776fa0c38686958034bfa1..9f0823911b994b8280b08e4187fab8b0
 
    grad_x = dx;
 diff --git a/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx b/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx
-index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad4f271bbf 100644
+index e656b5aa784905cac5e37cce9d39eeab85f543f1..a1f84f25d6aaa69a92a2c2dc0a2a7a276a192394 100644
 --- a/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx
 +++ b/src/dynamical_solve/Dynamical_Solver/run_dynamical.cxx
-@@ -1,3 +1,7 @@
+@@ -1,3 +1,8 @@
 +#include "residual.hxx"
 +#include "b_cache.hxx"
 +#include "stage_timer.hxx"
++#include "session.hxx"
 +#include "basis_cache.hxx"
  #include "dynamical_solve/Dynamical_Solver.hxx"
  #include "sdp_solve/sdp_solve.hxx"
  #include "sdp_solve/SDP_Solver.hxx"
-@@ -176,11 +180,16 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+@@ -131,12 +136,18 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+
+   Scoped_Timer initialize_bigint_syrk_context_timer(timers,
+                                                     "bigint_syrk_context");
++  bootlab_call::mark("workspace_create");
++  if(bootlab_stage::state().enabled && env.num_nodes()==1)
++    bootlab_stage::state().work_begin = bootlab_call::now();
+   auto bigint_syrk_context = initialize_bigint_syrk_context(
+     env, block_info, sdp,
+     dynamical_parameters.solver_parameters.max_shared_memory_bytes, verbosity);
++  if(bootlab_stage::state().enabled && env.num_nodes()==1)
++    bootlab_stage::state().work_end = bootlab_call::now();
+   initialize_bigint_syrk_context_timer.stop();
+
+   initialize_timer.stop();
++  bootlab_call::mark("initialized");
+   auto last_checkpoint_time(std::chrono::high_resolution_clock::now());
+
+   if(El::mpi::Rank() == 0)
+@@ -176,11 +187,17 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
          }
      }
 
@@ -392,6 +634,7 @@ index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad
    El::BigFloat mu;
 +  sdpx_b::Storage opt_b(sdp.free_var_matrix.blocks);
 +  sdpx_basis::Cache opt_bases(sdp.bilinear_bases);
++  bootlab_call::mark("updates_begin");
    for(;; ++iteration)
      {
 +      sdpx_tune::iteration=int(iteration);
@@ -399,7 +642,17 @@ index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad
        Scoped_Timer iteration_timer(timers,
                                     "iter_" + std::to_string(iteration));
        if(verbosity >= Verbosity::trace && El::mpi::Rank() == 0)
-@@ -222,9 +231,11 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+@@ -213,7 +230,9 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+           .count()
+         >= dynamical_parameters.solver_parameters.checkpoint_interval);
+       // Time varies between cores, so follow the decision of the root.
++      if(bootlab_session::disconnected()) checkpoint_now = 2;
+       El::mpi::Broadcast(checkpoint_now, 0, El::mpi::COMM_WORLD);
++      if(checkpoint_now == 2) throw bootlab_session::Disconnected{};
+       if(checkpoint_now == true)
+         {
+           Scoped_Timer save_timer(timers, "save_checkpoint");
+@@ -222,9 +241,11 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
              parameter_properties);
            last_checkpoint_time = std::chrono::high_resolution_clock::now();
          }
@@ -411,7 +664,7 @@ index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad
        {
          Scoped_Timer cholesky_decomposition_timer(timers,
                                                    "choleskyDecomposition");
-@@ -232,22 +243,38 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+@@ -232,22 +253,38 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
          cholesky_decomposition(Y, Y_cholesky, block_info, "Y");
        }
 
@@ -451,7 +704,7 @@ index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad
        bool terminate_now, is_primal_and_dual_feasible;
        compute_feasible_and_termination(
          dynamical_parameters.solver_parameters, primal_error(), dual_error,
-@@ -313,6 +340,18 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+@@ -313,6 +350,18 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
            iteration_timer.start_time(), Q_cond_number, max_block_cond_number,
            max_block_cond_number_name, verbosity);
 
@@ -470,6 +723,14 @@ index e656b5aa784905cac5e37cce9d39eeab85f543f1..5d48b4161e6eddbe6c112c3103df2dad
        if(update_sdp)
          {
            terminate_reason = Dynamical_Solver_Terminate_Reason::UpdateSDPs;
+@@ -320,6 +369,7 @@ Dynamical_Solver_Terminate_Reason Dynamical_Solver::run_dynamical(
+         }
+     }
+
++  bootlab_call::mark("updates_end");
+   if(El::mpi::Rank() == 0)
+     std::cout << "hess_BFGS_updateQ = " << hess_BFGS_updateQ << "\n"
+               << std::flush;
 diff --git a/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx b/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx
 index 1577a7b6495a0f6d5e4e0853af95c631e8d714ea..81679cd750c2496e15e1cd3e29cdc537f6398ae6 100644
 --- a/src/dynamical_solve/Dynamical_Solver_Terminate_Reason.hxx
@@ -496,6 +757,71 @@ index c7cdc4b17123b49d404cdb03a7a363ef867bdcce..9e592a0ddbb3eadc45a7f6a58c79f321
      case Dynamical_Solver_Terminate_Reason::SIGTERM_Received:
        os << "SIGTERM signal received";
        break;
+diff --git a/src/sdp_solve/Archive_Reader.hxx b/src/sdp_solve/Archive_Reader.hxx
+index 94b3c7cda41b1fcc754fe6a70106058e6741b4fc..177f964a2e53309e04aff5fe504e2a5be8c9a22c 100644
+--- a/src/sdp_solve/Archive_Reader.hxx
++++ b/src/sdp_solve/Archive_Reader.hxx
+@@ -14,6 +14,8 @@
+
+ struct Archive_Reader : public std::streambuf
+ {
++  // Keep the mapping alive until libarchive has released its reader.
++  std::shared_ptr<void> panel;
+   std::unique_ptr<archive, int (*)(archive *)> ptr;
+   std::array<char, 8192> buffer;
+   archive_entry *entry_ptr;
+diff --git a/src/sdp_solve/Archive_Reader/Archive_Reader.cxx b/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
+index 32100c40f29b9a15bfa86dc69efc56c75fc1ed9e..38c5171f92ba64198d8170e4c129d3542e9225d2 100644
+--- a/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
++++ b/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
+@@ -1,10 +1,19 @@
+ #include "../Archive_Reader.hxx"
+
++#include "sdpx_memory.hxx"
+ #include <stdexcept>
+
+ Archive_Reader::Archive_Reader(const std::filesystem::path &filename)
+     : ptr(archive_read_new(), archive_read_free)
+ {
++#ifdef __linux__
++  if(filename.extension().string().rfind(".blmem-", 0) == 0)
++    {
++      panel = bootlab_memory::open_panel(ptr.get(), filename.filename().string());
++      setg(buffer.data(), buffer.data(), buffer.data());
++      return;
++    }
++#endif
+   if(archive_read_support_filter_all(ptr.get()) != ARCHIVE_OK
+      || archive_read_support_format_all(ptr.get()) != ARCHIVE_OK
+      || archive_read_open_filename(ptr.get(), filename.c_str(), 10240)
+diff --git a/src/sdp_solve/SDP/SDP/SDP.cxx b/src/sdp_solve/SDP/SDP/SDP.cxx
+index 326132ca349b89df8db3db287b43055c5fdeaa23..c187fde19f92cde8c7875d547b5a6ef6b6608303 100644
+--- a/src/sdp_solve/SDP/SDP/SDP.cxx
++++ b/src/sdp_solve/SDP/SDP/SDP.cxx
+@@ -1,6 +1,7 @@
+ #include "assign_bilinear_bases_dist.hxx"
+ #include "set_bases_blocks.hxx"
+ #include "sdp_solve/SDP.hxx"
++#include "stage_timer.hxx"
+
+ #include "sdpb_util/assert.hxx"
+ #include "sdpb_util/copy_matrix.hxx"
+@@ -25,6 +26,7 @@ SDP::SDP(const fs::path &sdp_path, const Block_Info &block_info,
+          const El::Grid &grid, Timers &timers)
+ {
+   Scoped_Timer timer(timers, "SDP_ctor");
++  bootlab_stage::InputScope read_input;
+   read_objectives(sdp_path, grid, objective_const, dual_objective_b, timers);
+   // normalization will be used only at rank=0
+   if(El::mpi::Rank() == 0)
+@@ -38,6 +40,7 @@ SDP::SDP(const fs::path &sdp_path, const Block_Info &block_info,
+ void SDP::reset(const fs::path &sdp_path, const Block_Info &block_info, const El::Grid &grid, Timers& timers)
+ {
+   Scoped_Timer timer(timers, "SDP_reset");
++  bootlab_stage::InputScope read_input;
+   read_objectives(sdp_path, grid, objective_const, dual_objective_b, timers);
+   // normalization will be used only at rank=0
+   if(El::mpi::Rank() == 0)
 diff --git a/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx b/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx
 index 36b85dfe8212becf3ea1c1744343ae7389a823c2..7f8e995660649d2e9c92d28c94e61143f47030ec 100644
 --- a/src/sdp_solve/SDP_Solver/run/bigint_syrk/BigInt_Shared_Memory_Syrk_Context.hxx
@@ -1360,68 +1686,3 @@ index dcf9cab256d211678300a5acc8086ff3a851b567..5480902c2fcc9dffae73d5064a459164
 +  const auto lambda=min_eigenvalue(a,-gamma);
 +  return -gamma/lambda;
 +}
-diff --git a/src/sdp_solve/Archive_Reader.hxx b/src/sdp_solve/Archive_Reader.hxx
-index 94b3c7cda41b1fcc754fe6a70106058e6741b4fc..177f964a2e53309e04aff5fe504e2a5be8c9a22c 100644
---- a/src/sdp_solve/Archive_Reader.hxx
-+++ b/src/sdp_solve/Archive_Reader.hxx
-@@ -14,6 +14,8 @@
-
- struct Archive_Reader : public std::streambuf
- {
-+  // Keep the mapping alive until libarchive has released its reader.
-+  std::shared_ptr<void> panel;
-   std::unique_ptr<archive, int (*)(archive *)> ptr;
-   std::array<char, 8192> buffer;
-   archive_entry *entry_ptr;
-diff --git a/src/sdp_solve/Archive_Reader/Archive_Reader.cxx b/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
-index 32100c40f29b9a15bfa86dc69efc56c75fc1ed9e..38c5171f92ba64198d8170e4c129d3542e9225d2 100644
---- a/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
-+++ b/src/sdp_solve/Archive_Reader/Archive_Reader.cxx
-@@ -1,10 +1,19 @@
- #include "../Archive_Reader.hxx"
-
-+#include "sdpx_memory.hxx"
- #include <stdexcept>
-
- Archive_Reader::Archive_Reader(const std::filesystem::path &filename)
-     : ptr(archive_read_new(), archive_read_free)
- {
-+#ifdef __linux__
-+  if(filename.extension().string().rfind(".blmem-", 0) == 0)
-+    {
-+      panel = bootlab_memory::open_panel(ptr.get(), filename.filename().string());
-+      setg(buffer.data(), buffer.data(), buffer.data());
-+      return;
-+    }
-+#endif
-   if(archive_read_support_filter_all(ptr.get()) != ARCHIVE_OK
-      || archive_read_support_format_all(ptr.get()) != ARCHIVE_OK
-      || archive_read_open_filename(ptr.get(), filename.c_str(), 10240)
-diff --git a/src/sdp_solve/SDP/SDP/SDP.cxx b/src/sdp_solve/SDP/SDP/SDP.cxx
-index 326132ca349b89df8db3db287b43055c5fdeaa23..c187fde19f92cde8c7875d547b5a6ef6b6608303 100644
---- a/src/sdp_solve/SDP/SDP/SDP.cxx
-+++ b/src/sdp_solve/SDP/SDP/SDP.cxx
-@@ -1,6 +1,7 @@
- #include "assign_bilinear_bases_dist.hxx"
- #include "set_bases_blocks.hxx"
- #include "sdp_solve/SDP.hxx"
-+#include "stage_timer.hxx"
-
- #include "sdpb_util/assert.hxx"
- #include "sdpb_util/copy_matrix.hxx"
-@@ -25,6 +26,7 @@ SDP::SDP(const fs::path &sdp_path, const Block_Info &block_info,
-          const El::Grid &grid, Timers &timers)
- {
-   Scoped_Timer timer(timers, "SDP_ctor");
-+  bootlab_stage::InputScope read_input;
-   read_objectives(sdp_path, grid, objective_const, dual_objective_b, timers);
-   // normalization will be used only at rank=0
-   if(El::mpi::Rank() == 0)
-@@ -38,6 +40,7 @@ SDP::SDP(const fs::path &sdp_path, const Block_Info &block_info,
- void SDP::reset(const fs::path &sdp_path, const Block_Info &block_info, const El::Grid &grid, Timers& timers)
- {
-   Scoped_Timer timer(timers, "SDP_reset");
-+  bootlab_stage::InputScope read_input;
-   read_objectives(sdp_path, grid, objective_const, dual_objective_b, timers);
-   // normalization will be used only at rank=0
-   if(El::mpi::Rank() == 0)

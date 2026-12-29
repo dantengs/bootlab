@@ -9,6 +9,10 @@ The same finite mixed-correlator problem supports two independent paths.
 
 [Single-node memory transfer and end-to-end timings](TRANSPORT.md) covers the optional direct path. The file path remains the default.
 
+For the sampled Skydive path, [one MPI session per Run](RESIDENT.md) can keep
+the solver processes alive and reuse the interior-point variables between calls.
+It also supports an explicit checkpoint interval in external steps.
+
 ## Build the host program
 
 Run from a BootLab checkout on Linux. Use Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR, and OpenBLAS development files. Set `OPENBLAS_LIB_DIR` for a nonstandard OpenBLAS location. The build and runtime libraries must be compatible with the compute host.

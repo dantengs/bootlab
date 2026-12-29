@@ -25,8 +25,13 @@ class Comparison(unittest.TestCase):
             (root / "driver.log").write_text(line * 2)
             with self.assertRaises(ValueError):
                 tx.weights_digest(root, path)
-            with self.assertRaisesRegex(ValueError, "weights"):
-                tx.measure(ROOT / "examples/o2-sdpx/run-left.toml", root / "out")
+            # Users pin block_timings in the example for benchmarks. Never
+            # launch an actual solver from selftest when that card was edited.
+            card = root / "unweighted.toml"
+            card.write_text("[skydive]\n")
+            with patch.object(tx.subprocess, "run") as launch, self.assertRaisesRegex(ValueError, "weights"):
+                tx.measure(card, root / "out")
+            launch.assert_not_called()
             self.assertFalse((root / "out").exists())
 
     def test_timers_and_critical_worker(self):

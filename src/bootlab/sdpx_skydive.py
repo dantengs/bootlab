@@ -1,13 +1,15 @@
-"""Fixed O(2) sampled model. Only generation and conversion differ from the usual single-mu Run."""
+"""Fixed O(2) sampled model with optional single-node worker lifetimes."""
 from contextlib import ExitStack
 import json
+import os
+import shutil
 import sys
 import tarfile
 import time
 
-from . import execute, inputs, run_identity, sdpx_memory, sdpx_sampled, skydive
+from . import execute, inputs, run_identity, sdpx_memory, sdpx_sampled, sdpx_session, skydive
 from .errors import StepFailed
-from .sdpx_o2 import AXES, executable, generator, require, validate_point
+from .sdpx_o2 import AXES, executable, file_sha256, generator, require, validate_point
 from .skydive_journal import save_json
 
 
@@ -59,8 +61,22 @@ class Skydive(skydive.Run):
         super().__init__(problem, site, node, run_dir, scratch)
         self.gen = generator(site)
         self.transport = self.gen.get("transport", "files")
+        self.execution = self.gen.get("execution", "process")
+        self.stride = self.gen.get("checkpoint_stride", 1)
+        self.session = None
+        self.pending = []
+        self.costs = {}
+        self.weights = None
         if self.transport == "memory" and (node.multi or sys.platform != "linux"):
             raise SystemExit("SDPX memory transport requires a single Linux node")
+        if self.execution != "process":
+            if not getattr(site, "dynamical_sdp_sha256", None) or not self.opts.get("block_timings"):
+                raise SystemExit("SDPX sessions require a pinned solver and fixed block_timings")
+            if self.opts.get("large_steps") or "oldSchurDir" in self.p.run.get("dynamical", {}):
+                raise SystemExit("SDPX sessions do not support jump rollback or oldSchurDir")
+            if self.p.run.get("solver", {}).get("noFinalCheckpoint"):
+                raise SystemExit("SDPX sessions require final checkpoints")
+            self.weights = file_sha256(self.opts["block_timings"])
         self.pmp2sdp = "bootlab.sdpx_memory" if self.transport == "memory" else "bootlab.sdpx_sampled"
         self.workers = None
         self.times = {}
@@ -71,6 +87,10 @@ class Skydive(skydive.Run):
                 raise SystemExit("SDPX generator changed since the first solve")
             if pin.get("transport", "files") != self.transport:
                 raise SystemExit("SDPX transport changed since the first solve")
+            if (pin.get("execution", "process"), pin.get("checkpoint_stride", 1)) != (self.execution, self.stride):
+                raise SystemExit("SDPX session settings changed since the first solve")
+            if pin.get("weights") != self.weights:
+                raise SystemExit("SDPX block timings changed since the first solve")
             self.layout = pin["layout"]
             if self.layout is None and self.records():
                 raise SystemExit("missing SDPX basis layout for this trajectory")
@@ -81,28 +101,50 @@ class Skydive(skydive.Run):
             self._save_layout(None)
 
     def _save_layout(self, layout):
-        save_json(self.pin, dict(sha256=self.gen["sha256"], transport=self.transport, layout=layout))
+        save_json(self.pin, dict(sha256=self.gen["sha256"], transport=self.transport, layout=layout,
+                                 execution=self.execution, checkpoint_stride=self.stride, weights=self.weights))
         self.layout = layout
 
     def versions(self):
         return dict(super().versions(), generator=self.gen["program"], generator_in="host",
-                    generator_sha256=self.gen["sha256"], sdpx_transport=self.transport)
+                    generator_sha256=self.gen["sha256"], sdpx_transport=self.transport,
+                    sdpx_execution=self.execution, checkpoint_stride=self.stride)
 
     def loop(self, *args, **kwargs):
         if self.transport == "files":
             return super().loop(*args, **kwargs)
-        self.workers = sdpx_memory.Workers()
-        try:
-            return super().loop(*args, **kwargs)
-        finally:
-            self.workers.close()
-            self.workers = None
+        self.costs = {"loop_begin_ns": time.monotonic_ns()}
+        with ExitStack() as stack:
+            stack.callback(self.pending.clear)
+            self.workers = sdpx_memory.Workers()
+            stack.callback(setattr, self, "workers", None)
+            stack.callback(self.workers.close)
+            self.session = sdpx_session.Session(self)
+            self.backend.runner = self.session
+            stack.callback(setattr, self.backend, "runner", None)
+            stack.callback(setattr, self, "session", None)
+            stack.callback(self.session.close, failed=True)
+            result = super().loop(*args, **kwargs)
+        if os.environ.get("BOOTLAB_STAGE_TIMING") == "1":
+            self.costs["loop_end_ns"] = time.monotonic_ns()
+            save_json(self.dir / "sdpx-driver.json", self.costs)
+        return result
+
+    def finish(self, *args, **kwargs):
+        if self.pending:
+            raise SystemExit("unpublished resident steps, resume from the last committed checkpoint")
+        if self.session is not None:
+            self.session.close()
+        return super().finish(*args, **kwargs)
 
     def sdp_size(self, center):
         return sdpx_memory.SIZE if self.transport == "memory" else execute.sdp_size(center)
 
     def step(self, n, x, state, procs):
-        self.times = {"transport": self.transport}
+        self.times = {"transport": self.transport, "execution": self.execution}
+        self.costs.setdefault("first_step_ns", time.monotonic_ns())
+        if self.execution != "process" and not self.session:
+            raise StepFailed("SDPX resident execution needs a Run loop")
         start = time.monotonic()
         with ExitStack() as stack:
             self.stack, self.panels = stack, {}
@@ -123,11 +165,103 @@ class Skydive(skydive.Run):
         save_json(self.dir / "steps" / str(n) / "generator" / "timing.json", self.times)
         return result
 
-    def solve(self, *args, **kwargs):
-        t = time.monotonic()
-        result = super().solve(*args, **kwargs)
-        self.times["solve_s"] = time.monotonic() - t
+    def solve(self, x, state, sdps, procs, solver, dynamical, out, logs, started, *, step=None, read_stderr=True):
+        t = self.times["solve_begin_ns"] = time.monotonic_ns()
+        result, seconds = super().solve(x, state, sdps, procs, solver, dynamical, out, logs, started,
+                                        step=step, read_stderr=read_stderr)
+        if self.session is not None:
+            self.session.commit(x, step, result.dive)
+            if self.execution != "process":
+                seconds = round(time.time() - started, 1)
+        end = self.times["solve_end_ns"] = time.monotonic_ns()
+        self.times["solve_s"] = (end - t) * 1e-9
+        return result, seconds
+
+    def match_checkpoint(self, bits):
+        if self.execution != "process":
+            # A cold resume can remove the active checkpoint directory.
+            weights = self.ck / "block_timings"
+            if not weights.exists():
+                self.ck.mkdir(exist_ok=True)
+                shutil.copyfile(self.opts["block_timings"], weights)
+            if file_sha256(weights) != self.weights:
+                raise StepFailed("active checkpoint block timings changed")
+        return super().match_checkpoint(bits)
+
+    def records(self):
+        return super().records() + len(self.pending)
+
+    def keep_generation(self, procs, bits):
+        if self.session and not self.session.durable:
+            return None
+        start = time.monotonic()
+        done = super().keep_generation(procs, bits)
+        self.times["retain_s"] = time.monotonic() - start
+        if self.execution != "process" and (not done or done["generation"] == self.session.before):
+            raise StepFailed("missing new resident checkpoint")
+        return done
+
+    def _timed(self, name, func, *args, **kwargs):
+        start = time.monotonic()
+        result = func(*args, **kwargs)
+        self.costs[name] = self.costs.get(name, 0) + (time.monotonic() - start)
         return result
+
+    def _discard_step(self, sdir):
+        return self._timed("discard_s", super()._discard_step, sdir)
+
+    def keep_endpoint(self, *args):
+        result = self._timed("endpoint_s", super().keep_endpoint, *args)
+        self._publish_optimum()
+        return result
+
+    def keep_checkpoint(self):
+        # An optimum outside the acceptance criteria has no endpoint to copy.
+        self._publish_optimum()
+        return super().keep_checkpoint()
+
+    def _publish_optimum(self):
+        if self.pending and self.pending[-1].get("verdict") == "optimal":
+            self._timed("journal_s", self._publish)
+
+    def save_solve(self, *args):
+        return self._timed("receipt_s", super().save_solve, *args)
+
+    def record(self, line, *, preserve_checkpoint=False):
+        return self._timed("journal_s", self._record, line, preserve_checkpoint)
+
+    def _record(self, line, preserve_checkpoint):
+        if not self.pending and (not self.session or self.session.durable):
+            return super().record(line, preserve_checkpoint=preserve_checkpoint)
+        # One writer. Never expose a journal prefix with no matching checkpoint.
+        # A crash before replace leaves the old journal and its kept/<k> intact.
+        run_identity.verify(self.p, self.dir, [])
+        self.pending.append(line)
+        # With a batched optimum the preceding row has no snapshot. Losing
+        # scratch before the endpoint copy must replay the entire batch.
+        if self.session.durable and line.get("verdict") != "optimal":
+            self._publish()
+
+    def _publish(self):
+        count = self.records()
+        self.ck_store.kept_layout(self.ck_store.record_path(count), self.node, self.pending[-1]["procs"])
+        journal = self.dir / "solves.jsonl"
+        new = journal.with_suffix(".new")
+        with new.open("wb") as f:
+            f.write(journal.read_bytes().rstrip(b"\n") + b"\n")
+            for row in self.pending:
+                f.write(json.dumps(row).encode() + b"\n")
+        new.replace(journal)
+        self.pending.clear()
+        self.ck_store.prune(count, self.opts.get("keep_checkpoints", inputs.KEEP_CHECKPOINTS))
+
+    def _step_failed(self, e, *args):
+        if self.session and self.execution != "process":
+            self.session.close(failed=True)
+            if self.pending or not self.session.durable:
+                raise SystemExit(f"{e}. Resume after committed record {super().records()} "
+                                 f"({len(self.pending)} volatile steps)") from e
+        return super()._step_failed(e, *args)
 
     def make_pmps(self, n, x, bits):
         t = time.monotonic()

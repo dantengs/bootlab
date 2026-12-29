@@ -8,6 +8,9 @@
 # without them its slots are the cores of the step's cpuset. On SIGTERM (scancel, the time limit) mpirun signals
 # the ranks, which write their checkpoint, and waits 25 s before SIGKILL (Open MPI's default is 1 s; Slurm's
 # KillWait on the development cluster is 30 s).
+if [[ ${BOOTLAB_STAGE_TIMING:-} == 1 && -n ${EPOCHREALTIME:-} ]]; then
+    printf 'BOOTLAB_NODE_START %s\n' "$EPOCHREALTIME" >&2
+fi
 for v in ${!SLURM_@} ${!PMIX_@} ${!PMI_@}; do unset "$v"; done
 export OMPI_MCA_plm=isolated OMPI_MCA_pml=ob1 OMPI_MCA_btl=vader,self OMPI_MCA_odls_base_sigkill_timeout=25
 exec "$@"

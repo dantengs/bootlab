@@ -39,11 +39,11 @@ def measure(card, output):
     output.mkdir(parents=True)
     env = dict(os.environ, BOOTLAB_STAGE_TIMING="1", BOOTLAB_RUNS=str(output / "runs"))
     with (output / "run.log").open("x") as log:
-        start = time.monotonic()
+        start = time.monotonic_ns()
         proc = subprocess.run([sys.executable, "-Bu", "-m", "bootlab.cli", "run", card],
                               stdout=log, stderr=subprocess.STDOUT, env=env)
-        elapsed = time.monotonic() - start
-    data = dict(code=proc.returncode, real=elapsed)
+        end = time.monotonic_ns()
+    data = dict(code=proc.returncode, real=(end - start)*1e-9, start_ns=start, end_ns=end)
     (output / "measurement.json").write_text(json.dumps(data) + "\n")
     proc.check_returncode()
     result, = output.glob("runs/*/result.json")
@@ -144,9 +144,10 @@ def inspect(output, mode):
     return data, history, files, rows, card
 
 
-def compare(files_dir, memory_dir, csv_path=None):
-    a, old, raw, x, ca = inspect(files_dir, "files")
-    b, new, direct, y, cb = inspect(memory_dir, "memory")
+def require_same(first, second):
+    """Compare the entire physical trajectory independently of the packaging of an SDP."""
+    a, old, raw, _, ca = first
+    b, new, direct, _, cb = second
     require(ca == cb and a["endpoint"] == b["endpoint"] and a["gap"] == b["gap"], "different cards or endpoints")
     for k in ("weights_sha256", "inputs", "solution_sha256"):
         require(a[k] == b[k], f"different {k}")
@@ -158,6 +159,14 @@ def compare(files_dir, memory_dir, csv_path=None):
         for k in r.keys() | s.keys():
             if k not in ("node", "seconds"):
                 require(k in r and k in s and r[k] == s[k], f"{k} differs at call {i}")
+
+
+def compare(files_dir, memory_dir, csv_path=None):
+    first = inspect(files_dir, "files")
+    second = inspect(memory_dir, "memory")
+    require_same(first, second)
+    a, old, _, x, _ = first
+    b, _, _, y, _ = second
     if csv_path:
         with csv_path.open("x", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=["transport", *x[0]])
