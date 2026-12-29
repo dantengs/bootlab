@@ -2,6 +2,12 @@
 
 [Build and basic commands](README.md) · [中文说明](README.zh-CN.md) · [Receipt checker](check_trace.py)
 
+This trace adapts the three-dimensional Ising example in [Yongjun Xu, SDPX.rs, §4.6](https://arxiv.org/pdf/2612.33256#page=38) and [Fig. 8](https://arxiv.org/pdf/2612.33256#page=39).
+[Appendix B](https://arxiv.org/pdf/2612.33256#page=47) gives the original scan settings.
+Special thanks to Yongjun Xu for publishing the paper and the [source code](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563/benchmarks/pmp_ising3d/ising3d_navigator_rs).
+For the Σ-navigator and O(2) crossing equations see [Reehorst et al.](https://arxiv.org/abs/2104.09518) and [Kos et al.](https://arxiv.org/abs/1504.07997).
+The measurements below use BootLab's O(2) adaptation. [BibTeX for the paper, software and methods](references.bib).
+
 The navigator value N depends on Δφ and Δs. In this convention a negative certified primal upper bound supports an allowed point. A positive certified dual lower bound supports an excluded point. The tangent follows the numerical contour N ≈ 0 using the two derivatives of N. The two offset solves provide the sign checks.
 
 ## Run a trace
