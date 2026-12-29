@@ -134,6 +134,27 @@ python3 tools/sdpx_navigator/check_trace.py trace --cold cold-pairs
 
 表中端点四舍五入。复算使用 `run.json` 中的完整数字串。该截面两处变号位置的间距在 Λ = 19 时约为 Λ = 11 的 30.1%。单条截面不足以判断零点唯一性或边界是否闭合。
 
+## Λ = 11 的扩展扫描结果
+
+在混合模型上用 `--wide --prediction relaxed` 向两个方向追踪。共同的首个校正点约为 (0.519837973, 1.524978930)。
+
+| 方向 | 边界点数 | 两侧见证数 | 末点 Δφ | 末点 Δs | 停止时距扫描域边缘的余量 |
+|---:|---:|---:|---:|---:|---|
+| −1 | 65 | 130 | 0.919572075 | 2.999725171 | 3 − Δs ≈ 0.000275 |
+| +1 | 105 | 210 | 0.992955567 | 0.993280440 | Δs − Δφ ≈ 0.000325 |
+
+两条轨迹都以 `DomainEdge` 结束。去掉重复的首点，共有 169 个不同的校正点。按顺序连接后折线无自交，远端保持开放。这组计算没有得到闭合岛，也不能排除其他分支。
+
+## 在 Λ = 19 独立追踪两个方向
+
+沿用上文的 `nav` 和 `digest`。正向从 Σ 锚点出发，反向从边界附近另取一个初值再校正。两条轨迹都没有指定步数。请在计算节点上按实际分配的物理核数设置 `--threads`。
+
+```bash
+run19=(python3 -m bootlab.cli navigator trace --program "$nav" --sha256 "$digest" --wide --prediction relaxed --lambda 19)
+"${run19[@]}" --threads 48 --direction 1 --output forward19
+"${run19[@]}" --threads 32 --direction -1 --phi 0.51897 --singlet 1.51136 --output reverse19
+```
+
 ## 用同一个模型运行 Skydive
 
 在独立站点的 `site.toml` 里登记主机程序。若使用加速内核，先将本节的表加到新的基础站点副本，再按[登记步骤](../sdpx_skydive/README.zh-CN.md)生成 `off`、`next` 各自的站点，避免修改已经登记的站点收据。

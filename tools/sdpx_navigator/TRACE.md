@@ -97,6 +97,33 @@ done
 
 These are rounded endpoints. Use the strings in `run.json` for replay. The signs were checked at the two ends of each bracket. The separation between the observed crossings at Λ = 19 is about 30.1% of the separation at Λ = 11 along this particular slice. A slice alone cannot establish uniqueness or closure. At Λ = 19 the analytic gradient at the reference point agreed with four separate re-optimizations at displacements of ±10⁻⁹ to a relative error of 1.07 × 10⁻¹⁰ or less.
 
+## Wide traces at Λ = 11
+
+The mixed model with `--wide --prediction relaxed` gave two open arcs starting at the same corrected point, approximately (0.519837973, 1.524978930). The internal scan domain is 1/2 < Δφ < Δs < 3.
+
+| Direction | Samples | Sign checks | Last Δφ | Last Δs | Stopping condition |
+|---:|---:|---:|---:|---:|---|
+| −1 | 65 | 130 | 0.919572075 | 2.999725171 | 3 − Δs ≈ 0.000275 |
+| +1 | 105 | 210 | 0.992955567 | 0.993280440 | Δs − Δφ ≈ 0.000325 |
+
+Both runs ended with `DomainEdge`. The 169 distinct points form an open polygonal path without self-intersections. There is no closing segment along the domain edge. These runs do not establish that no other component exists.
+
+## Two independent wide traces at Λ = 19
+
+The forward run searches from the Σ anchor. The reverse run corrects a different starting point near the boundary. Neither has a prescribed number of steps. Use the indicated numbers of physical cores or adjust `--threads` to match each allocation.
+
+```bash
+export PYTHONPATH="$PWD/src"
+run19=(python3 -m bootlab.cli navigator trace --program "$nav" --sha256 "$digest" --wide --prediction relaxed --lambda 19)
+"${run19[@]}" --threads 48 --direction 1 --output forward19
+"${run19[@]}" --threads 32 --direction -1 --phi 0.51897 --singlet 1.51136 --output reverse19
+
+for run in forward19 reverse19; do
+  python3 tools/sdpx_navigator/check_trace.py "$run" --cold "${run}-cold" \
+    --program "$nav" --sha256 "$digest" --threads 32
+done
+```
+
 ## Measured local-window example
 
 On the same mixed Λ = 11 problem, 24 physical cores of an EPYC 9755, no interpolation, the two policies each traced 42 points and 84 witnesses. Both crossed the Δφ window. The two machines exchanged roles for the second pair. The first pair used the native driver and the second used the BootLab CLI. Times use the native report's `total_s` in both pairs, excluding the Python wrapper. The optional open-arc replay was unnecessary for these mixed runs.
