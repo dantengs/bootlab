@@ -85,7 +85,7 @@ def command(program, threads, cutoff, vector=False, mode="point", strict=False):
             *(["--vector-only"] if vector else [])]
 
 
-def launch(args, log, stall=None):
+def launch(args, log, stall=None, *, exit_codes=(0,)):
     """SDPX owns the thread pool. It must never inherit an MPI world from the driver."""
     env = generator_env()
     out, err = log.with_suffix(".out"), log.with_suffix(".err")
@@ -97,7 +97,8 @@ def launch(args, log, stall=None):
                 from .execute import wait_watched
                 export = Path(args[args.index("--export") + 1])
                 code = wait_watched(proc, [out, err, export.parent, export], stall, "SDPX generator", log)
-    require(code == 0, f"exit {code}, see {err}")
+    require(code in exit_codes, f"exit {code}, see {err}")
+    return code
 
 
 def check_model(report, cutoff, vector):

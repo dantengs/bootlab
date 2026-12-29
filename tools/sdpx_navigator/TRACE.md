@@ -1,0 +1,69 @@
+# Follow a zero of the O(2) Σ-navigator
+
+[Build and basic commands](README.md) · [中文说明](README.zh-CN.md) · [Receipt checker](check_trace.py)
+
+The navigator value N depends on Δφ and Δs. In this convention a negative certified primal upper bound supports an allowed point. A positive certified dual lower bound supports an excluded point. The tangent follows the numerical contour N ≈ 0 using the two derivatives of N. The two offset solves provide the sign checks.
+
+## Run a trace
+
+Build the pinned program with this branch's [build.sh](build.sh). In a compute allocation use one process and the requested number of threads. Set `nav` and `digest` to the reviewed executable and its SHA-256. Every output directory must be new.
+
+```bash
+export PYTHONPATH="$PWD/src"
+cmd=(python3 -m bootlab.cli navigator trace)
+opts=(--program "$nav" --sha256 "$digest" --threads 24)
+"${cmd[@]}" "${opts[@]}" --output trace --prediction relaxed
+
+# Start near the result of the mixed-correlator Skydive left search.
+"${cmd[@]}" "${opts[@]}" --output from-left --direction -1 --arc-steps 3 \
+  --phi 0.51695684425377168041465 --singlet 1.476536176945699815077314
+
+# Separate phi-only example, seeded near the upper slice crossing.
+"${cmd[@]}" "${opts[@]}" --output vector-arc --vector-only --direction -1 \
+  --arc-steps 3 --prediction relaxed --phi 0.519088 --singlet 1.5187952008853944
+```
+
+For an existing site, `--site NAME` replaces `--program ... --sha256 ...`. It uses the registered `[generators.sdpx-o2]` executable. A trace runs the SDPX navigator directly. Skydive's MPI process grid and barrier state are independent of this command.
+
+Without a seed the program searches for an interior point using BFGS (a quasi-Newton method) from (0.515, 1.508), then corrects a ray to the first root. Specifying both coordinates starts near a root and skips BFGS. After scaling the axes using [the native chart](o2.patch), it predicts along the tangent and corrects along the normal. The adaptive step is at most 0.36 in chart units. `--direction -1` reverses orientation. The seed and search coordinates use binary64, even with 512-bit solves. For a high-precision point evaluation use `navigator point` with decimal strings.
+
+| `--prediction` | Prediction at Λ = 11 | Gap / feasibility |
+|---|---|---|
+| `full` (default) | 512 bits | 10⁻¹⁶ / 10⁻²⁴ |
+| `relaxed` | 512 bits | 10⁻⁸ / 10⁻¹² |
+| `mixed` | 256 bits | 10⁻⁸ / 10⁻¹² |
+
+Only BFGS trials and the initial prediction of each correction permit cruise settings or interpolation. `--cheb-nodes` defaults to 0. Set 2 to 512 nodes to allow Chebyshev interpolation inside its window. A rejected fast trial must have a direct fallback at identical coordinates. Every retained root and both sign tests require direct evaluation at 512 bits with the target tolerances. At Λ = 11 the allowed root residual is 10⁻⁸ and the scaled normal correction is at most 0.005. The signed offset magnitude in the chart is the larger of 10⁻⁴ and four times the estimated correction. Both the gradient and the displacement use the scaled chart.
+
+## Check and interpret
+
+```bash
+checker=tools/sdpx_navigator/check_trace.py
+python3 "$checker" trace
+# Optionally solve the first, leftmost sampled and last sign pairs again.
+# Provide a separate directory outside the trace and an explicitly trusted executable.
+python3 "$checker" trace --cold cold-pairs "${opts[@]}"
+# Recheck these same outputs offline, without the executable.
+python3 "$checker" trace --cold cold-pairs
+```
+
+The file `run.json` records the requested options, program digest, output hashes and verification. `result.json` is the raw report and `arc.json` contains the ordered roots with decimal coordinates, gradients, navigator values and both witnesses. Each evaluation index is zero-based in `result.json/history`. If a witness fails, the native code can recheck the pair with fresh scaling at the same coordinates after tracing. The checker keeps both attempts, checks which witness was used and rejects a moved or incomplete pair. Cold comparisons start independent point solves at gap 10⁻²⁰ and feasibility 10⁻²⁸. They require the same point, side and an absolute difference below 10⁻¹⁵. Repeated selected indices are checked once.
+
+- `Closed` requires the native closure checks, including orientation, distance, winding and matching normals. Even then this is a numerically traced contour at finite cutoff.
+- `WindowExit` ends after a corrected point exceeds `--max-phi` (default 0.535). It is an **open arc**.
+- `StepLimit` is accepted as a verified segment only when the user explicitly requested `--arc-steps N` and the result contains the seed root plus N advances. An accidental default step limit fails verification.
+
+For the two permitted open results, the native process reports exit 2 and `accepted=false`. BootLab can report success for a verified segment while preserving `closed=false`, the original status and the exit code. A failed correction, missing proof, rejected final solve or inconsistent geometry fails the command. Keep failed output for inspection. The witness checker validates numerical receipts and does not reconstruct interval proofs.
+
+## Measured example
+
+On the same mixed Λ = 11 problem, 24 physical cores of an EPYC 9755, no interpolation, the two policies each traced 42 points and 84 witnesses. Both crossed the Δφ window. The two machines exchanged roles for the second pair. The first pair used the native driver and the second used the BootLab CLI. Times use the native report's `total_s` in both pairs, excluding the Python wrapper. The optional open-arc replay was unnecessary for these mixed runs.
+
+| Policy | Pair A | Pair B | Evaluations | Interior-point iterations |
+|---|---:|---:|---:|---:|
+| Full | 745.41 s | 742.97 s | 249 | 7,885 |
+| Relaxed | 705.24 s | 701.30 s | 249 | 7,274 |
+
+The relaxed mean was 5.50% lower. The largest absolute differences by sample index were 4.59 × 10⁻¹⁰ in Δφ and 5.75 × 10⁻⁹ in Δs (rounded up). These measure differences between sampled points. They are not bounds on the true curve. The six extra strict solves agreed in sign with differences in N below 1.27 × 10⁻²¹. Single trials of `mixed` took 834.89 s with no interpolation and 831.22 s with 24 nodes. These needed eight and six fallbacks, respectively. The faster choice may change with the model, hardware or cutoff.
+
+The separate four-point vector-only segment required two pair rechecks after a primal spectral margin failure. All four roots stayed fixed and all eight witnesses passed. The first point was also the leftmost sample, so there were four distinct strict comparisons. The leftmost point on a sampled arc need not minimize Δφ continuously.

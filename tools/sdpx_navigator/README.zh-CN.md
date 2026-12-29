@@ -80,6 +80,25 @@ python3 tools/sdpx_navigator/reproduce.py "${opts[@]}" --output suite
 python3 tools/sdpx_navigator/reproduce.py --verify --output suite
 ```
 
+## 追踪边界并复核
+
+沿用上文的程序路径和摘要，也可用 `--site 站点名` 替代 `--program` 和 `--sha256`。以下命令在计算节点运行，每个输出目录应当是新目录。
+
+```bash
+"${cmd[@]}" trace "${opts[@]}" --prediction relaxed --output trace
+python3 tools/sdpx_navigator/check_trace.py trace
+# 用独立冷启动重算首点、最左采样点和末点的两侧，重复序号只算一次
+python3 tools/sdpx_navigator/check_trace.py trace --cold cold-pairs "${opts[@]}"
+# 已有上述输出时可离线复核
+python3 tools/sdpx_navigator/check_trace.py trace --cold cold-pairs
+```
+
+默认从 Σ 锚点做 BFGS 搜索，再沿射线找第一个零点。指定 `--phi` 和 `--singlet` 可从已知边界附近接续。`--direction -1` 反向追踪，`--arc-steps 3` 请求起点和随后三个点。搜索坐标为双精度浮点数，独立的 `point` 模式支持完整十进制输入。
+
+预测有三种设置。默认 `full` 使用 512 位和目标容差。`relaxed` 保留 512 位并放宽预测容差，`mixed` 把预测降到 256 位。可选 `--cheb-nodes 24` 在有效范围内允许预测插值。每个记录点和法向两侧的符号检查均使用 512 位直接求解。单侧见证失败时，在同一对坐标重新缩放后复算，原记录保留。两侧均成功才能通过复核。
+
+`arc.json` 给出按顺序排列的点、梯度和两侧证据，`result.json` 保留原始评估，`run.json` 记录程序版本、参数和复核结果。`WindowExit` 表示越过 Δφ 窗口，`StepLimit` 仅在达到显式指定的步数时可作为一段轨迹通过。两者均为开放弧段，保留原程序退出码 2 和 `closed=false`。`verified=true` 仅确认这批数值记录满足要求。详见[接续示例、验收条件和实测数据](TRACE.md)。
+
 ## 用同一个模型运行 Skydive
 
 在独立站点的 `site.toml` 里登记主机程序。若使用加速内核，先将本节的表加到新的基础站点副本，再按[登记步骤](../sdpx_skydive/README.zh-CN.md)生成 `off`、`next` 各自的站点，避免修改已经登记的站点收据。
@@ -108,6 +127,6 @@ python3 tools/sdpx_skydive/audit.py "$run_dir/endpoint/sdp/c" "$run_dir/endpoint
 
 依据 [Kos 等的 O(N) 交叉方程](https://arxiv.org/abs/1504.07997)取 N = 2。参考坐标取自 [Chester 等](https://arxiv.org/abs/1912.03324)，这里的外场只含 φ、s。S、T 分别是单态和无迹对称张量，取偶自旋。反对称张量 A 取奇自旋，矢量 V 取所有自旋。非零自旋 ℓ 的最低维数是 ℓ + 1。S、V 各保留一个孤立标量 s、φ，其余标量从 3 开始，T 标量从 1/2 开始。共享的算符乘积展开系数满足 λφφs = λφsφ，保留自由的 λsss/λφφs 比值和半正定松弛。`--vector-only` 只用 φ 四点函数并保留交换的 s。
 
-Λ 限制导数总阶 m + 2n。Λ = 11 的径向截断为 14，自旋上限为 12。Σ 正规化的权重在锚点 (0.515, 1.508) 固定，采样偏移为 0.05、0.4、1.5、4、10、22。关闭插值与低精度巡航。直接 SDPX 命令还暴露上游的 Λ = 19、27，本文的数值验证只覆盖 Λ = 11。
+Λ 限制导数总阶 m + 2n。Λ = 11 的径向截断为 14，自旋上限为 12。Σ 正规化的权重在锚点 (0.515, 1.508) 固定，采样偏移为 0.05、0.4、1.5、4、10、22。默认关闭插值与低精度巡航，追踪时可单独启用预测加速。直接 SDPX 命令还暴露上游的 Λ = 19、27，本文的数值验证只覆盖 Λ = 11。
 
 Σ-Navigator 记作 N。负的原始可行上界支持允许，正的对偶可行下界支持排除。两种关联函数组合的 Σ 正规化不同。核验检查数值解与见证报告，并对单点重算互补量。未独立重建全部正性证书，未估计有限截断的物理误差。参见 [SDPX 许可](LICENSE-SDPX)和[上游声明](NOTICE-SDPX)。

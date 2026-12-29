@@ -7,7 +7,7 @@ from pathlib import Path
 from . import sdpx_o2 as o2
 from .sdpx_o2 import number, require
 
-MODES = ("point", "center", "slice", "check", "profile", "taylor", "panels")
+MODES = ("point", "center", "slice", "check", "profile", "taylor", "panels", "trace")
 # The two small replays reproduce the five-point sign profile and the Taylor remainder experiment.
 REPLAYS = {
     "profile": [(0.519088, s) for s in (1.49, 1.50, 1.51, 1.515, 1.519)],
@@ -31,8 +31,14 @@ def sign(row):
 
 
 def check_row(row, gap, feas, vector):
-    require(row["accepted"] is True and row["status"] == "Solved" and row["precision"] == 512 and
-            row["cached"] is False and row["cruise"] is False and row["attempts"], "incomplete solve")
+    require(row["precision"] == 512 and row["cached"] is False and row["cruise"] is False, "incomplete solve")
+    check_solve(row, gap, feas, vector)
+    if row.get("proof"):
+        sign(row)
+
+
+def check_solve(row, gap, feas, vector, *, trace=False):
+    require(row["accepted"] is True and row["status"] == "Solved" and row["attempts"], "incomplete solve")
     o2.validate_point(row["point"], vector)
     require(len(row["gradient"]) == 2 and all(number(v).is_finite() for v in row["gradient"]), "invalid gradient")
     r = row["residuals"]
@@ -41,15 +47,15 @@ def check_row(row, gap, feas, vector):
             attempts[-1]["residuals"] == r and row["iterations"] == sum(a["iterations"] for a in attempts),
             "solve and retry history disagree")
     for key, tol in (("tol_gap", gap), ("tol_feas", feas)):
-        require(abs(number(row[key]) / D(tol) - 1) < D("1e-149"), "wrong solver tolerance")
+        rounding = D("1e-72") if row["precision"] == 256 else D("1e-149")
+        require(abs(number(row[key]) / D(tol) - 1) < rounding, "wrong solver tolerance")
     p, d, limit = number(row["objective"]), number(row["dual_objective"]), number(r["gap_limit"])
-    require(p * d > 0 and row["nav"] == float(d), "primal and dual objectives disagree")
+    # A trace root may have a gap straddling zero. Only the two offset solves supply signs.
+    require((trace or p * d > 0) and row["nav"] == float(d), "primal and dual objectives disagree")
     require(all(0 <= number(r[k]) <= number(row["tol_feas"]) for k in ("primal", "dual")), "infeasible solve")
     require(0 < limit <= number(row["tol_gap"]) * max(1, abs(p), abs(d)) and
             all(0 <= number(r[k]) <= limit for k in ("gap", "complementarity")) and abs(p - d) <= limit,
             "gap or complementarity over tolerance")
-    if row.get("proof"):
-        sign(row)
 
 
 def check_gradient(rows, cutoff):
@@ -173,7 +179,11 @@ def validate(folder, report, *, mode, cutoff, threads, vector, point, outside, s
 
 
 def solve(folder, program, settings):
-    mode, point = settings["mode"], settings["point"]
+    mode = settings["mode"]
+    if mode == "trace":
+        from . import sdpx_trace
+        return sdpx_trace.run(folder, program, settings)
+    point = settings["point"]
     args = o2.command(program, settings["threads"], settings["cutoff"], settings["vector"], mode, settings["strict"])
     if mode in REPLAYS:
         replay = folder / "points.json"
@@ -223,6 +233,11 @@ def options(args):
     require(not args.strict or mode == "point", "--strict is for cold point solves")
     require(mode == "slice" or args.outside is None, "--outside is for slice")
     require(mode != "panels" or (not args.vector_only and args.cutoff == 11), "panels needs mixed Lambda 11")
+    from . import sdpx_trace
+    if mode == "trace":
+        return sdpx_trace.options(args)
+    require(all(getattr(args, key, None) is None for key in sdpx_trace.TRACE_OPTIONS),
+            "boundary tracing options require trace")
     point, outside = None, None
     if mode in ("point", "slice", "check", "panels"):
         point = [args.phi if args.phi is not None else o2.REFERENCE[0],
@@ -286,4 +301,6 @@ def add_parser(sub):
     p.add_argument("--singlet", help="Delta_s as a decimal (default 1.51136)")
     p.add_argument("--outside", help="outside Delta_s for a slice, above or below --singlet (default 1.72)")
     p.add_argument("--strict", action="store_true", help="point only, set gap 1e-20 and feasibility 1e-28")
+    from . import sdpx_trace
+    sdpx_trace.add_options(p)
     p.set_defaults(fn=run)
