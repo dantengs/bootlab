@@ -1,0 +1,22 @@
+format = "bootlab-spectrum/1"
+default_above_unitarity = "0"
+
+[[gap]]
+channel = "S"
+spins = [0]
+delta = "3"
+
+[[gap]]
+channel = "V"
+spins = [0]
+delta = "3"
+
+[[isolated]]
+channel = "S"
+spin = 0
+delta = "Delta_s"
+
+[[isolated]]
+channel = "V"
+spin = 0
+delta = "Delta_phi"

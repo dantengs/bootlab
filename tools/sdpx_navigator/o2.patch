@@ -1,0 +1,501 @@
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
+index e360152ab5d2b57c8d42af71e5f0d7210a0ba9e3..1eb20eba85d53c569e1b4c966040dd14a8a4f6bd 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/blocks.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! Three-dimensional crossing vectors and radial pole recursion.
+ use crate::{jet::Field, NavConfig};
+ use rayon::prelude::*;
+@@ -876,7 +877,11 @@ pub(crate) fn build_ising_blocks<T: Field>(
+
+     // Helper: construct z2-even-l-even 2x2 block at even spin l
+     let make_even_2x2 = |l: usize| -> (Vec<T>, Vec<Vec<Vec<Poly<T>>>>) {
+-        let e1 = &g1.table[l / 2];
++        let e1 = &g1.table[if g1.table.len() == cfg.l_max + 1 {
++            l
++        } else {
++            l / 2
++        }];
+         let f_m_ds = convolve_entry::<T>(g1, e1, false, ds, cfg);
+         let f_m_de = convolve_entry::<T>(g1, e1, false, de, cfg);
+         let f_m_av = convolve_entry::<T>(g1, e1, false, d_avg, cfg);
+@@ -1047,3 +1052,102 @@ pub(crate) fn build_ising_blocks<T: Field>(
+
+     (unit, blocks)
+ }
++
++// Kos et al., arXiv:1504.07997 (2.8), N=2. Row order 1,2,3[,4,5,6,7].
++// The five common rows (2,4,5,6,7) already include the shared OPE coefficient.
++// leading_r_derivs_3d carries (-1)^l, in particular for the A sector.
++pub(crate) fn build_o2_blocks<T: Field>(
++    phi: T,
++    singlet: T,
++    g: &ConformalBlockTable<T>,
++    g2: &ConformalBlockTable<T>,
++    g3: &ConformalBlockTable<T>,
++    cfg: NavConfig,
++) -> (Vec<T>, Vec<NavBlock<T>>) {
++    let (parent, mut blocks) = build_ising_blocks(phi, singlet, g, g2, g3, cfg);
++    let no = cfg.n_odd;
++    let ne = cfg.n_even;
++    let n = if cfg.vector_only {
++        2 * no + ne
++    } else {
++        cfg.n_comp + no + ne
++    };
++    let mut unit = vec![T::zero(); no];
++    unit.extend_from_slice(&parent[..no]);
++    unit.extend(identity_convolved_vec(true, phi, cfg));
++    if !cfg.vector_only {
++        unit.extend_from_slice(&parent[no..]);
++    }
++    assert_eq!(unit.len(), n);
++    let ns = cfg.l_max / 2 + 1;
++    let iso = blocks.len() - 1;
++    let lift = |f: &[Poly<T>], h: &[Poly<T>]| {
++        let mut v = vec![Poly::zero(); no];
++        v.extend_from_slice(&f[..no]);
++        v.extend_from_slice(h);
++        if !cfg.vector_only {
++            v.extend_from_slice(&f[no..]);
++        }
++        v
++    };
++    let zero = vec![Poly::zero(); ne];
++    for (k, b) in blocks.iter_mut().enumerate() {
++        let is_s = k < ns || k == iso;
++        if cfg.vector_only {
++            b.size = 1;
++            b.mat.truncate(1);
++            b.mat[0].truncate(1);
++        }
++        let h = if is_s {
++            let e = &g.table[if k == iso { 0 } else { 2 * k }];
++            let mut v = convolve_entry(g, e, true, phi, cfg);
++            if k == iso {
++                let weight =
++                    T::i(4).power(singlet) * shifted_prefactor(&e.poles, singlet, T::zero());
++                for p in &mut v {
++                    *p = Poly::constant(weight * p.eval(singlet));
++                }
++            }
++            v
++        } else {
++            zero.clone()
++        };
++        for (i, row) in b.mat.iter_mut().enumerate() {
++            for (j, entry) in row.iter_mut().enumerate() {
++                *entry = lift(entry, if i == 0 && j == 0 { &h } else { &zero });
++            }
++        }
++    }
++    let isolated = blocks.pop().unwrap();
++    if cfg.vector_only {
++        blocks.truncate(ns);
++    }
++    for (l, e) in g.table.iter().enumerate() {
++        let f = convolve_entry(g, e, false, phi, cfg);
++        let h = convolve_entry(g, e, true, phi, cfg);
++        let mut v = f.clone();
++        if l % 2 == 0 {
++            // T = (F, 0, -2H), including the charge-two scalar at unitarity.
++            v.extend(vec![Poly::zero(); no]);
++            v.extend(h.iter().map(|p| p.scale(T::i(-2))));
++        } else {
++            // A = (F, -F, H) with the signed odd-spin block.
++            v.extend(f.iter().map(|p| p.scale(-T::one())));
++            v.extend(h);
++        }
++        v.resize(n, Poly::zero());
++        blocks.push(NavBlock {
++            size: 1,
++            poles: e.poles.clone(),
++            delta_min: if l == 0 { T::f(0.5) } else { T::u(l + 1) },
++            is_point: false,
++            mat: vec![vec![v]],
++        });
++    }
++    blocks.push(isolated);
++    assert!(blocks
++        .iter()
++        .flat_map(|b| b.mat.iter().flatten())
++        .all(|v| v.len() == n));
++    (unit, blocks)
++}
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
+index 24674a68691ac71ce3e9bc8a64d4a7d50c5a5cb7..ebd9f67587de7d8ceef75560c9d132b447f30ccd 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/engine.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ use crate::jet::Field;
+ use crate::{
+     audit, certificate, model::Model, options::Options, scalar, solve_new, verify_gradient, Number,
+@@ -51,7 +52,11 @@ impl<S: Number> Engine<S> {
+         interpolate: bool,
+         proof: bool,
+     ) -> Result<Evaluation> {
+-        if !point.iter().all(|x| x.is_finite()) || point[0] <= 0.5 || point[1] <= point[0] {
++        if !point.iter().all(|x| x.is_finite())
++            || point[0] <= 0.5
++            || point[1] <= point[0]
++            || point[1] >= 3.
++        {
+             return Err(format!("invalid scan point {point:?}").into());
+         }
+         let pt = if matches!(phase, "POINT" | "CHECK" | "OPTIMUM") {
+@@ -82,7 +87,7 @@ impl<S: Number> Engine<S> {
+                     p,
+                     path,
+                     json!({
+-                        "benchmark":"pmp_ising3d", "variant":"navigator","lambda":opts.cfg.lambda,
++                        "benchmark":"pmp_o2_3d", "vector_only":opts.cfg.vector_only, "variant":"navigator","lambda":opts.cfg.lambda,
+                         "bound":"navigator", "point":pt, "objective_offset":build.sdp.objective_constant,
+                         "value_factor":1, "value_offset":0
+                     }),
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
+index 82a3ba76c76a2fb8f155e6e1806b224465ccbf8b..f9a4d2af9a53ebdd592151aa074137c2a6a0041d 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/main.rs
+@@ -1,4 +1,6 @@
+-//! 3D Ising mixed-correlator Σ navigator (free OPE ratio).
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
++//! 3D O(2) vector / singlet Σ navigator (free OPE ratio).
++#![recursion_limit = "256"]
+ mod blocks;
+ mod jet;
+ #[derive(Clone, Copy)]
+@@ -10,7 +12,8 @@ struct NavConfig {
+     n_max: usize,
+     n_odd: usize,
+     n_even: usize,
+-    n_comp: usize,
++    n_comp: usize, // parent five rows
++    vector_only: bool,
+ }
+
+ impl NavConfig {
+@@ -49,6 +52,7 @@ impl NavConfig {
+             n_odd,
+             n_even,
+             n_comp,
++            vector_only: false,
+         }
+     }
+ }
+@@ -241,7 +245,10 @@ impl<S: Number> Scan<S> {
+         }
+         .unwrap_or(&Value::Null);
+         let mut out = json!({
+-            "schema":"sdpx.benchmark.v1","benchmark":"pmp_ising3d","variant":"navigator",
++            "schema":"sdpx.benchmark.v1","benchmark":"pmp_o2_3d","variant":"navigator",
++            "fields":if self.opts.cfg.vector_only {"phi"} else {"phi,s"},
++            "axes":["Delta_phi","Delta_s"],"sigma_anchor":self.opts.cfg.probes().0,
++            "l_max":self.opts.cfg.l_max,"k_max":self.opts.cfg.k_max,
+             "lambda":self.opts.cfg.lambda,"mode":self.opts.mode,"precision":self.opts.bits,
+             "threads":self.opts.threads,"cruise_precision":self.opts.cruise,"status":status,
+             "tol_gap":self.opts.gap,"tol_gap_abs":self.opts.gap,"tol_gap_rel":self.opts.gap_rel,
+@@ -385,6 +392,23 @@ impl<S: Number> Scan<S> {
+                     }
+                 }
+             }
++            "center" => {
++                let center = self.center(trace::chart(self.opts.cfg.lambda))?;
++                accepted = center.is_some();
++                if let Some((p, _)) = center {
++                    let v = self.evaluate(p, "CENTER", "final", false, self.opts.certify)?;
++                    accepted &= v.accepted && v.value < 0.;
++                    if self.opts.certify {
++                        let proof = &self.history.last().unwrap()["proof"];
++                        accepted &= proof["certified"] == true && proof["side"] == "inside";
++                    }
++                }
++                status = if accepted { "Interior" } else { "CenterFailed" };
++            }
++            "slice" => {
++                accepted = self.slice()?;
++                status = if accepted { "Bracketed" } else { "SliceFailed" };
++            }
+             "trace" => {
+                 status = self.trace()?;
+                 if status == "Closed" && self.opts.certify {
+@@ -400,6 +424,55 @@ impl<S: Number> Scan<S> {
+         }
+         Ok(self.report(status, accepted))
+     }
++    // Use the original envelope gradient, safeguarded by opposite signs.
++    // At fixed phi we locate one crossing, without assuming a closed island.
++    fn slice(&mut self) -> Result<bool> {
++        let phi: f64 = self.opts.start[0].parse()?;
++        let mut inside: f64 = self.opts.start[1].parse()?;
++        let mut outside = self
++            .opts
++            .slice_outside
++            .unwrap_or(self.opts.cfg.probes().2[1]);
++        let direction = (outside - inside).signum();
++        let mut a = self.evaluate([phi, inside], "SLICE", "inside", false, false)?;
++        let mut b = self.evaluate([phi, outside], "SLICE", "outside", false, false)?;
++        if !(a.accepted && b.accepted && inside != outside && a.value < 0. && b.value > 0.) {
++            return Ok(false);
++        }
++        while (outside - inside).abs() > 1e-6 {
++            let (x, v) = if -a.value < b.value {
++                (inside, a)
++            } else {
++                (outside, b)
++            };
++            let q = x - v.value / v.grad[1];
++            let y = if q > inside.min(outside) + 1e-8 && q < inside.max(outside) - 1e-8 {
++                q
++            } else if v.value.abs() < self.opts.nav_tol {
++                x + direction * if x == inside { 5e-7 } else { -5e-7 }
++            } else {
++                (inside + outside) * 0.5
++            };
++            let e = self.evaluate([phi, y], "SLICE", "step", false, false)?;
++            if !e.accepted {
++                return Ok(false);
++            }
++            if e.value < 0. {
++                inside = y;
++                a = e;
++            } else {
++                outside = y;
++                b = e;
++            }
++        }
++        self.boundary.push([phi, inside, a.value]);
++        self.boundary.push([phi, outside, b.value]);
++        if self.opts.certify {
++            self.probe_pair(0, [[phi, inside], [phi, outside]], false)?;
++            return Ok(self.proofs[0]["certified"] == true);
++        }
++        Ok(true)
++    }
+     fn optimum_check(&mut self, pt: Point, _g: [f64; 2]) -> Result<(Value, bool)> {
+         // A separate validation mode. Unlike the envelope check, this
+         // reoptimizes four independently perturbed SDPs in working precision.
+@@ -416,6 +489,7 @@ impl<S: Number> Scan<S> {
+         if scalar::<S>(&config.gap)? > scalar("1e-24")? {
+             config.gap = "1e-24".into();
+         }
++        config.gap_rel = config.gap.clone();
+         if scalar::<S>(&config.feas)? > scalar("1e-31")? {
+             config.feas = "1e-31".into();
+         }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
+index 1ac817b7829ef7c7c60336849156a82c8d28e3b3..4819197cff020410acb8365181e7b7d997da527c 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/model.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! A single PMP build produces the values and the two physical derivatives.
+ //! The sampling grid is independent of the external dimensions on the open
+ //! window. Only the isolated mixed block moves, and it has degree zero.
+@@ -112,13 +113,7 @@ fn normalization<S: Scalar>(
+ impl<S: FloatT + FromStr> Model<S> {
+     pub fn new(cfg: NavConfig, nodes: usize) -> Self {
+         let zero = Jet::<S>::zero();
+-        let g1 = table(
+-            cfg,
+-            zero,
+-            zero,
+-            false,
+-            &radial_seeds(cfg, zero, zero, false),
+-        );
++        let g1 = table(cfg, zero, zero, true, &radial_seeds(cfg, zero, zero, true));
+         Self {
+             cfg,
+             g1,
+@@ -144,10 +139,10 @@ impl<S: FloatT + FromStr> Model<S> {
+             || table(cfg, delta, -delta, true, &r2),
+             || table(cfg, -delta, -delta, true, &r3),
+         );
+-        let (mut unit, mut blocks) = build_ising_blocks(s, e, &self.g1, &g2, &g3, cfg);
++        let (mut unit, mut blocks) = build_o2_blocks(s, e, &self.g1, &g2, &g3, cfg);
+         let mut sigma = normalization(cfg, &unit, &blocks, &mut self.weights);
+         if self.pivot == usize::MAX {
+-            self.pivot = (0..cfg.n_comp)
++            self.pivot = (0..unit.len())
+                 .max_by(|&i, &j| sigma[i].v.abs().partial_cmp(&sigma[j].v.abs()).unwrap())
+                 .unwrap();
+         }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
+index 15f35ba9c5d33d09f0e800ada07c3ce717df9112..c17c54ba9fe1ee480c8c32fe4968d4589f0ae449 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/options.rs
+@@ -1,10 +1,13 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ use crate::{scalar, NavConfig, Number, Result};
+ use sdpx_solver::solver::DefaultSettings;
+ use std::{path::PathBuf, str::FromStr};
+
+ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [--threads N]
+-  --mode trace|point|sanity|check|replay    default trace
+-  --start-ds D --start-de D               point or --trace-only start
++  --mode trace|point|sanity|check|replay|center|slice    default trace
++  --start-ds D --start-de D               Delta_phi and Delta_s
++  --slice-outside D                       outside Delta_s, either side of --start-de
++  --vector-only                           phi four-point only (default phi,s)
+   --result FILE                           JSON metrics and trajectory (--out alias)
+   --export FILE.json --export FILE.sdpxb  repeatable, point mode
+   --point FILE                            save original x, s, z in point mode
+@@ -20,8 +23,8 @@ const HELP: &str = "ising3d_navigator --lambda 11|19|27 [--precision 256|512] [-
+   --replay FILE                            previous navigator JSON, ordered coordinates
+   --cold-compare                           additional cold solves, excluded from warm_s
+
+-ising3d_navigator --generate-mixed --help    generate mixed XML
+-ising3d_navigator --generate-single --help   generate a single-correlator PMP";
++ising3d_navigator --generate-mixed --help    original Ising XML only
++ising3d_navigator --generate-single --help   original Ising PMP only";
+
+ #[derive(Clone)]
+ pub struct Options {
+@@ -44,6 +47,7 @@ pub struct Options {
+     pub dir: f64,
+     pub start: [String; 2],
+     pub max_ds: f64,
++    pub slice_outside: Option<f64>,
+     pub max_steps: usize,
+     pub nav_tol: f64,
+     pub certify: bool,
+@@ -57,6 +61,8 @@ impl Options {
+     pub fn parse() -> Result<Self> {
+         let mut a = std::env::args().skip(1);
+         let mut lambda = 11;
++        let mut vector_only = false;
++        let mut slice_outside = None;
+         let (mut point, mut settings_file) = (None, None);
+         let mut mode = "trace".to_owned();
+         let (mut threads, mut bits, mut cruise) = (
+@@ -84,6 +90,8 @@ impl Options {
+                     println!("{HELP}");
+                     std::process::exit(0)
+                 }
++                "--slice-outside" => slice_outside = Some(arg()?.parse()?),
++                "--vector-only" => vector_only = true,
+                 "--lambda" => lambda = arg()?.parse()?,
+                 "--precision" => bits = arg()?.parse()?,
+                 "--cruise-precision" => cruise = arg()?.parse()?,
+@@ -144,7 +152,8 @@ impl Options {
+         {
+             return Err("invalid lambda, precision, threads or iteration limit".into());
+         }
+-        let cfg = NavConfig::from_lambda(lambda);
++        let mut cfg = NavConfig::from_lambda(lambda);
++        cfg.vector_only = vector_only;
+         if cruise == 0 || !cascade {
+             cruise = bits;
+         }
+@@ -153,10 +162,12 @@ impl Options {
+         }
+         if !matches!(
+             mode.as_str(),
+-            "trace" | "point" | "check" | "sanity" | "replay"
++            "trace" | "point" | "check" | "sanity" | "replay" | "center" | "slice"
+         ) || (mode == "replay" && replay.is_none())
+         {
+-            return Err("expected trace, point, check, sanity or --replay FILE".into());
++            return Err(
++                "expected trace, center, slice, point, check, sanity or --replay FILE".into(),
++            );
+         }
+         let mut paths = std::collections::HashSet::new();
+         for path in out
+@@ -193,11 +204,7 @@ impl Options {
+                 return Err("export needs a separate .json or .sdpxb file in point mode".into());
+             }
+         }
+-        let nodes = nodes.unwrap_or(if mode == "trace" || mode == "check" || mode == "replay" {
+-            32
+-        } else {
+-            0
+-        });
++        let nodes = nodes.unwrap_or(0);
+         if nodes == 1 || nodes > 512 {
+             return Err("choose 0 or 2..512 Chebyshev nodes".into());
+         }
+@@ -214,7 +221,7 @@ impl Options {
+         let init = if mode == "check" {
+             outside
+         } else if trace_only {
+-            [0.51835, 1.41263]
++            [0.517, 1.51136]
+         } else {
+             inside
+         };
+@@ -266,6 +273,7 @@ impl Options {
+             trace_only,
+             dir,
+             start,
++            slice_outside,
+             max_ds,
+             max_steps,
+             nav_tol,
+@@ -311,10 +319,7 @@ impl Options {
+ type Point = [f64; 2];
+ impl NavConfig {
+     pub fn probes(&self) -> (Point, Point, Point) {
+-        match self.lambda {
+-            11 => ([0.5145, 1.39], [0.51815, 1.41263], [0.526, 1.47]),
+-            19 => ([0.51775, 1.4094], [0.51818, 1.4128], [0.5205, 1.432]),
+-            _ => ([0.5172, 1.4045], [0.51815, 1.41263], [0.5192, 1.421]),
+-        }
++        // Fixed Sigma anchor, reference and a high singlet scalar probe.
++        ([0.515, 1.508], [0.519088, 1.51136], [0.519088, 1.72])
+     }
+ }
+diff --git a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
+index e59c0bf5f3a4793a0b4715f025a4ef9227eb3e7b..8d8a89cb45baf50f050b8ae7f35f14e70ecdd1f1 100644
+--- a/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
++++ b/benchmarks/pmp_ising3d/ising3d_navigator_rs/src/trace.rs
+@@ -1,3 +1,4 @@
++// Modified for the BootLab O(2) Navigator experiment. See tools/sdpx_navigator in BootLab.
+ //! Tangential prediction uses a scaled two-dimensional chart. A failed
+ //! solve never supplies a tangent or a point on the accepted boundary.
+ use crate::{json, Evaluation, Number, Point, Result, Scan};
+@@ -49,13 +50,13 @@ fn inv2(m: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+ }
+
+ type Chart = [[f64; 2]; 2];
+-fn chart(lambda: usize) -> Chart {
++pub(super) fn chart(lambda: usize) -> Chart {
+     let (major, minor) = match lambda {
+-        11 => (0.018, 0.0006),
++        11 => (0.020, 0.0010),
+         19 => (0.0014, 0.000045),
+         _ => (0.0042, 0.00014),
+     };
+-    let axis = [0.001, 0.0082];
++    let axis = [0.001, 0.010];
+     let (a, b) = (major / vnorm(axis), minor / vnorm(axis));
+     [[a * axis[0], -b * axis[1]], [a * axis[1], b * axis[0]]]
+ }
+@@ -65,7 +66,7 @@ fn unit(x: Point) -> Option<Point> {
+ }
+
+ impl<S: Number> Scan<S> {
+-    fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
++    pub(super) fn center(&mut self, m: Chart) -> Result<Option<(Point, Evaluation)>> {
+         let (mut p, reference, _) = self.opts.cfg.probes();
+         let mut val = self.evaluate(p, "BFGS", "0", true, false)?;
+         if !val.accepted {
+@@ -95,7 +96,7 @@ impl<S: Number> Scan<S> {
+                 let s = vscale(fraction, d);
+                 let q = vadd(p, mv2(m, s));
+                 fraction *= 0.45;
+-                if !(0.505..=0.535).contains(&q[0]) || !(1.33..=1.52).contains(&q[1]) {
++                if !(0.505..=0.535).contains(&q[0]) || !(1.40..=1.62).contains(&q[1]) {
+                     continue;
+                 }
+                 let candidate = self.evaluate(q, "BFGS", &format!("{k}_{j}"), true, false)?;
+@@ -184,7 +185,7 @@ impl<S: Number> Scan<S> {
+         Ok(None)
+     }
+
+-    fn probe_pair(&mut self, step: usize, pair: [Point; 2], replay: bool) -> Result<()> {
++    pub(super) fn probe_pair(&mut self, step: usize, pair: [Point; 2], replay: bool) -> Result<()> {
+         let mut proof = if replay {
+             self.proofs[step].clone()
+         } else {

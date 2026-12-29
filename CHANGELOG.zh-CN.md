@@ -4,6 +4,12 @@
 
 ## 2026-12-29
 
+### 三维 O(2) 的 Σ-Navigator 实验
+
+- [独立 SDPX 命令](tools/sdpx_navigator/README.zh-CN.md)可复现单点、内点搜索、双向切片和梯度检查，支持离线复核。
+- [单 μ 算例](examples/o2-sdpx/run-left.toml)将同一模型的采样数据送入 Skydive。续算核对主机生成器和采样基底，收敛后保留中心 SDP 和解。
+- 单 μ 构建补丁初始化 `findMinimumQ`，防止求解器在尚未移动外参就达到最优时写出无效的布尔值。已有二进制需要重新构建并登记到新站点。
+
 ### 可选的单 μ Skydive 加速
 
 - [SDPX 内核](tools/sdpx_skydive/README.zh-CN.md)可从固定版本的公开 SDPB 源码构建。随附基准版本、MPI 测试、分阶段计时和采样半正定规划解的十进制验算工具。

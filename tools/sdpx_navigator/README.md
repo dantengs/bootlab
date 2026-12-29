@@ -1,0 +1,91 @@
+# The 3D O(2) Σ-navigator experiment
+
+[中文](README.zh-CN.md) · [Results and checks](VALIDATION.md) · [Single-μ kernels](../sdpx_skydive/README.md)
+
+The same finite mixed-correlator problem supports two independent paths.
+
+- `bootlab navigator` calls the experimental [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563) benchmark. Each evaluation solves a semidefinite program (SDP). A search can warm-start from a previous solution. Each separate `point` command starts cold.
+- `bootlab run` uses [Skydive](https://arxiv.org/abs/2307.13046) with one barrier parameter μ. SDPX generates the sampled data for a center and two positive perturbations. BootLab converts these data to SDPB inputs. The usual driver and `dynamical_sdp` retain the interior-point state, external moves, checkpoints and resume logic.
+
+## Build the host program
+
+Run from a BootLab checkout on Linux. Use Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR, and OpenBLAS development files. Set `OPENBLAS_LIB_DIR` for a nonstandard OpenBLAS location. The build and runtime libraries must be compatible with the compute host.
+
+```bash
+export PYTHONPATH="$PWD/src"
+up="$HOME/src/SDPX.rs"
+nav="$HOME/bin/sdpx-o2"
+pin=7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563
+mkdir -p "$(dirname "$up")" "$(dirname "$nav")"
+git clone https://github.com/yongjunx23-del/SDPX.rs.git "$up"
+git -C "$up" checkout --detach "$pin"
+(cd "$up" && cargo fetch --locked)
+bash tools/sdpx_navigator/build.sh "$up" "$nav"
+digest=$(sha256sum "$nav" | cut -d' ' -f1)
+```
+
+With the Git object and dependencies already cached, start at the build command. The script exports that object to a temporary directory, checks the notices, applies [the O(2) patch](o2.patch), builds offline against the lock file and refuses to replace an existing output. Keep the SHA-256 from the reviewed build for later runs. This leaves the SDPX solver library and the BootLab image unchanged.
+
+## Run the direct navigator
+
+Use a compute allocation with one process and enough CPUs for the requested threads. Each command needs a fresh output directory. This example uses Bash.
+
+```bash
+cmd=(python3 -m bootlab.cli navigator)
+opts=(--program "$nav" --sha256 "$digest" --threads 24)
+"${cmd[@]}" point  "${opts[@]}" --output mixed
+"${cmd[@]}" point  "${opts[@]}" --vector-only --output vector
+"${cmd[@]}" check  "${opts[@]}" --output gradient
+"${cmd[@]}" center "${opts[@]}" --output center
+"${cmd[@]}" slice  "${opts[@]}" --output upper
+"${cmd[@]}" slice  "${opts[@]}" --singlet 1.50 --outside 1.49 --output lower
+"${cmd[@]}" slice  "${opts[@]}" --vector-only --output vector-upper
+"${cmd[@]}" panels "${opts[@]}" --output panels
+```
+
+- `point` uses `--phi 0.519088 --singlet 1.51136` by default. These are the dimensions Δφ and Δs of the vector and lowest singlet scalar. The domain is 1/2 < Δφ < Δs < 3. Avoid Δs − Δφ = 1 for the mixed correlators, where the pole table changes.
+- `center` uses a BFGS quasi-Newton search from (0.515, 1.508). `used_reference` records any fallback to the reference point. `Interior` means the endpoint has a negative witness. Its gradient can still be nonzero.
+- `slice` fixes Δφ and uses safeguarded Newton steps from an inside `--singlet` to an outside `--outside` on either side (default 1.72). Both final endpoints have sign checks. A bracket locates an observed sign change. It establishes neither uniqueness nor a closed island.
+- `check` compares analytic derivatives to fixed-solution differences and four reoptimized solves. `taylor` halves displacements on both axes to test the first-order Taylor remainder. `profile` replays five fixed points. A failed check exits nonzero and preserves the raw report.
+- `panels` generates `point/{c,plus_0,plus_1}` in the format used by the [single-point benchmark](../sdpx_skydive/bench.py). Use `--weights tools/sdpx_skydive/weights/L11.txt` with that benchmark. Each displacement is 10⁻³⁰ in the coordinate order above. No optimization runs in this mode.
+
+`run.json` contains the request, executable digest, file hashes, timing and verification outcome. The native `result.json` retains the evaluation history, retries, residuals and sign tests. Point solves also keep `input.sdpxb`, its metadata and `solution.json`. Add `--strict` to tighten a cold point solve. Point mode reads decimal strings. Search and replay use the upstream binary64 outer coordinates. For an independent solve reuse the full strings in `history[i].point`.
+
+Reproduce the 18 experiments with eight independent cold comparisons. The second command checks the archived files and reports offline.
+
+```bash
+python3 tools/sdpx_navigator/reproduce.py "${opts[@]}" --output suite
+python3 tools/sdpx_navigator/reproduce.py --verify --output suite
+```
+
+## Use the mixed model with Skydive
+
+Add this table to the `site.toml` of a separate site. For the accelerated kernels, add it to a copy of the base site **before** [registering](../sdpx_skydive/README.md#register-a-dedicated-site) separate `off` and `next` sites. Editing a registered site invalidates the registration receipt.
+
+```toml
+[generators.sdpx-o2]
+program = "/absolute/path/to/sdpx-o2"
+sha256 = "REPLACE_WITH_BUILD_SHA256"
+```
+
+Select the site in `bootlab.toml`. Run on allocated compute resources. The left search moves toward smaller Δφ once inside, letting Δs vary. To compare two kernel modes set `block_timings` in each card's `[skydive]` table to the same absolute path to [the 34 block costs](../sdpx_skydive/weights/L11.txt). Start each run in a separate directory.
+
+```bash
+site_name=$(python3 -c 'from bootlab.execute import site_name; print(site_name({}))')
+python3 -m bootlab.cli navigator point --site "$site_name" --threads 24 --output site-point
+python3 -m bootlab.cli run examples/o2-sdpx/run-left.toml
+# To resume an interrupted run
+python3 -m bootlab.cli resume "$run_dir"
+# After convergence
+python3 tools/sdpx_skydive/audit.py "$run_dir/endpoint/sdp/c" "$run_dir/endpoint/out"
+```
+
+[The original small box](../../examples/o2-sdpx/run-single-mu.toml) reproduces the first-update benchmark parameters. Free minimization exits this box. Use [the left search](../../examples/o2-sdpx/run-left.toml) for a converged example. A sampled endpoint contains the SDP for audit. It lacks the polynomial input needed for extremal functional method (EFM) spectra. The Skydive adapter accepts the fixed mixed model, Λ = 11, 512 bits and two coordinate perturbations.
+
+## Conventions and scope
+
+The patch implements the N = 2 specialization of [Kos et al.](https://arxiv.org/abs/1504.07997) with external φ and s. The reference coordinates come from [Chester et al.](https://arxiv.org/abs/1912.03324). The singlet S and traceless symmetric T have even spins, the antisymmetric A odd spins and the vector V all spins. Operators of spin ℓ > 0 start at ℓ + 1. S and V have the isolated scalars s and φ respectively, then scalar continua from 3. The T scalar starts at 1/2. The shared operator product coefficient obeys λφφs = λφsφ. The ratio λsss/λφφs is free in the positive semidefinite relaxation. `--vector-only` keeps only the φ four-point function with the exchanged s.
+
+Λ bounds the derivative order m + 2n. At Λ = 11 the radial cutoff is 14 and the maximum spin is 12. The Σ weights use the anchor (0.515, 1.508) and shifts 0.05, 0.4, 1.5, 4, 10 and 22. Interpolation and lower-precision cruising are off. The direct command also exposes the upstream cutoffs 19 and 27. The reported checks cover Λ = 11.
+
+A negative feasible primal upper bound supports allowance. A positive feasible dual lower bound supports exclusion. The two correlator systems have different Σ normalizations. Verification checks numerical receipts and recomputes point complementarity. It does not independently reconstruct every positivity proof or bound physical truncation errors. See the [SDPX license](LICENSE-SDPX) and [notice](NOTICE-SDPX).

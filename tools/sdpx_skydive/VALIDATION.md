@@ -5,12 +5,15 @@
 These checks exercise single-μ Skydive on the three-dimensional O(2) mixed φ, s
 correlator problem with Σ normalization. The fixed-point test holds the two external
 dimensions at (0.519088, 1.51136). A second test stops at the first external move.
-Neither test measures a complete navigator search.
+For a complete navigator search and a separate cold endpoint check, see the
+[end-to-end O(2) validation](../sdpx_navigator/VALIDATION.md).
 
 ## Inputs
 
-Supply three precomputed SDPB 3.0sky directories. The model generator, large problem
-files and solver executable are external to this benchmark. The repository includes
+Supply three precomputed SDPB 3.0sky directories. At Λ = 11 you can use
+[`bootlab navigator panels`](../sdpx_navigator/README.md#run-the-direct-navigator)
+and set `data` to the resulting `point` directory. Build the generator and solver
+separately. Large problem files are external to this benchmark. The repository includes
 the common block scheduling weights, which determine how blocks are distributed
 and contain no crossing equations.
 

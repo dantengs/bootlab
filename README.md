@@ -1,7 +1,9 @@
 # bootlab
 
 **bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
-The public examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables for the three-dimensional Ising model.
+The three-dimensional Ising examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables.
+The optional [O(2) Σ-navigator experiment](tools/sdpx_navigator/README.md) supports direct SDPX solves,
+sign brackets on slices and single-μ Skydive on the same mixed model.
 
 [中文说明](README.zh-CN.md) · [What's new](CHANGELOG.md) · [Quick start](#quick-start)
 

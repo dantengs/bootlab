@@ -176,6 +176,9 @@ def require_beta_program(site, program, dyn):
 
 def preflight_program(problem, site, *, probe=False):
     """Check the selected program before starting a live run or touching its checkpoint."""
+    if getattr(problem, "sampled_o2", False):
+        from .sdpx_o2 import generator
+        generator(site)
     pinned_single = getattr(site, "dynamical_sdp_sha256", None) is not None
     if pinned_single:
         opts = problem.run.get("skydive", {})

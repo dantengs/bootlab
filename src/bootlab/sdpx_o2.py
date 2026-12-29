@@ -1,0 +1,109 @@
+"""Contracts shared by the O(2) SDPX navigator and the sampled Skydive generator."""
+import json
+import os
+import subprocess
+from decimal import Decimal, InvalidOperation, localcontext
+from pathlib import Path
+
+from .builtin import file_sha256
+from .runtime_process import local_env
+
+AXES = ["Delta_phi", "Delta_s"]
+REFERENCE = ["0.519088", "1.51136"]
+CUTOFFS = {11: (14, 12), 19: (20, 24), 27: (26, 30)}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(f"SDPX O(2): {reason}")
+
+
+def number(value):
+    require(type(value) in (int, str), "expected an integer or decimal string")
+    try:
+        x = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"SDPX O(2): invalid number {value!r}") from None
+    require(x.is_finite(), "nonfinite number")
+    return x
+
+
+def validate_point(point, vector=False):
+    require(len(point) == 2, "expected Delta_phi, Delta_s")
+    phi, singlet = map(number, point)
+    # SDPX checks this domain in the binary64 scan coordinates, even in exact point mode.
+    require(0.5 < float(phi) < float(singlet) < 3, "expected 1/2 < Delta_phi < Delta_s < 3")
+    with localcontext() as ctx:
+        ctx.prec = 180
+        require(vector or abs(singlet - phi) != 1, "mixed external difference 1 changes the pole table")
+
+
+def executable(program, sha256):
+    path = Path(program or "")
+    require(path.is_absolute() and path.is_file() and os.access(path, os.X_OK),
+            "expected an executable absolute host path")
+    require(file_sha256(path) == sha256, f"wrong sha256 for {path}")
+    return str(path)
+
+
+def generator(site):
+    gen = site.generators.get("sdpx-o2", {})
+    if not isinstance(gen, dict) or set(gen) != {"program", "sha256"}:
+        raise SystemExit("configure program and sha256 in site.toml [generators.sdpx-o2]")
+    try:
+        executable(gen["program"], gen["sha256"])
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit(str(exc)) from exc
+    return dict(gen)
+
+
+def tolerances(mode, strict=False):
+    if mode in ("check", "taylor"):
+        return "1e-24", "1e-31"
+    return ("1e-20", "1e-28") if strict else ("1e-16", "1e-24")
+
+
+def command(program, threads, cutoff, vector=False, mode="point", strict=False):
+    require(threads > 0, "threads must be positive")
+    gap, feas = tolerances(mode, strict)
+    return [program, "--lambda", str(cutoff), "--threads", str(threads), "--precision", "512",
+            "--no-cascade", "--cheb-nodes", "0", "--tol-gap", gap, "--tol-feas", feas,
+            *(["--vector-only"] if vector else [])]
+
+
+def launch(args, log, stall=None):
+    """SDPX owns the thread pool. It must never inherit an MPI world from the driver."""
+    env = dict(local_env(), SLURM_NTASKS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+    out, err = log.with_suffix(".out"), log.with_suffix(".err")
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        with subprocess.Popen(args, env=env, stdout=stdout, stderr=stderr) as proc:
+            if stall is None:
+                code = proc.wait()
+            else:
+                from .execute import wait_watched
+                export = Path(args[args.index("--export") + 1])
+                code = wait_watched(proc, [out, err, export.parent, export], stall, "SDPX generator", log)
+    require(code == 0, f"exit {code}, see {err}")
+
+
+def check_model(report, cutoff, vector):
+    require(report["schema"] == "sdpx.benchmark.v1" and report["benchmark"] == "pmp_o2_3d" and
+            report.get("bound", "navigator") == report["variant"] == "navigator" and report["precision"] == 512 and
+            report["lambda"] == cutoff and (report["k_max"], report["l_max"]) == CUTOFFS[cutoff] and
+            report["fields"] == ("phi" if vector else "phi,s") and report["axes"] == AXES and
+            report["sigma_anchor"] == [0.515, 1.508], "wrong model, cutoffs, axes or normalization")
+    require(report["evaluations"] == len(report["history"]) > 0, "incomplete evaluation history")
+
+
+def check_export(path, report, point, vector=False):
+    meta = json.loads(Path(str(path) + ".bench.json").read_bytes())
+    row, = report["history"]
+    require(meta["schema"] == "sdpx.benchmark.input.v1" and meta["vector_only"] is vector and
+            (meta["value_factor"], meta["value_offset"]) == (1, 0) and
+            all(meta[key] == report[key] for key in ("benchmark", "bound", "variant", "lambda", "precision")) and
+            meta["point"] == row["point"] and meta["objective_offset"] == row["objective_offset"] and
+            file_sha256(path) == meta["sha256"], "export does not match the report")
+    require(len(meta["point"]) == len(point) == 2 and
+            all(abs(number(a) - number(b)) < Decimal("1e-151") for a, b in zip(meta["point"], point)),
+            "export is for another point")
+    return meta

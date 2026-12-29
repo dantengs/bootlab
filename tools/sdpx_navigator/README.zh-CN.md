@@ -1,0 +1,91 @@
+# 三维 O(2) 的 Σ-Navigator 实验
+
+[English](README.md) · [数值复核](VALIDATION.md) · [单 μ Skydive](../sdpx_skydive/README.zh-CN.md)
+
+两条路径共用同一个有限模型，求解过程不同。
+
+- `bootlab navigator` 直接调用 [SDPX.rs](https://github.com/yongjunx23-del/SDPX.rs/tree/7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563) 的实验程序。每次参数求值都求解半正定规划（SDP）。搜索可以用上一个解热启动。每个 `point` 命令自行冷启动。
+- `bootlab run` 使用 [Skydive](https://arxiv.org/abs/2307.13046) 的单障碍参数 μ 路径。SDPX 仅生成当前位置和两个正向微扰点的采样数据。BootLab 转为 SDPB 输入，交给 `dynamical_sdp`。内点状态和外参更新沿用 BootLab 的搜索、检查点和续算机制。
+
+## 构建独立程序
+
+以下命令从 BootLab 仓库根目录执行。需要 Python 3.12 以上、Git、Rust/Cargo、C 编译工具链、GMP、MPFR 和 Linux 的 OpenBLAS 开发文件。非标准 OpenBLAS 路径可通过 `OPENBLAS_LIB_DIR` 指定。为编译和运行准备兼容的系统库。
+
+```bash
+export PYTHONPATH="$PWD/src"
+up="$HOME/src/SDPX.rs"
+nav="$HOME/bin/sdpx-o2"
+pin=7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563
+mkdir -p "$(dirname "$up")" "$(dirname "$nav")"
+git clone https://github.com/yongjunx23-del/SDPX.rs.git "$up"
+git -C "$up" checkout --detach "$pin"
+(cd "$up" && cargo fetch --locked)
+bash tools/sdpx_navigator/build.sh "$up" "$nav"
+digest=$(sha256sum "$nav" | cut -d' ' -f1)
+```
+
+已有包含该提交的检出和依赖缓存时，可从构建脚本开始。脚本在临时目录提取指定提交，核对声明，应用 [O(2) 补丁](o2.patch)，离线按锁文件编译。它会拒绝覆盖已有输出。将构建打印的 SHA-256 连同程序保存，运行时用登记的哈希核实文件。标准镜像和 SDPX 的求解器库保持原样。
+
+## 从单点到切片
+
+在分配好核数的计算节点运行，一个进程配合内部线程池。例中的 24 应与分配相符。每条命令使用新的输出目录。
+
+```bash
+cmd=(python3 -m bootlab.cli navigator)
+opts=(--program "$nav" --sha256 "$digest" --threads 24)
+"${cmd[@]}" point   "${opts[@]}" --output mixed
+"${cmd[@]}" point   "${opts[@]}" --vector-only --output vector
+"${cmd[@]}" check   "${opts[@]}" --output gradient
+"${cmd[@]}" center  "${opts[@]}" --output center
+"${cmd[@]}" slice   "${opts[@]}" --output upper
+"${cmd[@]}" slice   "${opts[@]}" --singlet 1.50 --outside 1.49 --output lower
+"${cmd[@]}" slice   "${opts[@]}" --vector-only --output vector-upper
+"${cmd[@]}" panels  "${opts[@]}" --output panels
+```
+
+- `point` 的默认坐标为 `--phi 0.519088 --singlet 1.51136`。两者依次是矢量场 φ 和单态标量 s 的标度维数 Δφ、Δs。程序要求 1/2 < Δφ < Δs < 3。混合系统避开 Δs − Δφ 恰为 1 的特殊极点表。
+- `center` 从 (0.515, 1.508) 开始，用 BFGS 拟牛顿法找内点。`used_reference` 标出是否回退到参考点。`Interior` 仅表示终点有负号见证，梯度可以非零。
+- `slice` 固定 Δφ，从 `--singlet` 指定的内侧点向 `--outside` 指定的外侧点（默认 1.72）做带括区保护的牛顿迭代。最终两个点单独做符号检查。区间只表示观测到的变号，不保证零点唯一或描出了闭合区域。
+- `check` 用固定解差分和四次重新求解检查梯度。`taylor` 对参考点沿两轴逐次减半步长检查一阶展开余项，`profile` 重放五个固定坐标。检查失败时退出码非零，原始报告保留。
+- `panels` 生成 `point/{c,plus_0,plus_1}`，可直接交给 [单点计时代码](../sdpx_skydive/bench.py)，指定 `--weights tools/sdpx_skydive/weights/L11.txt`。微扰为 10⁻³⁰，按上面的坐标顺序。该命令只生成数据。
+
+每个目录中的 `run.json` 记录参数、程序哈希、耗时和核验结果。`result.json` 保留 SDPX 的完整求值、重试、残差与见证。单点模式还保存 `input.sdpxb`、元数据和 `solution.json`。使用 `--strict` 加严单点容差。`point` 读取十进制字符串，自动搜索和重放沿用上游双精度外层。独立复算使用 `history[i].point` 的原始字符串，避免按屏幕显示的小数重新取点。
+
+复现最初的 18 组实验和 8 个独立冷启动对照，或只在归档上重验。第二条命令不执行求解器。
+
+```bash
+python3 tools/sdpx_navigator/reproduce.py "${opts[@]}" --output suite
+python3 tools/sdpx_navigator/reproduce.py --verify --output suite
+```
+
+## 用同一个模型运行 Skydive
+
+在独立站点的 `site.toml` 里登记主机程序。若使用加速内核，先将本节的表加到新的基础站点副本，再按[登记步骤](../sdpx_skydive/README.zh-CN.md)生成 `off`、`next` 各自的站点，避免修改已经登记的站点收据。
+
+```toml
+[generators.sdpx-o2]
+program = "/absolute/path/to/sdpx-o2"
+sha256 = "REPLACE_WITH_BUILD_SHA256"
+```
+
+在 `bootlab.toml` 选择该站点。在已经分配的节点上运行下列命令。第一条使用上面的主机登记。第二条在允许区内沿减小 Δφ 的方向寻找边界，允许 Δs 一同变化。若比较两种模式，在两份运行卡的 `[skydive]` 下给 `block_timings` 填入同一份 [34 块权重](../sdpx_skydive/weights/L11.txt)的绝对路径，分别使用全新的运行目录。
+
+```bash
+site_name=$(python3 -c 'from bootlab.execute import site_name; print(site_name({}))')
+python3 -m bootlab.cli navigator point --site "$site_name" --threads 24 --output site-point
+python3 -m bootlab.cli run examples/o2-sdpx/run-left.toml
+# 在需要续算时运行
+python3 -m bootlab.cli resume "$run_dir"
+# 收敛后复算原始、对偶条件和互补量
+python3 tools/sdpx_skydive/audit.py "$run_dir/endpoint/sdp/c" "$run_dir/endpoint/out"
+```
+
+[原小框算例](../../examples/o2-sdpx/run-single-mu.toml)保留首步基准的范围。它沿自由最小化方向走到出框停止，适合检查轨迹，不用它作最优点。`run-left.toml` 是端到端的收敛算例。终点保存采样 SDP，没有极值泛函法（EFM）提谱所需的多项式输入。这个接口只支持固定混合模型、Λ = 11、512 位和两轴微扰。其他模型、双 μ 和普通生成器的接口保持原样。
+
+## 模型和证据范围
+
+依据 [Kos 等的 O(N) 交叉方程](https://arxiv.org/abs/1504.07997)取 N = 2。参考坐标取自 [Chester 等](https://arxiv.org/abs/1912.03324)，这里的外场只含 φ、s。S、T 分别是单态和无迹对称张量，取偶自旋。反对称张量 A 取奇自旋，矢量 V 取所有自旋。非零自旋 ℓ 的最低维数是 ℓ + 1。S、V 各保留一个孤立标量 s、φ，其余标量从 3 开始，T 标量从 1/2 开始。共享的算符乘积展开系数满足 λφφs = λφsφ，保留自由的 λsss/λφφs 比值和半正定松弛。`--vector-only` 只用 φ 四点函数并保留交换的 s。
+
+Λ 限制导数总阶 m + 2n。Λ = 11 的径向截断为 14，自旋上限为 12。Σ 正规化的权重在锚点 (0.515, 1.508) 固定，采样偏移为 0.05、0.4、1.5、4、10、22。关闭插值与低精度巡航。直接 SDPX 命令还暴露上游的 Λ = 19、27，本文的数值验证只覆盖 Λ = 11。
+
+Σ-Navigator 记作 N。负的原始可行上界支持允许，正的对偶可行下界支持排除。两种关联函数组合的 Σ 正规化不同。核验检查数值解与见证报告，并对单点重算互补量。未独立重建全部正性证书，未估计有限截断的物理误差。参见 [SDPX 许可](LICENSE-SDPX)和[上游声明](NOTICE-SDPX)。

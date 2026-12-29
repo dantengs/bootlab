@@ -4,6 +4,12 @@
 
 ## 2026-12-29
 
+### O(2) Σ-navigator experiment
+
+- [Direct SDPX commands](tools/sdpx_navigator/README.md) reproduce point solves, an interior search, slices in either direction and gradient checks. Archived suites can be checked offline.
+- [Single-μ Skydive](examples/o2-sdpx/run-left.toml) accepts the same sampled model. Resume checks the host generator and basis layout. Converged endpoints retain the central SDP and solution.
+- Initialize `findMinimumQ` in both single-μ builds so a terminal solve without an external move writes a valid Boolean. Rebuild and register a new site to update an existing installation.
+
 ### Optional single-μ Skydive kernels
 
 - Build [the SDPX kernels](tools/sdpx_skydive/README.md) from a pinned public SDPB checkout.

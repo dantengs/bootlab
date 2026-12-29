@@ -673,6 +673,24 @@ def _default_search(run):
              gap_threshold_tighten=False)
 
 
+def execution_errors(run):
+    """Checks shared by polynomial and sampled Skydive runs."""
+    errors = []
+    bt = run.get("skydive", {}).get("block_timings")
+    if bt is not None and not (isinstance(bt, str) and Path(bt).is_absolute() and Path(bt).is_file()):
+        errors.append(f"run.toml [skydive] block_timings = {bt!r}: give the absolute path of an existing file (an "
+                      "earlier run's checkpoint/block_timings); a new run then makes no timing run")
+    # the solver's nodes (layout.choose_nodes): a list of nodes or "auto", and auto's limits; allow_multinode:
+    # several nodes where the site's default is one (layout.permitted)
+    res = run.get("resources", {})
+    errors += _unknown_keys("run.toml [resources]", res,
+                            ["nodes", "max_nodes", "min_cores", "mem_gb", "prefer", "allow_multinode"])
+    if not isinstance(res.get("allow_multinode", False), bool):
+        errors.append(f"run.toml [resources] allow_multinode = {res['allow_multinode']!r}: true or false")
+    errors += check_efm(run)
+    return errors
+
+
 def load(run_toml, *, fresh=False) -> Problem:
     """Read a literal card for recovery and replay. Request fresh=True for new live searches."""
     run_toml = Path(run_toml).resolve()
@@ -686,6 +704,9 @@ def load(run_toml, *, fresh=False) -> Problem:
         spectrum = tomllib.load(f)
     with open(base / inputs["objective"], "rb") as f:
         objective = tomllib.load(f)
+    if model.get("format") == "sdpx-o2/1":
+        from . import sdpx_skydive
+        return sdpx_skydive.load(run_toml, run, model, spectrum, objective)
     if model.get("format") == "bootlab-builtin/1":
         from . import builtin   # here: builtin imports this module
         if "feasibility" in run:
@@ -778,18 +799,7 @@ def load(run_toml, *, fresh=False) -> Problem:
             opts.setdefault("dual_mu_profile", "optimized")
     errors += check_run_numbers(run, coords, infinitesimal_min=WIDE_INFINITESIMAL_MIN)
     errors += check_feasibility(run, coords, kind, model)
-    bt = run.get("skydive", {}).get("block_timings")
-    if bt is not None and not (isinstance(bt, str) and Path(bt).is_absolute() and Path(bt).is_file()):
-        errors.append(f"run.toml [skydive] block_timings = {bt!r}: give the absolute path of an existing file (an "
-                      "earlier run's checkpoint/block_timings); a new run then makes no timing run")
-    # the solver's nodes (layout.choose_nodes): a list of nodes or "auto", and auto's limits; allow_multinode:
-    # several nodes where the site's default is one (layout.permitted)
-    res = run.get("resources", {})
-    errors += _unknown_keys("run.toml [resources]", res,
-                            ["nodes", "max_nodes", "min_cores", "mem_gb", "prefer", "allow_multinode"])
-    if not isinstance(res.get("allow_multinode", False), bool):
-        errors.append(f"run.toml [resources] allow_multinode = {res['allow_multinode']!r}: true or false")
-    errors += check_efm(run)
+    errors += execution_errors(run)
     problem = Problem(run_toml, run, model, spectrum, objective, model_coords, coords, spins, gap_spins, warnings, fixed_coords)
     if not errors:
         errors += skydive_mode_errors(problem)

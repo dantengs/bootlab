@@ -284,7 +284,8 @@ def completed_dive(problem, run_dir: Path, history: list, *, node=None, scratch=
             return None
         if need_files:
             if endpoint:
-                pmp_path, out = end / "pmp" / "pmp.nsv", end / "out"
+                pmp_path = end / ("sdp/sampled.nsv" if pmp_path.name == "sampled.nsv" else "pmp/pmp.nsv")
+                out = end / "out"
                 if int((pmp_path.parent / "precision").read_text()) != lay["precision"]:
                     return None
             else:

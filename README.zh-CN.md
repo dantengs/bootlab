@@ -1,7 +1,8 @@
 # bootlab
 
 **bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
-公开示例使用三维 Ising 模型，包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
+三维 Ising 示例包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
+可选的 [O(2) Σ-Navigator 实验](tools/sdpx_navigator/README.zh-CN.md)支持独立 SDPX 求解、切片变号搜索和同一模型的单 μ Skydive。
 
 [English](README.md) · [更新记录](CHANGELOG.zh-CN.md) · [快速开始](#快速开始)
 

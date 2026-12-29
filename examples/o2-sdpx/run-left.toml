@@ -1,0 +1,42 @@
+# O(2) mixed phi,s, SDPX sampled cones, single-mu Skydive.
+format = "bootlab-run/1"
+name = "o2-mixed-l11-left"
+
+[inputs]
+model = "model.json"
+spectrum = "spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda = 11
+solver_precision = 512
+
+[coords]
+names = ["Delta_phi", "Delta_s"]
+
+[skydive]
+dual_mu = false
+start = ["0.519088", "1.51136"]
+max_steps = 300
+box_min = ["0.5000001", "0.9"]
+box_max = ["1.0", "2.5"]
+stop_on_negative = false
+# Move towards lower Delta_phi once inside. Delta_s remains free.
+find_boundary_direction = ["-1", "0"]
+find_boundary_when_allowed = true
+gap_upper_limit = "1e-3"
+gap_threshold_tighten = false
+infinitesimal = "1e-30"
+# For benchmark comparisons, set block_timings to the absolute path of
+# tools/sdpx_skydive/weights/L11.txt in both runs.
+
+[solver]
+dualityGapThreshold = "1e-16"
+primalErrorThreshold = "1e-24"
+dualErrorThreshold = "1e-24"
+maxSharedMemory = 4294967296
+writeSolution = "x,y,X,Y"
+
+[efm]
+low = false
+high = false
