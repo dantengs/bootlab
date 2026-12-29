@@ -31,7 +31,7 @@ done
 
 For an existing site, `--site NAME` replaces `--program ... --sha256 ...`. It uses the registered `[generators.sdpx-o2]` executable. A trace runs the SDPX navigator directly. Skydive's MPI process grid and barrier state are independent of this command.
 
-Without a seed the program searches for an interior point using BFGS (a quasi-Newton method) from (0.515, 1.508), then corrects a ray to the first root. Specifying both coordinates starts near a root and skips BFGS. After scaling the axes using [the native chart](o2.patch), it predicts along the tangent and corrects along the normal. In the default local window the step is at most 0.36 in chart units. `--direction -1` reverses orientation. The seed and search coordinates use binary64, even with 512-bit solves. For a high-precision point evaluation use `navigator point` with decimal strings.
+Without a seed the program searches for an interior point using BFGS (a quasi-Newton method) from (0.515, 1.508), then corrects a ray to the first root. If the search ends with a nonnegative value after at most 14 updates, the code tries the reference coordinates directly. It proceeds only if that solve succeeds with a negative value. The history records this fallback with the tag `reference`. Specifying both coordinates starts near a root and skips BFGS. After scaling the axes using [the native chart](o2.patch), it predicts along the tangent and corrects along the normal. In the default local window the step is at most 0.36 in chart units. `--direction -1` reverses orientation. The seed and search coordinates use binary64, even with 512-bit solves. For a high-precision point evaluation use `navigator point` with decimal strings.
 
 Use `--wide` to follow a branch that leaves the default window. The scan stays in 1/2 < Δφ < Δs < 3 and uses 3 as its default upper Δφ limit. Beyond Δφ = 0.535 the step can grow to 10 chart units, subject to distance from the first point, tangent rotation and correction size. Predicted steps are capped at 0.012 in Δφ and 0.04 in Δs. Each longer step must also pass the displacement and smoothness checks after correction. The program halves a rejected step and retries. Near an edge it must still fit both sign witnesses in the domain.
 
@@ -43,7 +43,7 @@ In wide mode only, if the first root needs more than ten evaluations, the initia
 | `relaxed` | 512 bits | 10⁻⁸ / 10⁻¹² |
 | `mixed` | 256 bits | 10⁻⁸ / 10⁻¹² |
 
-Only BFGS trials and the initial prediction of each correction permit cruise settings or interpolation. `--cheb-nodes` defaults to 0. Set 2 to 512 nodes to allow Chebyshev interpolation inside its window. A rejected fast trial must have a direct fallback at identical coordinates. Every retained root and both sign tests require direct evaluation at 512 bits with the target tolerances. At Λ = 11 the allowed root residual is 10⁻⁸ and the scaled normal correction is at most 0.005. The signed offset magnitude in the chart is the larger of 10⁻⁴ and four times the estimated correction. Both the gradient and the displacement use the scaled chart.
+Only BFGS trials and the initial prediction of each correction permit cruise settings or interpolation. `--cheb-nodes` defaults to 0. Set 2 to 512 nodes to allow Chebyshev interpolation inside its window. A rejected fast trial must have a direct fallback at identical coordinates. At Λ = 19 or 27, the relaxed and mixed prediction targets are 10⁻¹² and 10⁻¹⁸ for the gap and feasibility. Every retained root and both sign tests require direct evaluation at 512 bits with the target tolerances. At Λ = 11 the allowed root residual is 10⁻⁸ and the scaled normal correction is at most 0.005. The signed offset magnitude in the chart is the larger of 10⁻⁴ and four times the estimated correction. Both the gradient and the displacement use the scaled chart.
 
 ## Check and interpret
 
@@ -76,6 +76,24 @@ The original mixed solve supplies every reported value and gradient. If its usua
 An endpoint of a slice can lie extremely close to zero. If the first φ candidate does not pass, the solver may repeat that auxiliary solve with absolute and relative gap tolerances at most 10⁻²⁰ and feasibility at most 10⁻²⁸. This changes neither the point nor the mixed optimization. The second candidate must pass the same full mixed sign check. The report keeps the first auxiliary attempt under `candidate_initial` and the tighter targets under `candidate_tolerances`.
 
 The report keeps the first failed mixed check under `initial` when a replacement succeeds. The point solver counts its interior-point iterations under `iterations`. The separate `candidate_iterations` count includes all attempts for the auxiliary candidate. Their time is included in `cert_s`. The Python checker validates the recorded signs and the shape of each replacement witness. To reproduce a sign independently, run the strict cold comparison above.
+
+## Independent slice checks
+
+The mixed model uses the same gaps at both cutoffs. Increasing Λ from 11 to 19 also changes the radial cutoff from 14 to 20 and the maximum spin from 12 to 24. The following independent `slice` calls begin at (0.519088, 1.51136). With the options above, run both sides in separate directories.
+
+```bash
+for target in 11/1.49 11/1.515 19/1.505 19/1.52; do
+  python3 -m bootlab.cli navigator slice "${opts[@]}" --lambda "${target%/*}" \
+    --phi 0.519088 --singlet 1.51136 --outside "${target#*/}" --output "slice_${target#*/}"
+done
+```
+
+| Λ | Lower crossing in Δs (outside, inside) | Upper crossing in Δs (inside, outside) |
+|---|---|---|
+| 11 | 1.491744222, 1.491744722 | 1.513732031, 1.513732531 |
+| 19 | 1.505241190, 1.505241690 | 1.511862599, 1.511863166 |
+
+These are rounded endpoints. Use the strings in `run.json` for replay. The signs were checked at the two ends of each bracket. The separation between the observed crossings at Λ = 19 is about 30.1% of the separation at Λ = 11 along this particular slice. A slice alone cannot establish uniqueness or closure. At Λ = 19 the analytic gradient at the reference point agreed with four separate re-optimizations at displacements of ±10⁻⁹ to a relative error of 1.07 × 10⁻¹⁰ or less.
 
 ## Measured local-window example
 
