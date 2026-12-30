@@ -121,9 +121,9 @@ def solver_times(bench: dict, key: tuple, ppn: int, transport: str = "ib",
 
 def solver_memory_gb(bench: dict, key: tuple):
     """The largest max_memused_gb of the problem's one-node rows, None when none is measured."""
-    m = [r["max_memused_gb"] for r in bench.get("solver", [])
-         if (r.get("model"), r.get("lambda")) == key and r["nodes"] == 1 and "max_memused_gb" in r]
-    return max(m) if m else None
+    return max((r["max_memused_gb"] for r in bench.get("solver", [])
+                if (r.get("model"), r.get("lambda")) == key and r["nodes"] == 1 and "max_memused_gb" in r),
+               default=None)
 
 
 def nodes_wanted(times: dict, k_min: int, mn: Multinode) -> tuple:
@@ -177,27 +177,29 @@ def choose_nodes(resources: dict, node_types: dict, mn: Multinode, benches: dict
         t = types[0]
         if t not in node_types:
             raise SystemExit(f"[resources] nodes: node type {t} is not in the site's node_types")
+        why = None
         if len(wanted) > 1:
             if len(wanted) > resources.get("max_nodes", mn.max_nodes):
                 raise SystemExit(f"[resources] nodes {wanted}: more than max_nodes")
             ok, why = permitted(resources, mn)
             if not ok:
                 raise SystemExit(f"[resources] nodes {sorted(wanted)}: {why}")
-            outside = [h for h in wanted if h not in mn.peers]
-            if outside:
+            if outside := [h for h in wanted if h not in mn.peers]:
                 raise SystemExit(f"[resources] nodes: {outside} not in the site's multinode peers")
-        why = permitted(resources, mn)[1] if len(wanted) > 1 else None
-        return Plan(t, len(wanted), sorted(wanted), [], node_types[t]["physical_cores"],
-                    [f"the nodes named in run.toml: {', '.join(sorted(wanted))}"] + ([why] if why else []))
+        hosts = sorted(wanted)
+        return Plan(t, len(hosts), hosts, [], node_types[t]["physical_cores"],
+                    [f"the nodes named in run.toml: {', '.join(hosts)}"] + ([why] if why else []))
     if wanted != "auto":
         raise SystemExit(f"[resources] nodes = {wanted!r}: a list of nodes or \"auto\"")
 
     states = dict(sinfo)
     ok, why = permitted(resources, mn)
     reasons = [why] if why else []
-    if not ok:
-        resources = {**resources, "max_nodes": 1}
-    fits = []
+    max_nodes = resources.get("max_nodes", mn.max_nodes) if ok else 1
+    by_type = {}
+    for host in states:
+        by_type.setdefault(node_type_of(host, node_types), set()).add(host)
+    wait = None
     for t in resources.get("prefer", mn.prefer):
         nt = node_types[t]
         bench = benches.get(t, {})
@@ -205,26 +207,25 @@ def choose_nodes(resources: dict, node_types: dict, mn: Multinode, benches: dict
         k_mem = math.ceil(mem / nt["mem_gb"]) if mem else 1
         k_core = math.ceil(resources.get("min_cores", 1) / nt["physical_cores"])
         k_min = max(k_mem, k_core)
-        hosts = sorted(h for h in states if node_type_of(h, node_types) == t)
-        peers = [h for h in hosts if h in mn.peers]
-        limit = min(resources.get("max_nodes", mn.max_nodes), max(1, len(peers)))
+        hosts = by_type.get(t, set())
+        peers = hosts.intersection(mn.peers)
+        limit = min(max_nodes, max(1, len(peers)))
         k, why = nodes_wanted(solver_times(bench, key, nt["physical_cores"], transport, precision, program), k_min,
                               replace(mn, max_nodes=limit))
         pool = hosts if k == 1 else peers
-        idle = [h for h in pool if states[h] == "idle"]
+        idle = sorted(h for h in pool if states[h] == "idle")
         reasons.append(f"{t}: memory {f'{mem} GB' if mem else 'not measured'} -> {k_mem}, cores -> {k_core}; {why}; "
                        f"{len(idle)} of {len(pool)} idle")
-        if k > limit:
+        if k > limit or len(pool) < k:
             continue
         if len(idle) >= k:
             return Plan(t, k, idle[:k], [], nt["physical_cores"], reasons + [f"{t}: {', '.join(idle[:k])}"])
-        if len(pool) >= k:
-            fits.append((t, k, pool))
-    if not fits:
+        if wait is None:
+            wait = t, k, hosts - pool
+    if wait is None:
         raise SystemExit("no node type has enough nodes:\n  " + "\n  ".join(reasons))
-    t, k, pool = fits[0]
-    others = sorted(h for h in states if node_type_of(h, node_types) == t and h not in pool)
-    return Plan(t, k, [], others, node_types[t]["physical_cores"],
+    t, k, others = wait
+    return Plan(t, k, [], sorted(others), node_types[t]["physical_cores"],
                 reasons + [f"none has enough idle nodes: wait for {k} of {t}"])
 
 
@@ -232,41 +233,43 @@ def resume_plan(then: dict, node_types: dict, mn: Multinode, sinfo: list, resour
     """The nodes for a resume of a checkpoint of layout then (nodes, node_type, ppn): the same layout, so the
     binary checkpoint loads (cli.place_checkpoint). Its own nodes when all are idle; else as many idle nodes of
     its type (peers when more than one); else wait."""
+    resources = resources or {}
     t, k = then["node_type"], len(then["nodes"])
     if k > 1:
-        ok, why = permitted(resources or {}, mn)
+        ok, why = permitted(resources, mn)
         if not ok:
             raise SystemExit(f"resume on the checkpoint's {k} nodes: {why}")
-        if k > (resources or {}).get("max_nodes", mn.max_nodes):
+        if k > resources.get("max_nodes", mn.max_nodes):
             raise SystemExit(f"resume needs {k} nodes, more than max_nodes")
     states = dict(sinfo)
-    pool = sorted(h for h in states if node_type_of(h, node_types) == t and (k == 1 or h in mn.peers))
+    same_type = {h for h in states if node_type_of(h, node_types) == t}
+    pool = same_type if k == 1 else same_type.intersection(mn.peers)
     if k > 1 and len(pool) < k:
         raise SystemExit(f"resume needs {k} nodes of type {t}, only {len(pool)} compatible peers in sinfo")
-    wanted = (resources or {}).get("nodes")
+    wanted = resources.get("nodes")
     ppn = node_types.get(t, {}).get("physical_cores", then["ppn"])
     why = "jump retry" if exact else "resume"
     if ppn < then["ppn"]:
         raise SystemExit(f"{why} needs {then['ppn']} processes per node, {t} has {ppn} cores")
-    if exact or isinstance(wanted, list):
-        hosts = wanted if isinstance(wanted, list) else then["nodes"]
-        check_allocation(hosts, resources or {}, node_types, mn)
+    named = isinstance(wanted, list)
+    if exact or named:
+        hosts = wanted if named else then["nodes"]
+        check_allocation(hosts, resources, node_types, mn)
         if len(hosts) != k or len(set(hosts)) != k or any(node_type_of(h, node_types) != t for h in hosts):
             raise SystemExit(f"{why} needs {k} x {t}, requested {hosts}")
-        if isinstance(wanted, list):
-            if k > 1 and not set(wanted) <= set(pool):
+        if named:
+            if k > 1 and not set(wanted).issubset(pool):
                 raise SystemExit(f"{why}: requested nodes {wanted} not all in the compatible peers in sinfo")
             return Plan(t, k, sorted(wanted), [], ppn, ["the requested nodes match the checkpoint"])
     if all(h in pool and states[h] == "idle" for h in then["nodes"]):
-        return Plan(t, k, sorted(then["nodes"]), [], ppn, [f"the checkpoint's own nodes, idle"])
-    idle = [h for h in pool if states[h] == "idle"]
+        return Plan(t, k, sorted(then["nodes"]), [], ppn, ["the checkpoint's own nodes, idle"])
+    idle = sorted(h for h in pool if states[h] == "idle")
     if len(idle) >= k:
         return Plan(t, k, idle[:k], [], ppn, [f"the checkpoint's nodes are busy: {k} other idle {t}"])
     if k == 1:    # sbatch with no named host on one node can land on another type
-        host = then["nodes"][0] if not pool or then["nodes"][0] in pool else pool[0]
+        host = then["nodes"][0] if not pool or then["nodes"][0] in pool else min(pool)
         return Plan(t, k, [host], [], ppn, [f"wait for {host} on the checkpoint's node type"])
-    others = sorted(h for h in states if node_type_of(h, node_types) == t and h not in pool)
-    return Plan(t, k, [], others, ppn, [f"wait for {k} of {t}"])
+    return Plan(t, k, [], sorted(same_type - pool), ppn, [f"wait for {k} of {t}"])
 
 
 def sbatch_args(plan: Plan) -> list:
@@ -288,16 +291,15 @@ def check_allocation(hosts: list, resources: dict, node_types: dict, mn: Multino
     types = sorted({node_type_of(h, node_types) for h in hosts})
     if len(types) != 1:
         raise SystemExit(f"allocation {hosts}: more than one node type {types}; one solve uses one type")
-    if len(hosts) > 1 and mn is None:
-        raise SystemExit(f"allocation {hosts}: the site has no [multinode]")
-    if len(hosts) > 1 and types[0] not in node_types:
-        raise SystemExit(f"allocation {hosts}: node type {types[0]} is not in the site's node_types")
     if len(hosts) > 1:
+        if mn is None:
+            raise SystemExit(f"allocation {hosts}: the site has no [multinode]")
+        if types[0] not in node_types:
+            raise SystemExit(f"allocation {hosts}: node type {types[0]} is not in the site's node_types")
         ok, why = permitted(resources, mn)
         if not ok:
             raise SystemExit(f"allocation {hosts}: {why}")
-        outside = [h for h in hosts if h not in mn.peers]
-        if outside:
+        if outside := [h for h in hosts if h not in mn.peers]:
             raise SystemExit(f"allocation {hosts}: {outside} not in the site's multinode peers")
         if len(hosts) > resources.get("max_nodes", mn.max_nodes):
             raise SystemExit(f"allocation {hosts}: more than max_nodes {resources.get('max_nodes', mn.max_nodes)}")

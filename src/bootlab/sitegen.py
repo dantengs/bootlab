@@ -136,23 +136,20 @@ def write_toml(d: dict, notes: dict) -> str:
     """d as TOML: its values, then each table as [a], [a.b], [a.b.c] … at any depth (a header where the table has
     values of its own, or none at all); notes are comments on the top-level keys and tables."""
     out = []
-    for k, v in d.items():
-        if not isinstance(v, dict):
-            out.append(f"{toml_key(k)} = {toml_value(v)}" + (f"   # {notes[k]}" if k in notes else ""))
 
     def table(path: list, t: dict):
         values = [(k, v) for k, v in t.items() if not isinstance(v, dict)]
-        if values or not t:          # an empty table is written too, so it reads back
+        if path and (values or not t):  # keep empty tables so they round-trip
             note = notes.get(path[0]) if len(path) == 1 else None
             out.append(f"\n[{'.'.join(map(toml_key, path))}]" + (f"   # {note}" if note else ""))
-            out.extend(f"{toml_key(k)} = {toml_value(v)}" for k, v in values)
+        for k, v in values:
+            note = f"   # {notes[k]}" if not path and k in notes else ""
+            out.append(f"{toml_key(k)} = {toml_value(v)}{note}")
         for k, v in t.items():
             if isinstance(v, dict):
                 table(path + [k], v)
 
-    for k, v in d.items():
-        if isinstance(v, dict):
-            table([k], v)
+    table([], d)
     return "\n".join(out) + "\n"
 
 
@@ -179,6 +176,11 @@ def _site_paths(hand, binds):
         if not any(b and binary.is_relative_to(b) for b in binds):
             binds.append(str(binary.parent))
     return {**paths, "binds": binds}
+
+
+def _node_types(types):
+    return {name: {"hosts": t["hosts"], "physical_cores": t["physical_cores"], "mem_gb": t["mem_mb"] // 1024}
+            for name, t in types.items()}
 
 
 def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, known_hosts: str = None) -> tuple:
@@ -212,7 +214,8 @@ def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, 
     paths = _site_paths(hand, binds)
     # a probe of one partition (probe plan --partition): its jobs go there, and the site has the probed types only
     partition = probe.get("plan", {}).get("partition")
-    slurm = {**({"partition": partition} if partition else {}), **hand.get("slurm", {})}
+    hand_slurm = hand.get("slurm", {})
+    slurm = {**({"partition": partition} if partition else {}), **hand_slurm}
     site_types = {t: v for t, v in types.items()
                   if not partition or any(r["host"] in v["hosts"] for r in records)}
     site = {**IMAGE_PROGRAMS, **paths, "setup": "setup.sh",
@@ -222,27 +225,20 @@ def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, 
             "env": {**MPI_ENV, "UCX_TLS": "rc,self,sm" if ib else "tcp,self,sm"},
             "mpi": {"transport": "ib" if ib else f"tcp-{(eth or {}).get('speed_mbps', 0) // 1000}g",
                     "net_devices": ["ib:auto"] if ib else ([f"subnet:{'.'.join(eth['ipv4'][0].split('.')[:3])}."] if eth else [])},
-            **({"mpi_ib_exclude": hand.get("ib", {}).get("exclude", [])} if ib else {}),
-            "node_types": {t: {"hosts": v["hosts"], "physical_cores": v["physical_cores"], "mem_gb": v["mem_mb"] // 1024}
-                           for t, v in site_types.items()}}
-    if "mpi_ib_exclude" in site:
-        site["mpi"]["ib_exclude"] = site.pop("mpi_ib_exclude")
-    routes = {(r["shared"].get("server_addr"), r["shared"].get("network")) for r in records}
-    if "ib" in mask:             # the masked network is not the one the nodes use: no check at the start
-        pass
-    elif len(routes) == 1 and None not in next(iter(routes)):   # the start's check (execute.runs_network)
-        server, network = next(iter(routes))
+            "node_types": _node_types(site_types)}
+    if ib:
+        site["mpi"]["ib_exclude"] = hand.get("ib", {}).get("exclude", [])
+    routes = set() if "ib" in mask else {(r["shared"].get("server_addr"), r["shared"].get("network")) for r in records}
+    if len(routes) == 1 and None not in next(iter(routes)):
+        server, network = routes.pop()
         site["shared_network"] = {"server": server, "network": network, "basis": f"node probes {jobs}"}
-    elif any(r["shared"].get("server_addr") for r in records):
+    elif any(server for server, _ in routes):
         report.append("the shared file system's route differs between the probed nodes: "
                       + ", ".join(f"{r['host']} {r['shared'].get('server_addr')} {r['shared'].get('network')}"
                                   for r in records) + "; no shared_network, no check at the start")
     if measured:
         site["shared_measured_at"] = measured
-    if "bench" in hand:          # measurements are not the probe's: a hand-named bench directory
-        site["bench"] = hand["bench"]
-    if "generators" in hand:     # built-in models' generators (interfaces 19): the hand file's, as they are
-        site["generators"] = hand["generators"]
+    site.update((k, hand[k]) for k in ("bench", "generators") if k in hand)
     if allowed or refused:
         use = allowed or {t: h for t, (h, _) in refused.items()}
         mn = {"prefer": sorted(use, key=lambda t: -types[t]["physical_cores"]),
@@ -277,10 +273,10 @@ def generate(probe: dict, hand: dict, mask: set, distributed_cores: int = None, 
              "shared_measured_at": "the start warns when the runs directory is not in one of them",
              "shared_network": "the runs file system's server and network on every probed node; the start warns when "
                                "a node's differs"}
-    from_plan = partition and "partition" not in hand.get("slurm", {})
-    if from_plan or hand.get("slurm"):     # where [slurm] comes from: the probe plan's partition, the hand file
-        notes["slurm"] = ("partition from the probe plan" if from_plan else "hand") + (
-            ", the rest hand" if from_plan and hand.get("slurm") else "")
+    if partition and "partition" not in hand_slurm:
+        notes["slurm"] = "partition from the probe plan" + (", the rest hand" if hand_slurm else "")
+    elif hand_slurm:
+        notes["slurm"] = "hand"
     if "multinode" not in site:
         report.append("no pair probe: one node only")
     if seen:
@@ -307,21 +303,16 @@ def generate_local(probe: dict, hand: dict) -> tuple:
                   f"{sum(x['ok'] for x in m['halves'])} of {len(m['halves'])} two halves at once"
                   + (f", sdpb {sum(x['exit'] == 0 for x in m['sdpb'])} of {len(m['sdpb'])}" if "sdpb" in m else "")
                   + ")")
-    report.append(f"memory guard: {'systemd' if g['available'] else 'rss'} ({g['why']})")
+    guard = "systemd" if g["available"] else "rss"
+    report.append(f"memory guard: {guard} ({g['why']})")
     paths = _site_paths(hand, [scratch.split("/$USER")[0]] if scratch != "shared" else [])
     site = {**IMAGE_PROGRAMS, **paths, "launcher": "local",
             "setup": "setup.sh", "scratch": scratch, "scratch_basis": basis,
-            "driver_reserve_mb": DRIVER_RESERVE_MB, "memory_guard": "systemd" if g["available"] else "rss",
+            "driver_reserve_mb": DRIVER_RESERVE_MB, "memory_guard": guard,
             "shared_measured_at": measured, "env_unset": ["OMPI_MCA_plm", "UCX_NET_DEVICES"],
             "env": {**MPI_ENV, "UCX_TLS": "self,sm"}, "mpi": {"transport": "local"},
-            "node_types": {t: {"hosts": v["hosts"], "physical_cores": v["physical_cores"], "mem_gb": v["mem_mb"] // 1024}
-                           for t, v in probe["types"].items()}}
-    if "mem_gb" in hand:
-        site["mem_gb"] = hand["mem_gb"]
-    if "bench" in hand:
-        site["bench"] = hand["bench"]
-    if "generators" in hand:
-        site["generators"] = hand["generators"]
+            "node_types": _node_types(probe["types"])}
+    site.update((k, hand[k]) for k in ("mem_gb", "bench", "generators") if k in hand)
     notes = {"launcher": "probe local: no Slurm on this machine", "scratch": "the fastest measured (scratch_basis)",
              "memory_guard": "the pmp2sdp memory watchdog: rss or a systemd user scope",
              "shared_measured_at": "the start warns when the runs directory is not in one of them"}
@@ -365,20 +356,20 @@ def cmd_diff(args):
     hosts = [n["host"] for n in probe["plan"]["nodes"]]
 
     def flat(d, pre=""):
-        out = {}
         for k, v in d.items():
             if isinstance(v, dict):
-                out.update(flat(v, f"{pre}{k}."))
+                yield from flat(v, f"{pre}{k}.")
             else:
-                out[f"{pre}{k}"] = v
-        return out
-    g, h = flat(gen), flat(hand)
-    for k in sorted(set(g) | set(h)):
+                yield f"{pre}{k}", v
+
+    g, h = dict(flat(gen)), dict(flat(hand))
+    for k in sorted(g.keys() | h.keys()):
         a, b = g.get(k), h.get(k)
-        if k.endswith(".hosts") and isinstance(a, list) and isinstance(b, list):
-            a, b = expand_hosts(a, hosts), expand_hosts(b, hosts)
-        if k in ("mpi.net_devices", "multinode.peers", "env_unset") and isinstance(a, list) and isinstance(b, list):
-            a, b = sorted(a), sorted(b)
+        if isinstance(a, list) and isinstance(b, list):
+            if k.endswith(".hosts"):
+                a, b = expand_hosts(a, hosts), expand_hosts(b, hosts)
+            elif k in ("mpi.net_devices", "multinode.peers", "env_unset"):
+                a, b = sorted(a), sorted(b)
         print(f"{'same' if a == b else 'DIFF'}  {k}: " + (toml_value(a) if a == b else f"generated {toml_value(a)} | hand {toml_value(b)}"))
 
 

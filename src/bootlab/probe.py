@@ -24,7 +24,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import getpass
-import hashlib
 import json
 import multiprocessing
 import os
@@ -122,18 +121,16 @@ def node_types(nodes: list) -> dict:
                                     "partitions": []})
         g["mem_mb"] = min(g["mem_mb"], n["mem_mb"])
         g["host_mem_mb"][n["host"]] = n["mem_mb"]
-        if n["host"] not in g["hosts"]:
-            g["hosts"].append(n["host"])
         if n["partition"] not in g["partitions"]:
             g["partitions"].append(n["partition"])
     out = {}
     for key, g in groups.items():
         others = {f for k in groups if k != key for f in k[0]}
         unique = [f for f in g["features"] if f not in others]
-        name = unique[0] if unique else re.sub(r"-\d+$", "", sorted(g["hosts"])[0])
+        g["hosts"] = sorted(g["host_mem_mb"])
+        name = unique[0] if unique else re.sub(r"-\d+$", "", g["hosts"][0])
         while name in out:
             name += "x"
-        g["hosts"].sort()
         out[name] = g
     return dict(sorted(out.items()))
 
@@ -152,38 +149,39 @@ def pick_idle(nodes: list, hosts: list):
     return next(iter(idle_hosts(nodes, hosts)), None)
 
 
+def _probe_wrap(kind, args, python):
+    src = Path(__file__).resolve().parents[1]
+    cmd = [python, "-m", "bootlab.probe", kind, "--sif", args.sif, "--shared", args.shared, "--out", args.out]
+    if kind == "pair":
+        cmd += ["--sdp", args.sdp, "--sdp-precision", str(args.sdp_precision)]
+    cmd += ["--setup", args.setup]
+    if kind == "node" and args.py_test:
+        cmd += ["--py-test", args.py_test]
+    for path in args.local:
+        cmd += ["--local", path]
+    return f"export PYTHONPATH={shlex.quote(str(src))}; exec {shlex.join(cmd)}"
+
+
 def pair_job(hosts: list, cores: int, args, python: str) -> list:
     """The sbatch command of one pair probe: the two nodes whole (exclusive, every physical core a task for the
     start-up test), singleton with the node probes, PAIR_TIME."""
-    src = Path(__file__).resolve().parents[1]
-    cmd = (f"export PYTHONPATH={shlex.quote(str(src))}; exec {shlex.quote(python)} -m bootlab.probe pair "
-           f"--sif {shlex.quote(args.sif)} --shared {shlex.quote(args.shared)} --out {shlex.quote(args.out)} "
-           f"--sdp {shlex.quote(args.sdp)} --sdp-precision {args.sdp_precision} --setup {shlex.quote(args.setup)}")
-    cmd += "".join(f" --local {shlex.quote(d)}" for d in args.local)
     return ["sbatch", "--job-name=bootlab-probe", "--dependency=singleton", "-w", ",".join(hosts), "--nodes=2",
             f"--ntasks-per-node={cores}", "--exclusive", "--mem=0", "--hint=nomultithread", f"--time={PAIR_TIME}",
-            f"--output={args.out}/slurm-probe-pair-%j.out", "--wrap", cmd]
+            f"--output={args.out}/slurm-probe-pair-%j.out", "--wrap", _probe_wrap("pair", args, python)]
 
 
 def node_job(host: str, args, python: str) -> list:
     """The sbatch command of one node probe: a few cores, a short limit, physical cores (--hint=nomultithread)."""
-    src = Path(__file__).resolve().parents[1]
-    cmd = (f"export PYTHONPATH={shlex.quote(str(src))}; exec {shlex.quote(python)} -m bootlab.probe node "
-           f"--sif {shlex.quote(args.sif)} --shared {shlex.quote(args.shared)} --out {shlex.quote(args.out)} "
-           f"--setup {shlex.quote(args.setup)}")
-    if args.py_test:
-        cmd += f" --py-test {shlex.quote(args.py_test)}"
-    cmd += "".join(f" --local {shlex.quote(d)}" for d in args.local)
     # one node probe at a time (singleton: same name and user): probes that wrote to the shared directory at
     # the same moment and measured each other. 16G: the bootlab pattern's 2 GiB stays below the job's dirty limit
     # (a run has the whole node's memory, and its page cache takes the files).
     return ["sbatch", "--job-name=bootlab-probe", "--dependency=singleton", "-w", host, "--nodes=1", "--ntasks=1",
             f"--cpus-per-task={WRITERS}", "--mem=16G", "--hint=nomultithread", "--time=00:15:00",
-            f"--output={args.out}/slurm-probe-node-%j.out", "--wrap", cmd]
+            f"--output={args.out}/slurm-probe-node-%j.out", "--wrap", _probe_wrap("node", args, python)]
 
 
 def cmd_plan(args):
-    from . import execute
+    from . import execute, inputs
     args.shared = args.shared or execute.install_runs()
     Path(args.shared).mkdir(parents=True, exist_ok=True)
     out = Path(args.out)
@@ -195,20 +193,21 @@ def cmd_plan(args):
         raise SystemExit(f"sinfo failed: {s['err']}")
     nodes = parse_sinfo(s["out"])
     types = node_types(nodes)
-    if args.node and args.what != "node":
-        raise SystemExit("--node is for node probes")
-    if args.node and not any(args.node in t["hosts"] for t in types.values()):
-        raise SystemExit(f"--node {args.node} is not among the nodes sinfo lists"
-                         + (f" in partition {args.partition}" if args.partition else ""))
+    if args.node:
+        if args.what != "node":
+            raise SystemExit("--node is for node probes")
+        wanted = {name for name, t in types.items() if args.node in t["hosts"]}
+        if not wanted:
+            raise SystemExit(f"--node {args.node} is not among the nodes sinfo lists"
+                             + (f" in partition {args.partition}" if args.partition else ""))
+    else:
+        wanted = set(args.types.split(",")) if args.types else set(types)
     cfg = run(["scontrol", "show", "config"])
     conf = dict(re.findall(r"^(\w+)\s+=\s+(.*?)\s*$", cfg["out"], flags=re.M))
     mpi = run(["srun", "--mpi=list"])
-    h = hashlib.sha256()
-    with open(args.sif, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 24), b""):
-            h.update(chunk)
-    plan = {"format": FORMAT, "what": "plan", "time": now(), "host": socket.gethostname().split(".")[0],
-            "user": getpass.getuser(), "sif": args.sif, "sif_sha256": h.hexdigest(), "shared": args.shared,
+    digest = inputs.file_sha256(args.sif)
+    plan = {"format": FORMAT, "what": args.what, "time": now(), "host": socket.gethostname().split(".")[0],
+            "user": getpass.getuser(), "sif": args.sif, "sif_sha256": digest, "shared": args.shared,
             "shared_where": where(args.shared, parse_mountinfo(read("/proc/self/mountinfo", ""))),
             "apptainer_setup": args.setup,
             "slurm": {k: conf.get(k) for k in ("SLURM_VERSION", "MpiDefault", "SelectType", "SelectTypeParameters",
@@ -217,16 +216,14 @@ def cmd_plan(args):
     if args.partition:
         plan["partition"] = args.partition
     python = args.python or sys.executable
-    plan["what"] = args.what
     if args.what == "pair" and not args.sdp:
         raise SystemExit("--what pair needs --sdp (a small SDP for the start-up test)")
-    wanted = set(args.types.split(",")) if args.types else set(types)
-    if args.node:
-        wanted = {name for name, t in types.items() if args.node in t["hosts"]}
+    # Each partition must report the host idle, even when it appears in multiple partitions.
+    available = {args.node} if args.node else set(idle_hosts(nodes, {n["host"] for n in nodes}))
     for name, t in types.items():
         if name not in wanted:
             continue
-        idle = [args.node] if args.node else idle_hosts(nodes, t["hosts"])
+        idle = [h for h in t["hosts"] if h in available]
         if args.what == "node":
             hosts = idle[:1]
             job = node_job(hosts[0], args, python) if hosts else None
@@ -234,7 +231,7 @@ def cmd_plan(args):
             hosts = idle[:2] if len(idle) >= 2 else []
             job = pair_job(hosts, t["physical_cores"], args, python) if hosts else None
         if job and args.partition:
-            job = job[:1] + [f"--partition={args.partition}"] + job[1:]
+            job.insert(1, f"--partition={args.partition}")
         plan["types"][name] = {**t, "probe_hosts": hosts, "sbatch": job}
         print(f"{name}: {len(t['hosts'])} nodes, {t['physical_cores']} physical cores, {t['mem_mb']} MB; "
               + (f"{args.what} probe on {','.join(hosts)}" if job else f"not enough idle nodes for a {args.what} probe"))
@@ -1271,11 +1268,20 @@ def cmd_merge(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="bootlab probe")
     sub = ap.add_subparsers(required=True)
-    p = sub.add_parser("plan", help="on the login node: node types, one idle node each, the node jobs")
-    p.add_argument("--sif", required=True)
-    p.add_argument("--shared", help="the directory the shared file system is measured in (default: the "
-                   "installation's runs, execute.install_runs: the runs go there)")
-    p.add_argument("--out", required=True)
+
+    def probe_command(name, fn, description, shared_help=None):
+        p = sub.add_parser(name, help=description)
+        p.set_defaults(fn=fn)
+        p.add_argument("--sif", required=True)
+        p.add_argument("--shared", required=name in ("node", "pair"), help=shared_help)
+        p.add_argument("--out", required=True)
+        return p
+
+    local = dict(action="append", default=[],
+                 help="a directory to try as node-local scratch besides the usual ones (repeatable)")
+    p = probe_command("plan", cmd_plan, "on the login node: node types, one idle node each, the node jobs",
+                      "the directory the shared file system is measured in (default: the installation's runs, "
+                      "execute.install_runs: the runs go there)")
     p.add_argument("--python", help="the Python the node jobs run (default: this one)")
     p.add_argument("--py-test", help="a Python copied out of the image to try on each node type")
     p.add_argument("--submit", action="store_true")
@@ -1285,36 +1291,21 @@ def main(argv=None):
     p.add_argument("--node", help="a node probe on this node (its type only); the job waits when it is busy")
     p.add_argument("--sdp", help="pair: a small SDP for the start-up test")
     p.add_argument("--sdp-precision", type=int, default=785)
-    p.add_argument("--local", action="append", default=[],
-                   help="a directory to try as node-local scratch besides the usual ones (repeatable)")
-    p.set_defaults(fn=cmd_plan)
-    p = sub.add_parser("node", help="inside a job: this node's facts")
-    p.add_argument("--sif", required=True)
-    p.add_argument("--shared", required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--local", **local)
+    p = probe_command("node", cmd_node, "inside a job: this node's facts")
     p.add_argument("--py-test")
     p.add_argument("--setup", default="", help="probe plan's shell line that puts apptainer on PATH")
-    p.add_argument("--local", action="append", default=[],
-                   help="a directory to try as node-local scratch besides the usual ones (repeatable)")
-    p.set_defaults(fn=cmd_node)
-    p = sub.add_parser("pair", help="inside a job on two nodes of a type: what is between them")
-    p.add_argument("--sif", required=True)
-    p.add_argument("--shared", required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--local", **local)
+    p = probe_command("pair", cmd_pair, "inside a job on two nodes of a type: what is between them")
     p.add_argument("--sdp", required=True)
     p.add_argument("--sdp-precision", type=int, default=785)
     p.add_argument("--setup", default="")
-    p.add_argument("--local", action="append", default=[],
-                   help="a directory to try as node-local scratch besides the usual ones (repeatable)")
-    p.set_defaults(fn=cmd_pair)
-    p = sub.add_parser("local", help="a machine without Slurm: probe it here (no job)")
-    p.add_argument("--sif", required=True)
-    p.add_argument("--shared", help="the runs directory (default: the installation's, execute.install_runs)")
-    p.add_argument("--out", required=True)
+    p.add_argument("--local", **local)
+    p = probe_command("local", cmd_local, "a machine without Slurm: probe it here (no job)",
+                      "the runs directory (default: the installation's, execute.install_runs)")
     p.add_argument("--local", action="append", default=[], help="a scratch directory to try (repeatable)")
     p.add_argument("--sdp", help="a small SDP: sdpb with every core, besides the bindings")
     p.add_argument("--sdp-precision", type=int, default=785)
-    p.set_defaults(fn=cmd_local)
     p = sub.add_parser("io", help="pair's part on one node (internal)")
     p.add_argument("--op", choices=["write", "read"], required=True)
     p.add_argument("--dir", required=True)

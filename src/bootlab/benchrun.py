@@ -28,7 +28,7 @@ _ROW = re.compile(r"^\s*(\d+)\s+(\d+)\s+\S+\s+[+-]\S+\s", re.M)
 
 def procs_to_try(cores: int) -> list:
     """All physical cores and half of them, the grids that do not degenerate (bench.grid_ok)."""
-    return [p for p in dict.fromkeys((cores, cores // 2)) if p >= 1 and bench.grid_ok(p)]
+    return [p for p in (cores, cores // 2) if p >= 1 and bench.grid_ok(p)]
 
 
 def steady_seconds(text: str):
@@ -57,7 +57,7 @@ def precisions(problem) -> list:
     full = problem.solver_precision()
     o = problem.run.get("skydive", {})
     low = precision.choose(full, mode_settings(o).initial_sizing_gap) if o.get("mixed_precision") else full
-    return list(dict.fromkeys([low, full]))
+    return [full] if low == full else [low, full]
 
 
 class NodeRise:
@@ -91,7 +91,6 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
     source = f"bootlab bench {datetime.date.today().isoformat()}, {machine()}"
     per = bench.pmp2sdp_procs(node.cores, len(problem.coords) + 1)
     rows = {"generator": [], "sdp_build": [], "solver": []}
-    full = problem.solver_precision()
     wide = problem.wide_scalar
     scratch = pmp.work_dir(scratch, wide)
     for bits in precisions(problem):
@@ -100,25 +99,27 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
         with NodeRise() as rise:
             t = pmp.generate(site, node, req, work / f"generator-{bits}", wide=wide)
         lists = pmp.pmp_lists(out, ["c"])
+        gen_wall, node_gb = round(t, 1), round(rise.mb / 1024, 1)
         rows["generator"].append({**what, "precision": bits, "points": 1, "cores": node.cores,
-                                  "program": f"{pmp.generator_program(site, wide)} pmp", "wall": round(t, 1),
-                                  "node_gb": round(rise.mb / 1024, 1), "source": source})
+                                  "program": f"{pmp.generator_program(site, wide)} pmp", "wall": gen_wall,
+                                  "node_gb": node_gb, "source": source})
         t = time.time()
         sdps, (w,) = execute.build_sdps(site, node, lists, scratch / f"sdp-{bits}", bits, work / f"sdp-{bits}", 1, per)
         wall = round(time.time() - t, 1)
-        n, blocks = execute.sdp_size(sdps["c"])
-        rows["sdp_build"].append({**what, "N": n, "blocks": blocks, "precision": bits, "program": site.pmp2sdp,
+        sdp = sdps["c"]
+        n, blocks = execute.sdp_size(sdp)
+        case = {**what, "N": n, "blocks": blocks, "precision": bits}
+        rows["sdp_build"].append({**case, "program": site.pmp2sdp,
                                   "instances": 1, "procs": per, "sdps": 1, "wall": wall, "per_sdp": wall,
                                   "peak_gb_per_instance": round(w["held_mb"] / 1024, 2), "held_mb": w["held_mb"],
                                   "cgroup_peak_mb": w["cgroup_peak_mb"], "source": source})
-        log(f"{bits} bits: generator {rows['generator'][-1]['wall']} s (node +{rows['generator'][-1]['node_gb']} GB); "
+        log(f"{bits} bits: generator {gen_wall} s (node +{node_gb} GB); "
             f"pmp2sdp {per} processes {wall} s, held {w['held_mb']} MB; SDP N {n}, {blocks} blocks")
-    sdp = scratch / f"sdp-{full}" / "c"
-    n, blocks = execute.sdp_size(sdp)
+    # precisions() always ends at full precision. Reuse that SDP and its measured dimensions.
     for p in procs_to_try(node.cores):
         d = scratch / f"sdpb-{p}"
         argv = [str(a) for a in [SDPB, "--sdpDir", sdp, "--outDir", d / "out", "--checkpointDir", d / "ck",
-                "--precision", full, "--maxIterations", ITERATIONS, "--verbosity", "1"]]
+                "--precision", bits, "--maxIterations", ITERATIONS, "--verbosity", "1"]]
         out_log = work / f"sdpb-{p}.out"
         code = execute.launch(site, node, argv, p, 1, node.mem_mb - site.driver_reserve_mb, True, out_log,
                               hosts=node.solo()).wait()
@@ -127,7 +128,7 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
         log(f"sdpb {p} processes: exit {code}, " + (f"{s:.3f} s/iter" if s is not None else "no steady time"))
         if s is None:
             continue
-        rows["solver"].append({**what, "N": n, "blocks": blocks, "precision": full, "program": "sdpb 3.0sky",
+        rows["solver"].append({**case, "program": "sdpb 3.0sky",
                                "nodes": 1, "procs_per_node": p, "s_per_iter": round(s, 3), "source": source})
     return rows
 

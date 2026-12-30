@@ -52,8 +52,8 @@ def solver_procs(bench: dict, cores: int, n: int, blocks: int, program: str = No
     if not rows:
         return cores, f"no solver measurement on this node type: all {cores} physical cores"
     version = program and sdpb_version(program)
-    if version and any(sdpb_version(r["program"]) == version for r in rows):
-        rows = [r for r in rows if sdpb_version(r["program"]) == version]
+    if version:
+        rows = [r for r in rows if sdpb_version(r["program"]) == version] or rows
 
     def distance(r):
         return abs(math.log(n / r["N"])) + abs(math.log(blocks / r["blocks"]))

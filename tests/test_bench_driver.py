@@ -45,19 +45,28 @@ class BenchDriver(unittest.TestCase):
         self.assertIsNone(bench.sdp_build_row(data, "other", 11, 785, 6))
 
     def test_failed_step_with_a_table_is_skipped(self):
-        problem = SimpleNamespace(model={}, coords=["x"], run={"skydive": {"start": [1]}}, model_name="m",
-                                  numerics={"lambda": 11}, wide_scalar=False, solver_precision=lambda: 768)
+        options = {"start": [1], "mixed_precision": True, "gap_upper_limit": "1e-12"}
+        problem = SimpleNamespace(model={}, coords=["x"], run={"skydive": options}, model_name="m",
+                                  numerics={"lambda": 11}, wide_scalar=False, solver_precision=lambda: 1024)
         node = SimpleNamespace(cores=128, mem_mb=1000, solo=lambda: ["node"])
 
         def launch(site, node, argv, p, cpus, mem, mpi, log, hosts):
+            self.assertEqual(argv[argv.index("--sdpDir") + 1], "full")
+            self.assertEqual(argv[argv.index("--precision") + 1], "1024")
             log.write_text(table((4, 1), (12, 5)) + "maxIterations exceeded\n")
             return SimpleNamespace(wait=lambda: 137 if p == 128 else 0)
 
+        site = SimpleNamespace(driver_reserve_mb=10, generator="gen", pmp2sdp="convert")
+        wave = [{"held_mb": 1, "cgroup_peak_mb": 1}]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(benchrun, "machine", return_value="test"), \
-                mock.patch.object(benchrun, "precisions", return_value=[]), \
-                mock.patch.object(benchrun.execute, "sdp_size", return_value=(274, 46)), \
+                mock.patch.object(benchrun, "NodeRise"), \
+                mock.patch.object(benchrun.pmp, "write_request"), mock.patch.object(benchrun.pmp, "pmp_lists"), \
+                mock.patch.object(benchrun.pmp, "generate", return_value=1), \
+                mock.patch.object(benchrun.execute, "build_sdps", side_effect=[({"c": d}, wave) for d in ("low", "full")]), \
+                mock.patch.object(benchrun.execute, "sdp_size", side_effect=[(200, 40), (274, 46)]), \
                 mock.patch.object(benchrun.execute, "launch", launch):
-            rows = benchrun.measure(problem, SimpleNamespace(driver_reserve_mb=10), node, Path(tmp), Path(tmp), mock.Mock())
+            rows = benchrun.measure(problem, site, node, Path(tmp), Path(tmp), mock.Mock())
+        self.assertEqual([(r["precision"], r["N"], r["blocks"]) for r in rows["solver"]], [(1024, 274, 46)])
         self.assertEqual([(r["procs_per_node"], r["s_per_iter"]) for r in rows["solver"]], [(64, 0.5)])
 
     def test_old_rows_with_invalid_times_still_contribute_memory(self):

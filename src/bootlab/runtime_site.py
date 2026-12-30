@@ -81,8 +81,8 @@ def read_install_config(root: Path) -> dict:
         c = tomllib.load(fh)
     for k in ("image", "runs", "python"):
         if k in c:
-            c[k] = str(root / os.path.expandvars(c[k])) if not Path(os.path.expandvars(c[k])).is_absolute() \
-                else os.path.expandvars(c[k])
+            path = os.path.expandvars(c[k])
+            c[k] = path if Path(path).is_absolute() else str(root / path)
     return c
 
 

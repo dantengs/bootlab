@@ -114,6 +114,10 @@ def log_run_toml(r, run_dir: Path):
     r.detail(f"run.toml sha256 {sha}:\n{text}")
 
 
+def _run_site(problem, override=None):
+    return execute.load_site(override or execute.site_name(problem.run.get("exec", {})))
+
+
 def _driver_node(site):
     execute.apply_env(site)
     launcher, why = execute.site_launcher(site)
@@ -126,7 +130,7 @@ def here(problem, site) -> execute.Node:
     """This job's nodes, checked against run.toml [resources] and the site before anything runs; the site's
     environment applied to the driver's first, so every step inherits it."""
     node = _driver_node(site)
-    mn = layout.multinode_of({"multinode": site.multinode}) if site.multinode else None
+    mn = layout.Multinode(**site.multinode) if site.multinode else None
     layout.check_allocation(node.all_hosts, problem.run.get("resources", {}), site.node_types, mn)
     return node
 
@@ -137,7 +141,7 @@ def multinode_note(problem, site) -> list:
     res = problem.run.get("resources", {})
     if "allow_multinode" not in res:
         return []
-    mn = layout.multinode_of({"multinode": site.multinode}) if site.multinode else None
+    mn = layout.Multinode(**site.multinode) if site.multinode else None
     return [layout.permitted(res, mn)[1] or f"allow_multinode = {str(res['allow_multinode']).lower()}"]
 
 
@@ -208,7 +212,7 @@ def cmd_check_dual_mu(args):
 def cmd_run(args, *, fresh=True):
     problem = inputs.load(args.run_toml, fresh=fresh)
     inputs.require_run(problem)
-    site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    site = _run_site(problem)
     preflight_program(problem, site, probe=True)
     node = here(problem, site)
     if node.launcher == "local":
@@ -297,7 +301,7 @@ def _resume_run(run_dir):
     problem = inputs.load(run_dir / "run.toml")
     inputs.require_run(problem)
     run_identity.check_mode(problem, run_dir)
-    site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    site = _run_site(problem)
     if "skydive" in problem.run:
         run_identity.single_solver(site, run_dir)
     preflight_program(problem, site, probe=True)
@@ -638,37 +642,37 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
         raise SystemExit("bench runs on one node" if what == "bench run" else "a scan runs on one node")
     if single or problem.run.get("skydive", {}).get("sparse_perturbations"):
         resources = {**resources, "max_nodes": 1}
-    site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    site = _run_site(problem)
     preflight_program(problem, site)
     launcher, why = execute.site_launcher(site)
+    then, exact, completed = None, False, None
     sky = args.resume and "skydive" in problem.run
     if table:
         _, program = feasibility.programs(problem, site, run_dir if args.resume else None)
     elif args.resume and not sky:
         scan.read_records(run_dir)
-    lines, completed = [], None
     if sky:
         run_identity.single_solver(site, run_dir)
         lines = skydive.read_records(run_dir, problem=problem)
         run_identity.verify(problem, run_dir, lines)
         lines, completed = resume_call(problem, run_dir, history=lines)
-    prefix = lines[:-1] if completed and completed["recorded"] else lines
-    exact = bool(trajectory.transition(prefix).rollback_source)
-    if exact and not (completed and completed["endpoint"]):
-        then = retry_layout(run_dir / "checkpoint", prefix, here(problem, site) if launcher == "local" else None)
-    if completed:
-        print(f"# resume: record {completed['call']['record']} has a completed solve")
+        prefix = lines[:-1] if completed and completed["recorded"] else lines
+        exact = bool(trajectory.transition(prefix).rollback_source)
+        if exact and not (completed and completed["endpoint"]):
+            then = retry_layout(run_dir / "checkpoint", prefix, here(problem, site) if launcher == "local" else None)
+        if completed:
+            print(f"# resume: record {completed['call']['record']} has a completed solve")
     action = what or ("resume" if args.resume else "run")
     target = run_dir if args.resume else Path(args.target).resolve()
     if launcher == "local":
         return local_submit(site, action, target, args.dry, getattr(args, "systemd", False), why)
-    mn = layout.multinode_of({"multinode": site.multinode}) if site.multinode else \
+    mn = layout.Multinode(**site.multinode) if site.multinode else \
         layout.Multinode(prefer=list(site.node_types), peers=[], max_nodes=1, min_efficiency=1.0, min_gain=1.0,
                          allowed=False, basis="the site has no [multinode]")
     if completed:
         then = completed["layout"]
-    elif not exact:
-        then = resume_layout(run_dir, site, lines=lines) if sky else None
+    elif sky and not exact:
+        then = resume_layout(run_dir, site, lines=lines)
     out = subprocess.run(["sinfo", "-N", "-h", "-o", "%N %T"], capture_output=True, text=True, check=True).stdout
     snapshot = sorted({tuple(line.split()[:2]) for line in out.splitlines() if line.strip()})
     if then:
@@ -711,7 +715,7 @@ def cmd_bench(args):
     problem = inputs.load(args.target, fresh=True)
     inputs.require_run(problem)
     _require_bench(problem)
-    site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    site = _run_site(problem)
     preflight_program(problem, site)
     node = here(problem, site)
     if node.multi:
@@ -754,7 +758,7 @@ def cmd_regress(args):
         print("\n".join(lines))
         (run_dir / "regress.json").write_text(json.dumps(report, indent=1) + "\n")
         raise SystemExit(0 if ok else 1)
-    site = execute.load_site(execute.site_name({"site": args.site} if args.site else {}))
+    site = execute.load_site(args.site or execute.site_name({}))
     run_toml = regress.input_dir(Path(site.runs) / f"regress-input-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}",
                                  args.site,
                                  args.node and [args.node])
@@ -824,7 +828,7 @@ def cmd_stop(args):
         print(f"{run_dir}: no driver runs (process group {d['pgid']})")
         return
     problem = inputs.load(run_dir / "run.toml")
-    site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
+    site = _run_site(problem)
     program = site.dynamical_sdp
     if "feasibility" in problem.run:
         _, program = feasibility.programs(problem, site, run_dir, for_stop=True)
@@ -1010,7 +1014,7 @@ def cmd_efm(args):
         raise SystemExit("efm needs a polynomial matrix program. This O(2) run only retains sampled SDPs.")
     if "feasibility" in problem.run:
         raise SystemExit("efm requires a Skydive endpoint")
-    site = execute.load_site(args.site or execute.site_name(problem.run.get("exec", {})))
+    site = _run_site(problem, args.site)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest = Path(args.out).resolve() if args.out else run_dir / "efm" / f"manual-{stamp}"
     if args.action == "submit":
@@ -1101,6 +1105,13 @@ def main(argv=None):
         parser.set_defaults(fn=fn)
         return parser
 
+    dry = dict(action="store_true", help="print the sbatch command only")
+
+    def job_options(parser, site_default, time_limit):
+        parser.add_argument("--site", help=f"the site (default: {site_default})")
+        parser.add_argument("--node", help="the node to run on (default: where Slurm puts the job)")
+        parser.add_argument("--time", default=time_limit, help="the job's time limit")
+
     sdpx_navigator.add_parser(sub)
     navigator_cli.add_parser(sub)
     p = command("check-dual-mu", cmd_check_dual_mu,
@@ -1115,7 +1126,7 @@ def main(argv=None):
     p = command("submit", cmd_submit, help="choose the nodes and sbatch run.sbatch (on the login node)")
     p.add_argument("target", help="run.toml, or with --resume the run directory")
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--dry", action="store_true", help="print the sbatch command only")
+    p.add_argument("--dry", **dry)
     p.add_argument("--systemd", action="store_true", help="local mode: start the driver as a transient user unit")
     p = command("stop", cmd_stop, help="local mode: end a run (its solver writes the checkpoint)")
     p.add_argument("run_dir")
@@ -1127,23 +1138,19 @@ def main(argv=None):
                    help="the run.toml whose problem (model, Lambda, start point) is measured; run: in the job")
     p.add_argument("--node", help="the node to measure (default: where Slurm puts the job); waits when busy")
     p.add_argument("--time", default="02:00:00", help="the job's time limit")
-    p.add_argument("--dry", action="store_true", help="print the sbatch command only")
+    p.add_argument("--dry", **dry)
     p = command("regress", cmd_regress, help="Ising Lambda 11, three steps, against bt r3.8: bin/bootlab regress "
                                              "[submit] (login node) | run (in the job) | check <run dir>")
     p.add_argument("action", nargs="?", default="submit", choices=["submit", "run", "check"])
     p.add_argument("target", nargs="?", help="run: the run.toml; check: the run directory")
-    p.add_argument("--site", help="the site (default: bootlab.toml's)")
-    p.add_argument("--node", help="the node to run on (default: where Slurm puts the job)")
-    p.add_argument("--time", default="01:00:00", help="the job's time limit")
-    p.add_argument("--dry", action="store_true", help="print the sbatch command only")
+    job_options(p, "bootlab.toml's", "01:00:00")
+    p.add_argument("--dry", **dry)
     p.add_argument("--wait", action="store_true", help="local mode: run here and wait for PASS or FAIL")
     p = command("efm", cmd_efm, help="the extremal functional spectrum of a converged run's endpoint: bin/bootlab "
                                      "efm [submit] <run dir> [--node H] (login node) | run <run dir> (in the job)")
     p.add_argument("action", nargs="?", default="submit", choices=["submit", "run"])
     p.add_argument("run_dir")
-    p.add_argument("--site", help="the site (default: the run's)")
-    p.add_argument("--node", help="the node to run on (default: where Slurm puts the job)")
-    p.add_argument("--time", default="04:00:00", help="the job's time limit")
+    job_options(p, "the run's", "04:00:00")
     p.add_argument("--out", help="where the EFM goes (default a new <run dir>/efm/manual-<time>)")
     p.add_argument("--solution", help="the solver's out directory of the solve (default the run's endpoint/out)")
     p.add_argument("--pmp", help="that solve's PMP: a directory with pmp.nsv (default the run's endpoint/pmp)")
@@ -1153,14 +1160,14 @@ def main(argv=None):
     p.add_argument("--continue-to", dest="continue_to", metavar="GAP",
                    help="first solve the end point on to this duality gap from endpoint/checkpoint (same point and "
                         "precision, plain sdpb on endpoint/pmp), then its EFM")
-    p.add_argument("--dry", action="store_true", help="print the sbatch command only")
+    p.add_argument("--dry", **dry)
     command("selftest", cmd_selftest, help="every unit test of the installation (no cluster needed)")
-    p = command("probe", lambda a: probe.main(a.rest), add_help=False,
-                help="the cluster probe: plan | node | merge (bootlab.probe)")
-    p.add_argument("rest", nargs=argparse.REMAINDER)
-    p = command("site", lambda a: sitegen.main(a.rest), add_help=False,
-                help="a site from the probe: gen | diff (bootlab.sitegen)")
-    p.add_argument("rest", nargs=argparse.REMAINDER)
+    for name, handler, description in (
+        ("probe", probe.main, "the cluster probe: plan | node | merge (bootlab.probe)"),
+        ("site", sitegen.main, "a site from the probe: gen | diff (bootlab.sitegen)"),
+    ):
+        p = command(name, lambda a, fn=handler: fn(a.rest), add_help=False, help=description)
+        p.add_argument("rest", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     args.fn(args)
 
