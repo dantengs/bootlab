@@ -166,9 +166,13 @@ def sdp_size(sdp: Path):
 
 def flag(v) -> str:
     """A run.toml value as a command-line value. Floats never get here: load rejects them."""
-    if isinstance(v, bool):
-        return "True" if v else "False"
     return str(v)
+
+
+def sdpb_args(settings: dict) -> list:
+    """Plain sdpb uses standalone switches. dynamical_sdp takes explicit boolean values."""
+    return [arg for key, value in settings.items() if value is not False
+            for arg in ([f"--{key}"] if value is True else [f"--{key}", flag(value)])]
 
 
 CENTERING_CONFLICT = "set centeringRThreshold in only one section, [solver] or [dynamical]"
@@ -305,11 +309,6 @@ def _summarize_stderr(text: str) -> str:
     return chosen[:240]
 
 
-def _stderr_summary(stderr: Path | None) -> str:
-    """Best diagnostic line from a solver stderr file, stripped and capped at 240 chars."""
-    return _summarize_stderr(_stderr_text(stderr))
-
-
 def read_dive(out_dir: Path, exit_code: int, stdout: Path = None, stderr: Path = None, *,
               saved_dive=None, from_receipt=False, solver=SOLVER_COMMON) -> Dive:
     """The solver's results; for an aborted call also the iterations it made (call_iterations of its stdout)."""
@@ -350,22 +349,21 @@ def _step_files(out: Path, optimal: bool, fallback: dict) -> dict:
 
 def _read_dive(out_dir, exit_code, stdout, stderr, saved, from_receipt, solver=SOLVER_COMMON) -> Dive:
     out_txt = out_dir / "out.txt"
-    if exit_code != 0:
+    present = out_txt.exists()
+    if present and exit_code == 0:
+        o = read_kv(out_txt)
+    else:
         err_text = _stderr_text(stderr)
-        sigterm_ok = False
-        if out_txt.exists() and not _STDERR_FATAL.search(err_text):
+        o = None
+        if present and not _STDERR_FATAL.search(err_text):
             try:
-                sigterm_ok = read_kv(out_txt).get("terminateReason") == "SIGTERM signal received"
+                o = read_kv(out_txt)
             except (OSError, UnicodeDecodeError):
-                sigterm_ok = False
-        if not sigterm_ok:
+                pass
+        if o is None or o.get("terminateReason") != "SIGTERM signal received":
             detail = _summarize_stderr(err_text)
-            suffix = ", no out.txt" if not out_txt.exists() else ""
+            suffix = "" if present else ", no out.txt"
             return Dive("aborted", f"failed: dynamical_sdp exit {exit_code}{suffix}" + (f": {detail}" if detail else ""))
-    if not out_txt.exists():
-        detail = _stderr_summary(stderr)
-        return Dive("aborted", f"failed: dynamical_sdp exit {exit_code}, no out.txt" + (f": {detail}" if detail else ""))
-    o = read_kv(out_txt)
     reason = o["terminateReason"]
     verdict, category = classify(reason)
     # Short parser fixtures and v1 fragments can omit the whole residual section. The

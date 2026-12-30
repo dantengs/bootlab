@@ -12,6 +12,7 @@ from pathlib import Path
 from . import bench, execute, inputs, pmp, point, report, run_identity, search
 from .inputs import DEFAULT_FEASIBILITY_SDPB, FEASIBILITY_SDPB
 from .solver_defaults import solver_defaults
+from .solver_io import sdpb_args as _flags
 from .numbers import decimal_text, dumps, frac
 from .checkpoint_store import CheckpointStore, _rank_sizes, rank_files
 
@@ -39,14 +40,12 @@ def programs(problem, site, directory=None, *, for_stop=False):
 
 
 def _input_hashes(directory):
-    paths = [directory / name for name in ("run.toml", "model.json", "spectrum.toml", "objective.toml")]
-    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    return {name: inputs.file_sha256(directory / name) for name in ("run.toml", *inputs.INPUT_FILES.values())}
 
 
 def _identity(problem, directory, site):
     hashes = _input_hashes(directory)
-    with open(site.sif, "rb") as image:
-        hashes["image"] = hashlib.file_digest(image, "sha256").hexdigest()
+    hashes["image"] = inputs.file_sha256(site.sif)
     hashes.update(generator=pmp.generator_program(site, False), pmp2sdp=site.pmp2sdp, sdpb=site.sdpb)
     hashes["site_environment"] = _environment(site)
     return hashes
@@ -88,17 +87,6 @@ def _read_output(path):
     return point.parse_output(data.decode()), hashlib.sha256(data).hexdigest()
 
 
-def _flags(settings):
-    flags = []
-    for name, value in settings.items():
-        if value is False:
-            continue
-        flags.append(f"--{name}")
-        if value is not True:
-            flags.append(str(value))
-    return flags
-
-
 def sdp_manifest(directory):
     """Bind a checkpoint to every byte of the SDP used to generate it."""
     directory = Path(directory)
@@ -109,8 +97,7 @@ def sdp_manifest(directory):
         if path.is_symlink():
             raise ValueError("symlink in SDP")
         if path.is_file():
-            with path.open("rb") as f:
-                files[path.relative_to(directory).as_posix()] = hashlib.file_digest(f, "sha256").hexdigest()
+            files[path.relative_to(directory).as_posix()] = inputs.file_sha256(path)
         elif not path.is_dir():
             raise ValueError("unexpected SDP entry")
     if not files:
@@ -144,10 +131,7 @@ def checkpoint_fingerprint(directory, receipt, node, procs, bits):
             if timings.is_symlink() or not timings.is_file() or not timings.stat().st_size:
                 return None
             wanted.add("block_timings")
-        hashes = {}
-        for name in sorted(wanted | {"checkpoint.json"}):
-            with (directory / name).open("rb") as f:
-                hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
+        hashes = {name: inputs.file_sha256(directory / name) for name in sorted(wanted | {"checkpoint.json"})}
         return {"generation": generation, "sha256": hashes}
     except (OSError, ValueError, TypeError, KeyError):
         return None
@@ -182,7 +166,7 @@ class Run:
         ident = _identity(self.p, self.dir, self.template)
         # The CLI loads the card before waiting for resources and claiming scratch.
         run_identity.verify_model(self.p, self.dir / "model.json")
-        for key, name in (("model", "model.json"), ("spectrum", "spectrum.toml"), ("objective", "objective.toml")):
+        for key, name in inputs.INPUT_FILES.items():
             if (self.dir / self.p.run["inputs"][key]).resolve() != (self.dir / name).absolute():
                 raise ValueError("feasibility run must use its local input snapshots")
         if self.p != inputs.load(self.dir / "run.toml") or not _input_hashes(self.dir).items() <= ident.items():
@@ -371,8 +355,7 @@ class Run:
             procs, _ = bench.solver_procs(bench.load_bench(self.site.bench_dir, self.node.node_type),
                                            self.node.cores, size, blocks, self.site.sdpb, precision=bits)
             row.update(size={"n": size, "blocks": blocks}, procs=procs)
-            size_info = {"n": size, "blocks": blocks}
-            source = self.resume_source(item, previous, procs, size_info)
+            source = self.resume_source(item, previous, procs, row["size"])
             chosen_sdp = source[3] if source else sdps["p"]
             manifest = source[4] if source else sdp_manifest(chosen_sdp)
             sdp_attempt = source[5] if source else n
@@ -466,9 +449,7 @@ class Run:
         result = {"status": status, "reason": reason, "inputs": ident,
                   **{key: [i for i, row in known.items() if row["verdict"] == key]
                      for key in ("allowed", "excluded", "undecided", "skipped")}}
-        tmp = self.dir / "result.json.new"
-        tmp.write_text(json.dumps(result, indent=2) + "\n")
-        tmp.replace(self.dir / "result.json")
+        report.publish_result(self.dir, result, indent=2)
         return result
 
 

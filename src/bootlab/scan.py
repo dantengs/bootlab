@@ -7,7 +7,6 @@ pmp2sdp builds its SDP; one sdpb call with the bound's own solver parameters (th
 sdpb.args.json, upstream's), run.toml [solver] on top. solves.jsonl records each attempt. A failure ends the
 scan; `bootlab resume` goes on from the first point without a completed result.
 """
-import hashlib
 import json
 import re
 import shlex
@@ -20,16 +19,18 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import bench, builtin, execute, inputs, pmp, point, report
+from .inputs import digest
 from .numbers import frac
 from .solver_defaults import SOLVER_COMMON
-from .solver_io import check_residuals, objective_gap_consistent
+from .solver_io import (DUAL_FEASIBLE, PRIMAL_DUAL_OPTIMAL, PRIMAL_FEASIBLE,
+                        check_residuals, objective_gap_consistent, sdpb_args)
 
 
-OPTIMUM = "found primal-dual optimal solution"
-FEASIBLE = ("found primal feasible solution", "found dual feasible solution")
+OPTIMUM = PRIMAL_DUAL_OPTIMAL
+FEASIBLE = (PRIMAL_FEASIBLE, DUAL_FEASIBLE)
 OBJECTIVES = {"primal": "primalObjective", "dual": "dualObjective", "gap": "dualityGap"}
 ERRORS = {"primal_error": "primalError", "dual_error": "dualError"}
-INPUT_FILES = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
+INPUT_FILES = inputs.INPUT_FILES.copy()
 
 
 def read_records(run_dir: Path, repair_tail: bool = False) -> tuple:
@@ -128,10 +129,6 @@ def verified(line, problem, logs: Path | None) -> bool:
         return False
 
 
-def digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
-
-
 def solve_inputs(problem) -> list:
     return [problem.model, problem.spectrum, problem.objective, problem.numerics, problem.coords,
             problem.run.get("solver", {})]
@@ -144,7 +141,7 @@ def same_solve(line, key, bits) -> bool:
 def completed_points(lines: list, problem, key, legacy: dict, run_dir=None) -> dict:
     """Point number -> its last completed record's index in the journal."""
     points = problem.run["scan"]["points"]
-    bits, kind = problem.solver_precision(), problem.objective["kind"]
+    bits = problem.solver_precision()
     inherited = set(legacy["rows"]) if legacy.get("checked_under") == key else set()
     done = {}
     for n, line in enumerate(lines):
@@ -176,12 +173,16 @@ def logged_settings(run_dir, run):
     return cards, points
 
 
+def _previous_result(run_dir):
+    try:
+        return json.loads((run_dir / "result.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
 def legacy_rows(run_dir, problem, lines, old_key, versions=None) -> list:
     """Which unkeyed rows the old run's surviving evidence permits us to keep on first resume."""
-    try:
-        result = json.loads((run_dir / "result.json").read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        result = {}
+    result = _previous_result(run_dir)
     saved = result.get("inputs", {})
     programs = result.get("versions", {})
     same_run = True
@@ -193,7 +194,7 @@ def legacy_rows(run_dir, problem, lines, old_key, versions=None) -> list:
     for field, name in INPUT_FILES.items():
         source = run_dir / problem.run["inputs"][field]
         copy = run_dir / name
-        if name in saved and hashlib.sha256(source.read_bytes()).hexdigest() != saved[name]:
+        if name in saved and inputs.file_sha256(source) != saved[name]:
             same_run = False
         if source != copy and copy.exists() and source.read_bytes() != copy.read_bytes():
             same_run = False
@@ -296,19 +297,12 @@ def solver_args(args_file: Path, overrides: dict, max_runtime: int, bits: int = 
     """sdpb's options: the generator's (flags with their values, switches alone), maxRuntime from the job's
     time left, then run.toml [solver]: a value replaces the flag's, true adds a switch, false removes it.
     When given, bits is the precision of pmp2sdp and this call."""
-    flags = {k: None if v is True else v for k, v in builtin.solver_options(args_file).items()}
-    flags["maxRuntime"] = str(max_runtime)
-    for k, v in overrides.items():
-        if v is False:
-            flags.pop(k, None)
-        else:
-            flags[k] = None if v is True else str(v)
+    flags = {**builtin.solver_options(args_file), "maxRuntime": str(max_runtime), **overrides}
     if bits is not None:
+        if flags.get("precision") is False:
+            del flags["precision"]  # a removed option is reinserted at the end
         flags["precision"] = str(bits)
-    out = []
-    for k, v in flags.items():
-        out += [f"--{k}"] + ([v] if v is not None else [])
-    return out
+    return sdpb_args(flags)
 
 
 @contextmanager
@@ -344,7 +338,7 @@ def _direct_generator(gen, host):
         return binary.read(2) != b"#!"
 
 
-class Scan:
+class Scan(report.DriverLog):
     def __init__(self, problem, site, node, run_dir: Path, scratch: Path = None):
         """scratch: the run's directory as execute.choose_scratch chose it; left out, under the site's one
         scratch path."""
@@ -376,16 +370,6 @@ class Scan:
         self.kind = problem.objective["kind"]
         self.started = time.strftime("%F %T")
         self.t0 = time.monotonic()
-
-    def log(self, msg: str):
-        """To the job's output and driver.log (report: the levels)."""
-        report.emit(self.dir, msg)
-
-    def detail(self, msg: str):
-        report.emit(self.dir, f"    {msg}", echo=False)
-
-    def warn(self, msg: str):
-        self.log(f"!! {msg}")
 
     def record(self, line: dict):
         with open(self.dir / "solves.jsonl", "a") as f:
@@ -451,10 +435,7 @@ class Scan:
         current = {"programs": self.key["programs"], "legacy": legacy}
         result = self.dir / "result.json"
         if current != self.setup:
-            path = self.dir / "scan-setup.json"
-            tmp = path.with_suffix(".new")
-            tmp.write_text(json.dumps(current) + "\n")
-            tmp.replace(path)
+            report.save_json(self.dir / "scan-setup.json", current)
             if legacy and "legacy" not in self.setup and result.exists():
                 result.replace(self.dir / "result.legacy.json")
             self.setup = current
@@ -530,9 +511,7 @@ class Scan:
                                     logs / "sdpb")
             line["exit_code"] = code
         with suppress(OSError):
-            pending = saved.with_suffix(".new")
-            pending.write_text(json.dumps(line) + "\n")
-            pending.replace(saved)
+            report.save_json(saved, line)
         try:
             result, _ = read_output(logs / "out.txt")
             line.update(result)
@@ -544,13 +523,11 @@ class Scan:
         lines, _ = read_records(self.dir)
         result = {"status": status, "reason": reason, "points": self.done(lines), "attempts": len(lines),
                   "solve_key": self.key, "inputs": {
-                      name: hashlib.sha256((self.dir / self.p.run["inputs"][field]).read_bytes()).hexdigest()
+                      name: inputs.file_sha256(self.dir / self.p.run["inputs"][field])
                       for field, name in INPUT_FILES.items()},
                   "versions": self.finish_versions(),
                   "start": self.started, "end": time.strftime("%F %T")}
-        tmp = self.dir / "result.json.new"
-        tmp.write_text(json.dumps(result, indent=1) + "\n")
-        tmp.replace(self.dir / "result.json")
+        report.publish_result(self.dir, result)
         self.log("\n".join([f"== end: {report.scan_ending(status, reason)} ==",
                             report.item("points", f"{result['points']}/{len(self.points)} complete "
                                                   f"({len(lines)} recorded attempts)"),
@@ -581,10 +558,7 @@ def write_summary(run_dir: Path, run: dict) -> str:
     legacy = legacy_check(run_dir, problem, lines, key, setup)
     points = run["scan"]["points"]
     done = completed_points(lines, problem, key, legacy, run_dir)
-    try:
-        result = json.loads((run_dir / "result.json").read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        result = {}
+    result = _previous_result(run_dir)
     ending = "not finished"
     if len(done) == len(points):
         ending = f"done: {len(points)} points"

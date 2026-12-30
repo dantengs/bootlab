@@ -7,18 +7,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from .dual_mu_deploy import sdpx_switches
+from .inputs import INPUT_FILES, digest as _digest, file_sha256
 from .numbers import decimal_text, frac
 from .report import CLOCK
 from .skydive_journal import KERNEL_KEYS, record_digest, save_json, solve_inputs
 from .skydive_state import kernel_identity
-
-
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def _digest(value):
-    return _sha(json.dumps(value, sort_keys=True, default=str).encode())
 
 
 def _numerics(values):
@@ -48,7 +41,7 @@ def _logged_card(run_dir):
         lines.append(line[CLOCK:])
     card = "\n".join(lines)
     for candidate in (card, card.removesuffix("\n")):
-        if _sha(candidate.encode()).startswith(m[1]):
+        if hashlib.sha256(candidate.encode()).hexdigest().startswith(m[1]):
             return tomllib.loads(candidate)
     return None
 
@@ -62,23 +55,23 @@ def _verified_legacy(problem, run_dir, history):
     saved = old.get("inputs")
     card = _logged_card(run_dir)
     fixed = problem.fixed_coords
+    numerics = _numerics(problem.numerics)
     if card:
         coords = card.get("coords", {})
         original = {k: decimal_text(frac(v)) for k, v in coords.get("fixed", {}).items()}
         if original != fixed or coords.get("names") != problem.coords:
             raise SystemExit(f"{run_dir}: changed coordinates or fixed values since the original run")
-        if _numerics(card.get("numerics", {})) != _numerics(problem.numerics):
+        if _numerics(card.get("numerics", {})) != numerics:
             raise SystemExit(f"{run_dir}: changed numerical problem since the original run")
-    numerics = _numerics(problem.numerics)
     versions = [problem.numerics, numerics]
     if card:
         versions.append(card.get("numerics", {}))
     for bits in {row.get("precision") for row in history if type(row.get("precision")) is int}:
         versions.extend({**numerics, "solver_precision": v} for v in (bits, str(bits)))
     if saved:
-        for key in ("model", "spectrum", "objective"):
+        for key in INPUT_FILES:
             path = problem.run_toml.parent / problem.run["inputs"][key]
-            if saved.get(path.name) != _sha(path.read_bytes()):
+            if saved.get(path.name) != file_sha256(path):
                 raise SystemExit(f"{run_dir}: changed {key} since the original solve")
         hashes = {_digest(n) for n in versions}
         if saved.get("numerics") not in hashes or old.get("coords", problem.coords) != problem.coords:

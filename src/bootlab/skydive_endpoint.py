@@ -240,8 +240,7 @@ def keep_endpoint(run, center_nsv: Path, out_dir: Path, bits: int):
     manifest.write_text("".join(f"{p}\0" for p in kept))
     (manifest.parent / "precision").write_text(f"{bits}\n")
     if getattr(run, "bound_solver", None):
-        args = [arg for key, value in run.bound_solver.items() if value is not False
-                for arg in ([f"--{key}"] if value is True else [f"--{key}", execute.flag(value)])]
+        args = solver_io.sdpb_args(run.bound_solver)
         (new / "pmp" / "sdpb.args.json").write_text(json.dumps(args) + "\n")
     if not sampled:
         pmp.write_labels(new / "pmp")
@@ -294,8 +293,7 @@ def continue_endpoint(problem, site, node, run_dir: Path, work: Path, gap: str, 
     sdps, _ = execute.build_sdps(site, node, {"c": manifest}, work / "sdp", bits, work / "logs", 1,
                                  bench.pmp2sdp_procs(node.cores, 1), program=converter)
     log(f"efm: pmp2sdp of the end point in {time.time() - t:.0f} s ({bits} bits)")
-    args = [a for k, v in flags.items() if v is not False
-            for a in ([f"--{k}"] if v is True else [f"--{k}", execute.flag(v)])]
+    args = solver_io.sdpb_args(flags)
     t = time.time()
     code = execute.run_sdpb(site, node, getattr(site, "sdpb", None) or "sdpb_3.0sky", procs, sdps["c"], work / "out",
                             ck, args, work / "logs" / "sdpb")

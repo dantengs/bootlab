@@ -6,7 +6,6 @@ the spectrum is a bootlab-spectrum/1 file as for bt-model/2 models, the objectiv
 with the card's objective kinds. Spectrum and objective values may refer to point parameters, worked out
 exactly at each point. Everything is checked here, once.
 """
-import hashlib
 import json
 import os
 import re
@@ -15,7 +14,8 @@ import time
 from pathlib import Path
 
 from . import execute, inputs, pmp, skydive
-from .numbers import Expr, Num, decimal_text, dumps, frac
+from .inputs import file_sha256
+from .numbers import Expr, Num, decimal_text, frac
 from .solver_modes import DualMu, option_errors
 
 CARD = "bootlab-builtin/1"
@@ -187,14 +187,8 @@ def write_request(problem, points: dict, out: Path, blocks: Path, cores: int, bi
                     "spectrum": spectrum_at(problem, p),
                     "objective": objective_at(problem, p)}
                    for name, p in points.items()],
-        "out": str(out),
-        "blocks": str(blocks),
-        "cores": cores,
     }
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / "request.json"
-    path.write_text(dumps(req) + "\n")
-    return path
+    return pmp.save_request(req, out, blocks, cores)
 
 
 def generator_env(gen: dict, mem_mb: int, local_dir: Path) -> dict:
@@ -234,12 +228,6 @@ _VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)
 _SCRIPT_ASSIGN = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 _SHELL_TOKEN = re.compile(r'"([^"]*)"|\'([^\']*)\'|([^\s"\']+)')
 _EXEC_LINE = re.compile(r"^exec\s+(.+)$")
-
-
-def file_sha256(path) -> str:
-    """Return the hex SHA-256 digest of a file."""
-    with open(path, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def _strip_outer_quotes(text: str) -> tuple[str, str | None]:

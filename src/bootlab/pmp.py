@@ -55,8 +55,12 @@ def request_data(problem: Problem, model_file: Path, points: dict, bits=None) ->
 
 def write_request(problem: Problem, model_file: Path, points: dict, out: Path, blocks: Path, cores: int,
                   bits=None) -> Path:
-    req = request_data(problem, model_file, points, bits)
-    req.update(out=str(out), blocks=str(blocks), cores=cores)
+    return save_request(request_data(problem, model_file, points, bits), out, blocks, cores)
+
+
+def save_request(req: dict, out: Path, blocks: Path, cores: int) -> Path:
+    """Both generators use the same paths and exact-number JSON encoding."""
+    req = dict(req, out=str(out), blocks=str(blocks), cores=cores)
     out.mkdir(parents=True, exist_ok=True)
     path = out / "request.json"
     path.write_text(dumps(req) + "\n")

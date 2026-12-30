@@ -217,62 +217,12 @@ def build_sdps(site: Site, node: Node, pmps: dict, sdp_root: Path, precision: in
         raise StepFailed("pmp2sdp: no positive instance count and memory share")
     if node.launcher == "local":
         return build_sdps_local(site, node, pmps, sdp_root, precision, log_dir, instances, procs, program)
-    mem = (node.mem_mb - site.driver_reserve_mb) // instances
     try:
         job = job_cgroup()
         job = job if job.is_dir() else None
     except (OSError, IndexError, StopIteration, ValueError):
         job = None
-    names = list(pmps)
-    sdps, failed, waves = {}, [], []
-    for i in range(0, len(names), instances):
-        batch = names[i:i + instances]
-        before, base = (srun_steps(job) if job else set()), node_used_mb()
-        running = {}
-        commands, owned = set(), set()
-        for name in batch:
-            sdps[name] = sdp_root / name
-            argv = [program or site.pmp2sdp, "--precision", precision, "--input", pmps[name], "--output", sdps[name]]
-            commands.add((os.path.basename(argv[0]), *map(str, argv[1:])))
-            running[name] = start(srun_argv(site, argv, procs, 1, mem, mpi=True, hosts=node.solo()),
-                                  log_dir / f"pmp2sdp-{name}")
-        wave = {"names": batch, "held_mb": 0.0, "cgroup_peak_mb": 0.0, "node_mb": 0.0}
-        over = None
-        while over is None and (active := active_step(running)) is not None:
-            for d in (srun_steps(job) - before if job else ()):
-                if d not in owned:
-                    if not conversion_step(d, commands):
-                        continue
-                    owned.add(d)
-                try:
-                    held, peak, limit = step_memory(d)
-                except (OSError, KeyError, ValueError):      # the step ending as it is read
-                    continue
-                wave["held_mb"] = max(wave["held_mb"], held)
-                wave["cgroup_peak_mb"] = max(wave["cgroup_peak_mb"], peak)
-                if limit and held > MEMORY_WATCH * limit:
-                    over = f"{d.name} held {held:.0f} MB of its {limit:.0f} MB"
-            wave["node_mb"] = max(wave["node_mb"], node_used_mb() - base)
-            if over is None:
-                wait_up_to(active, SAMPLE_SECONDS)
-        if over:
-            for d in owned & srun_steps(job):
-                subprocess.run(["scancel", f"{os.environ['SLURM_JOB_ID']}.{d.name[5:]}"])
-            if len(owned) < len(batch):
-                # Launchers without ranks yet are ours only by process handle.
-                for child in running.values():
-                    if child.poll() is None:
-                        child.terminate()
-            wait_all(running)
-            raise StepFailed(f"pmp2sdp {', '.join(batch)}: {over}; the wave was cancelled (an instance needs "
-                             f"more memory than its share)")
-        failed += [f"{n} exit {c}" for n, c in wait_all(running).items() if c != 0]
-        if job is None or wave["held_mb"] == 0:      # no cgroup read: the node's measure stands for the step's
-            wave.update({"held_mb": wave["node_mb"], "watchdog": False})
-        waves.append({**wave, **{k: round(wave[k]) for k in ("held_mb", "cgroup_peak_mb", "node_mb")}})
-    if failed:
-        raise StepFailed("pmp2sdp " + ", ".join(failed))
-    return sdps, waves
+    return _conversion_waves(site, node, pmps, sdp_root, precision, log_dir, instances, procs, program, job=job)
 
 
 def build_sdps_local(site: Site, node: Node, pmps: dict, sdp_root: Path, precision: int, log_dir: Path,
@@ -281,60 +231,106 @@ def build_sdps_local(site: Site, node: Node, pmps: dict, sdp_root: Path, precisi
     watchdog reads each instance's process tree (tree_memory_mb) or, with memory_guard = systemd, its scope's
     cgroup; over MEMORY_WATCH of its share the wave's trees are ended and the step fails. The waves as
     build_sdps's, with "measure" (pss, rss_anon, cgroup) and "watchdog" true."""
+    return _conversion_waves(site, node, pmps, sdp_root, precision, log_dir, instances, procs, program, local=True)
+
+
+def _slurm_memory(job, before, commands, owned):
+    for d in (srun_steps(job) - before if job else ()):
+        if d not in owned:
+            if not conversion_step(d, commands):
+                continue
+            owned.add(d)
+        try:
+            held, peak, limit = step_memory(d)
+        except (OSError, KeyError, ValueError):      # the step ending as it is read
+            continue
+        yield d.name, held, peak, limit
+
+
+def _local_memory(running, units, scopes, wave, mem):
+    for name, p in running.items():
+        if p.poll() is not None:
+            continue
+        if units:
+            d = scopes.get(name) or scope_cgroup(units[name])
+            if d is None:  # systemd has not registered this scope yet
+                continue
+            try:
+                held, peak, _ = scope_memory(d)
+            except (OSError, KeyError, ValueError, TypeError):
+                scopes.pop(name, None)
+                continue
+            scopes[name] = d
+        else:
+            held, measure = tree_memory_mb(p.pid)
+            peak = held
+            if measure != "pss":
+                wave["measure"] = measure
+        yield name, held, peak, mem
+
+
+def _conversion_waves(site, node, pmps, sdp_root, precision, log_dir, instances, procs, program, *,
+                      local=False, job=None):
     mem = (node.mem_mb - site.driver_reserve_mb) // instances
-    scoped = site.memory_guard == "systemd"
+    scoped = local and site.memory_guard == "systemd"
     names = list(pmps)
     sdps, failed, waves = {}, [], []
     for i in range(0, len(names), instances):
         batch = names[i:i + instances]
-        base = node_used_mb()
+        before, base = (srun_steps(job) if job else set()), node_used_mb()
         running, units, scopes = {}, {}, {}
+        commands, owned = set(), set()
         for j, name in enumerate(batch):
             sdps[name] = sdp_root / name
             argv = [program or site.pmp2sdp, "--precision", precision, "--input", pmps[name], "--output", sdps[name]]
-            wrap = None
+            if local:
+                placement = {"cores": node.cpus[j * procs:(j + 1) * procs], "wrap": None}
+            else:
+                placement = {"hosts": node.solo()}
+                commands.add((os.path.basename(argv[0]), *map(str, argv[1:])))
             if scoped:
                 units[name] = f"bootlab-pmp2sdp-{os.getpid()}-{i + j}.scope"
-                wrap = ["systemd-run", "--user", "--scope", "--quiet", "--unit", units[name],
-                        "-p", f"MemoryMax={mem}M", "-p", f"MemoryHigh={mem}M"]
-            running[name] = launch(site, node, argv, procs, 1, mem, True, log_dir / f"pmp2sdp-{name}",
-                                   cores=node.cpus[j * procs:(j + 1) * procs], wrap=wrap)
-        wave = {"names": batch, "held_mb": 0.0, "cgroup_peak_mb": 0.0, "node_mb": 0.0, "watchdog": True,
-                "measure": "cgroup" if scoped else "pss"}
+                placement["wrap"] = ["systemd-run", "--user", "--scope", "--quiet", "--unit", units[name],
+                                     "-p", f"MemoryMax={mem}M", "-p", f"MemoryHigh={mem}M"]
+            running[name] = launch(site, node, argv, procs, 1, mem, True, log_dir / f"pmp2sdp-{name}", **placement)
+        wave = {"names": batch, "held_mb": 0.0, "cgroup_peak_mb": 0.0, "node_mb": 0.0}
+        if local:
+            wave.update(watchdog=True, measure="cgroup" if scoped else "pss")
         over = None
         while over is None and (active := active_step(running)) is not None:
-            for name, p in running.items():
-                if p.poll() is not None:
-                    continue
-                if scoped:
-                    d = scopes.get(name) or scope_cgroup(units[name])
-                    if d is None:  # systemd has not registered this scope yet
-                        continue
-                    try:
-                        held, peak, _ = scope_memory(d)
-                    except (OSError, KeyError, ValueError, TypeError):
-                        scopes.pop(name, None)
-                        continue
-                    scopes[name] = d
-                else:
-                    held, measure = tree_memory_mb(p.pid)
-                    peak = held
-                    if measure != "pss":
-                        wave["measure"] = measure
+            samples = (_local_memory(running, units, scopes, wave, mem) if local
+                       else _slurm_memory(job, before, commands, owned))
+            for name, held, peak, limit in samples:
                 wave["held_mb"] = max(wave["held_mb"], held)
                 wave["cgroup_peak_mb"] = max(wave["cgroup_peak_mb"], peak)
-                if held > MEMORY_WATCH * mem:
-                    over = f"{name} held {held:.0f} MB of its {mem} MB ({wave['measure']})"
+                if (local or limit) and held > MEMORY_WATCH * limit:
+                    share = f"{mem} MB ({wave['measure']})" if local else f"{limit:.0f} MB"
+                    over = f"{name} held {held:.0f} MB of its {share}"
             wave["node_mb"] = max(wave["node_mb"], node_used_mb() - base)
             if over is None:
                 wait_up_to(active, SAMPLE_SECONDS)
         if over:
-            end_trees([p.pid for p in running.values()])
+            if local:
+                end_trees([p.pid for p in running.values()])
+            else:
+                for d in owned & srun_steps(job):
+                    subprocess.run(["scancel", f"{os.environ['SLURM_JOB_ID']}.{d.name[5:]}"])
+                if len(owned) < len(batch):
+                    # Launchers without ranks yet are ours only by process handle.
+                    for child in running.values():
+                        if child.poll() is None:
+                            child.terminate()
             wait_all(running)
-            raise StepFailed(f"pmp2sdp {', '.join(batch)}: {over}; the wave was ended (an instance needs "
+            action = "ended" if local else "cancelled"
+            raise StepFailed(f"pmp2sdp {', '.join(batch)}: {over}; the wave was {action} (an instance needs "
                              f"more memory than its share)")
         failed += [f"{n} exit {c}" for n, c in wait_all(running).items() if c != 0]
-        waves.append({**wave, **{k: round(wave[k]) for k in ("held_mb", "cgroup_peak_mb", "node_mb")}})
+        if not local and (job is None or wave["held_mb"] == 0):
+            # Without a readable step cgroup, report node growth only.
+            wave.update(held_mb=wave["node_mb"], watchdog=False)
+        for key in ("held_mb", "cgroup_peak_mb", "node_mb"):
+            wave[key] = round(wave[key])
+        waves.append(wave)
     if failed:
         raise StepFailed("pmp2sdp " + ", ".join(failed))
     return sdps, waves

@@ -6,6 +6,7 @@ from pathlib import Path
 from . import adaptive_mu, dual_mu_deploy, inputs, report, solver_io, trajectory
 from .checkpoint_store import CheckpointStore
 from .numbers import frac
+from .report import save_json
 from .skydive_state import (
     call_state, first_boundary_record, kernel_identity, optimal_ending, source_state, start_state,
 )
@@ -111,12 +112,6 @@ def record_digest(line: dict) -> str:
     return hashlib.sha256(json.dumps(line, sort_keys=True).encode()).hexdigest()
 
 
-def save_json(path: Path, data: dict):
-    tmp = path.with_suffix(".new")
-    tmp.write_text(json.dumps(data) + "\n")
-    tmp.replace(path)
-
-
 def optimal_assets(center: Path, out: Path):
     """Fingerprint the small file inventory, not the contents of the PMP or solution matrices."""
     try:
@@ -152,7 +147,7 @@ def solve_inputs(problem, *, legacy=False) -> str:
         inputs_here.append(pin)
     if getattr(problem, "fixed_coords", None):
         inputs_here.append({"fixed_coords": problem.fixed_coords})
-    return hashlib.sha256(json.dumps(inputs_here, sort_keys=True, default=str).encode()).hexdigest()
+    return inputs.digest(inputs_here)
 
 
 def solve_identity(problem, ck: Path, history: list, n: int, x: dict, state: dict, source) -> dict:
@@ -537,9 +532,8 @@ def resume_state(problem, run_dir: Path, hot: bool, *, lines=None) -> dict:
 
 
 def inputs_sha(run_dir, numerics) -> dict:
-    out = {name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
-           for name in ("model.json", "spectrum.toml", "objective.toml")}
-    out["numerics"] = hashlib.sha256(json.dumps(numerics, sort_keys=True).encode()).hexdigest()
+    out = {name: inputs.file_sha256(run_dir / name) for name in inputs.INPUT_FILES.values()}
+    out["numerics"] = record_digest(numerics)
     return out
 
 
@@ -557,7 +551,5 @@ def write_result(run_dir, result, *, dive, n_bound, endpoint_efm, scratch, repla
         result.update(status="replayed", replay=replay, versions={"backend": "replay"})
     records = read_records(run_dir)
     result["position"] = report.end_position(records, result["x"])
-    pending = run_dir / "result.json.new"
-    pending.write_text(json.dumps(result, indent=1) + "\n")
-    pending.replace(run_dir / "result.json")
+    report.publish_result(run_dir, result)
     return result, records

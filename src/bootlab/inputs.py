@@ -4,6 +4,7 @@ objective (TOML), and run.toml.
 Everything is checked once, here. A spectrum value may refer to point parameters; resolve_spectrum works
 it out exactly at a point and gives bt's spectrum section (docs/en/interfaces.md section 3).
 """
+import hashlib
 import json
 import re
 import tomllib
@@ -14,6 +15,8 @@ from pathlib import Path
 from .numbers import Expr, Num, decimal_text, frac
 from .solver_defaults import solver_defaults
 from .solver_modes import DualMu, option_errors, staged_dual
+
+INPUT_FILES = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
 
 # simpleboot's HYC block setting (bt Projects.BT.Model.hycPreset): Lambda -> (kept pole order, spins).
 HYC = {
@@ -34,6 +37,16 @@ HYC = {
     35: (30, list(range(0, 45)) + [47, 48, 51, 52, 55, 56, 59, 60, 63, 64, 67, 68]),
     43: (40, list(range(0, 65)) + [67, 68, 71, 72, 75, 76, 79, 80, 83, 84, 87, 88]),
 }
+
+
+def file_sha256(path) -> str:
+    """Return the hex SHA-256 digest of a file."""
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def unitarity(spin: int) -> Fraction:

@@ -1,17 +1,4 @@
-"""bootlab run <run.toml> | resume <run dir> | submit [--resume] [--dry] [--systemd] <run.toml | run dir> | summary
-<run dir> | stop <run dir> | bench <run.toml> [--node <host>] | regress [--node <host>] [--dry] [--wait] |
-efm [submit | run] <run dir> [--node <host>] | probe ... | site ....
-
-A run is a Skydive, or a scan (one solve per point, one node) when run.toml has [scan] (built-in models,
-docs/en/interfaces.md section 19).
-
-Without Slurm (launcher local, execute.site_launcher) submit starts the driver in the background on this machine
-and stop ends it (README: a workstation without Slurm).
-
-run and resume work inside a Slurm allocation (sites/<site>/run.sbatch) of one node, or of several of one type
-for the solver (run.toml [resources]); submit, on the login node, chooses the nodes and calls sbatch; summary
-works anywhere.
-"""
+"""BootLab command dispatch for local drivers and Slurm jobs. See bootlab --help."""
 import argparse
 import hashlib
 import json
@@ -72,7 +59,7 @@ def _snapshot_run_toml(problem, paths: dict) -> bytes:
 def _new_run_dir(problem, site, *, locks=None) -> Path:
     name = problem.run["name"]
     d = Path(site.runs) / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
-    paths = {"model": "model.json", "spectrum": "spectrum.toml", "objective": "objective.toml"}
+    paths = inputs.INPUT_FILES
     snapshot = _snapshot_run_toml(problem, paths)
     d.mkdir(parents=True)
     if locks is not None:
@@ -90,8 +77,7 @@ def _new_run_dir(problem, site, *, locks=None) -> Path:
 def note_image(r):
     """The image's sha256, once at the start of a run or resume: it fixes every program the run uses, the
     generator among them (result.json versions; the image's /opt/bootlab/MANIFEST lists them)."""
-    with open(r.site.sif, "rb") as f:
-        r.sif_sha256 = hashlib.file_digest(f, "sha256").hexdigest()
+    r.sif_sha256 = inputs.file_sha256(r.site.sif)
     r.log(report.item("image", f"{Path(r.site.sif).name} (sha256 {r.sif_sha256[:12]})"))
     if isinstance(r, builtin.Skydive) or getattr(r.p, "sampled_o2", False):
         r.detail(f"image {r.site.sif} sha256 {r.sif_sha256}; generator {r.gen['program']} "
@@ -122,13 +108,18 @@ def log_run_toml(r, run_dir: Path):
     r.detail(f"run.toml sha256 {sha}:\n{text}")
 
 
-def here(problem, site) -> execute.Node:
-    """This job's nodes, checked against run.toml [resources] and the site before anything runs; the site's
-    environment applied to the driver's first, so every step inherits it."""
+def _driver_node(site):
     execute.apply_env(site)
     launcher, why = execute.site_launcher(site)
     node = execute.Node.here(site.node_types, launcher, site.mem_gb)
     node.launcher_why = why
+    return node
+
+
+def here(problem, site) -> execute.Node:
+    """This job's nodes, checked against run.toml [resources] and the site before anything runs; the site's
+    environment applied to the driver's first, so every step inherits it."""
+    node = _driver_node(site)
     mn = layout.multinode_of({"multinode": site.multinode}) if site.multinode else None
     layout.check_allocation(node.all_hosts, problem.run.get("resources", {}), site.node_types, mn)
     return node
@@ -144,22 +135,27 @@ def multinode_note(problem, site) -> list:
     return [layout.permitted(res, mn)[1] or f"allow_multinode = {str(res['allow_multinode']).lower()}"]
 
 
+def _bound_scratch(site, node, run_dir):
+    scratch, shared, notes = execute.choose_scratch(site, node, run_dir)
+    node.shared = shared and node.multi
+    execute.prepare_scratch(site, node, run_dir, scratch)
+    site = execute.with_binds(site, [scratch, run_dir])
+    return site, scratch, shared, notes
+
+
 def make_run(problem, site, node, run_dir: Path, kind: str = "run"):
     """The Run with its scratch chosen (execute.choose_scratch) and those directories bound into the container;
     first the run directory's file system checked for hard links (execute.check_hard_links). Its start block
     begins (kind: run or resume)."""
     execute.check_hard_links(run_dir)
-    scratch, shared, notes = execute.choose_scratch(site, node, run_dir)
-    node.shared = shared and node.multi
-    execute.prepare_scratch(site, node, run_dir, scratch)
-    site = execute.with_binds(site, [scratch, run_dir])     # run_dir: the solver's checkpoint/
+    site, scratch, shared, notes = _bound_scratch(site, node, run_dir)
     runner = builtin.Skydive if problem.builtin else skydive.Run
     if getattr(problem, "sampled_o2", False):
         from .sdpx_skydive import Skydive
         runner = Skydive
     r = runner(problem, site, node, run_dir, scratch)
     r.scratch_info = {"dir": str(scratch), "shared": shared, "transfer":
-                      "none" if node.shared else (site.transfer if node.multi else "none")}
+                      site.transfer if node.multi and not node.shared else "none"}
     r.log(report.header(kind, run_dir.name))
     r.log(report.item("node", where(node)))
     r.log(report.item("scratch", str(scratch)))
@@ -228,7 +224,7 @@ def _start_run(problem, site, node, run_dir):
     if given:   # the block costs of an earlier run: no timing run, that run's block mapping
         r.ck.mkdir(parents=True, exist_ok=True)
         shutil.copy(given, r.ck / "block_timings")
-        r.detail(f"block_timings from {given} (sha256 {hashlib.sha256(Path(given).read_bytes()).hexdigest()}): "
+        r.detail(f"block_timings from {given} (sha256 {inputs.file_sha256(given)}): "
                  f"the solver's first call makes no timing run")
     note_image(r)
     log_run_toml(r, run_dir)
@@ -586,20 +582,35 @@ def sbatch_command(site, plan, what: str, target: Path, time_limit: str = None) 
     if not site.python:
         raise SystemExit(f"site {site.name}: no python (the driver needs Python >= 3.11): the site's python, python "
                          f"in bootlab.toml, or <install root>/python (execute.site_paths)")
-    s = site.slurm
-    cmd = ["sbatch", "--job-name=bootlab", "--exclusive", "--hint=nomultithread", "--mem=0",
-           f"--time={time_limit or s.get('time', '48:00:00')}", f"--output={Path(site.runs) / 'slurm-%j.out'}"]
+    limit = time_limit or site.slurm.get("time", "48:00:00")
+    return _sbatch(site, "bootlab", limit, f"{what} {shlex.quote(str(target))}", plan=plan)
+
+
+def _sbatch(site, name, limit, command, *, plan=None, node=None):
+    """Keep site overrides in their original order for planned jobs and single-node EFM."""
+    s = site.slurm or {}
+    cmd = ["sbatch", f"--job-name={name}", "--exclusive", "--hint=nomultithread", "--mem=0"]
+    if plan is None:
+        cmd.append("--nodes=1")
+    cmd += [f"--time={limit}", f"--output={Path(site.runs) / 'slurm-%j.out'}"]
     cmd += [f"--{k}={s[k]}" for k in ("partition", "account", "qos") if s.get(k)] + list(s.get("extra", []))
-    cmd += layout.sbatch_args(plan) or ["--nodes=1"]
+    if plan is not None:
+        cmd += layout.sbatch_args(plan) or ["--nodes=1"]
+    elif node:
+        cmd.append(f"--nodelist={node}")
     setup = f". {shlex.quote(str(site.site_dir / site.setup))}; " if site.setup else ""
     wrap = (f"set -eu; {setup}export PYTHONPATH={shlex.quote(str(execute.REPO / 'src'))}; "
-            f"exec {shlex.quote(site.python)} -m bootlab.cli {what} {shlex.quote(str(target))}")
+            f"exec {shlex.quote(site.python)} -m bootlab.cli {command}")
     return cmd + ["--wrap", wrap]
 
 
+def _require_bench(problem):
+    if problem.builtin or "feasibility" in problem.run or getattr(problem, "sampled_o2", False):
+        raise SystemExit("bench requires a scalar Skydive problem")
+
+
 def cmd_submit(args, what: str = None, time_limit: str = None):
-    """On the login node: choose the nodes (layout.choose_nodes, or for --resume the checkpoint's layout) and
-    sbatch run.sbatch with them; --dry prints the command only. what: the job's bootlab command (run, resume)."""
+    """Choose nodes for a new job or use the checkpoint layout for a resume."""
     if args.resume:
         run_dir = Path(args.target).resolve()
         problem = inputs.load(run_dir / "run.toml")
@@ -610,17 +621,16 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
     if getattr(args, "nodes", None):          # bootlab bench --node: that node, whatever run.toml says
         problem.run["resources"] = {"nodes": args.nodes}
     resources = problem.run.get("resources", {})
-    if what == "bench run" and (problem.builtin or "feasibility" in problem.run or getattr(problem, "sampled_o2", False)):
-        raise SystemExit("bench requires a scalar Skydive problem")
+    if what == "bench run":
+        _require_bench(problem)
     table = "feasibility" in problem.run
-    if table or "scan" in problem.run or what == "bench run":
-        requested = resources.get("nodes", 1)
-        if isinstance(requested, list) and len(requested) != 1:
-            if table:
-                raise SystemExit("feasibility currently supports one node")
-            raise SystemExit("bench runs on one node" if what == "bench run" else "a scan runs on one node")
-        resources = {**resources, "max_nodes": 1}
-    if problem.run.get("skydive", {}).get("sparse_perturbations"):
+    single = table or "scan" in problem.run or what == "bench run"
+    requested = resources.get("nodes", 1)
+    if single and isinstance(requested, list) and len(requested) != 1:
+        if table:
+            raise SystemExit("feasibility currently supports one node")
+        raise SystemExit("bench runs on one node" if what == "bench run" else "a scan runs on one node")
+    if single or problem.run.get("skydive", {}).get("sparse_perturbations"):
         resources = {**resources, "max_nodes": 1}
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
     preflight_program(problem, site)
@@ -642,9 +652,10 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
         then = retry_layout(run_dir / "checkpoint", prefix, here(problem, site) if launcher == "local" else None)
     if completed:
         print(f"# resume: record {completed['call']['record']} has a completed solve")
+    action = what or ("resume" if args.resume else "run")
+    target = run_dir if args.resume else Path(args.target).resolve()
     if launcher == "local":
-        return local_submit(site, what or ("resume" if args.resume else "run"), Path(args.target).resolve(),
-                            args.dry, getattr(args, "systemd", False), why)
+        return local_submit(site, action, target, args.dry, getattr(args, "systemd", False), why)
     mn = layout.multinode_of({"multinode": site.multinode}) if site.multinode else \
         layout.Multinode(prefer=list(site.node_types), peers=[], max_nodes=1, min_efficiency=1.0, min_gain=1.0,
                          allowed=False, basis="the site has no [multinode]")
@@ -662,8 +673,7 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
                                    layout.problem_key(problem), snapshot, site.transport,
                                    program=program if table else layout.solver_program(problem, site),
                                    precision=problem.solver_precision())
-    cmd = sbatch_command(site, plan, what or ("resume" if args.resume else "run"), Path(args.target).resolve(),
-                         time_limit)
+    cmd = sbatch_command(site, plan, action, target, time_limit)
     for line in plan.reasons:
         print(f"# {line}")
     print(shlex.join(cmd))
@@ -672,10 +682,17 @@ def cmd_submit(args, what: str = None, time_limit: str = None):
         subprocess.run(cmd, check=True)
 
 
+def _job_log(path):
+    def log(msg):
+        line = f"{execute.now()} {msg}"
+        print(line, flush=True)
+        with open(path, "a") as f:
+            f.write(line + "\n")
+    return log
+
+
 def cmd_bench(args):
-    """bootlab bench <run.toml> [--node <host>] [--time] [--dry] (login node): one job of one whole node runs
-    `bench run`, which measures the generator, pmp2sdp and the solver on the run's problem (benchrun) and adds
-    the rows to the site's bench file of that node type."""
+    """Benchmark the generator, converter and solver on one node and update its bench file."""
     if len(args.words) > 2 or (len(args.words) == 2 and args.words[0] != "run"):
         raise SystemExit("bootlab bench <run.toml> [--node <host>] | bench run <run.toml>")
     args.action, args.target = ("run", args.words[1]) if len(args.words) == 2 else ("submit", args.words[0])
@@ -687,8 +704,7 @@ def cmd_bench(args):
         raise SystemExit("bench run does not support --dry. Use bench <card> --dry to preview submission.")
     problem = inputs.load(args.target, fresh=True)
     inputs.require_run(problem)
-    if problem.builtin or "feasibility" in problem.run or getattr(problem, "sampled_o2", False):
-        raise SystemExit("bench requires a scalar Skydive problem")
+    _require_bench(problem)
     site = execute.load_site(execute.site_name(problem.run.get("exec", {})))
     preflight_program(problem, site)
     node = here(problem, site)
@@ -698,16 +714,8 @@ def cmd_bench(args):
         execute.local_lock(Path(site.runs), f"bench {args.target}")
     work = Path(site.runs) / f"bench-{problem.run['name']}-{time.strftime('%Y%m%d-%H%M%S')}"
     work.mkdir(parents=True)
-    scratch, shared, notes = execute.choose_scratch(site, node, work)
-    node.shared = shared and node.multi
-    execute.prepare_scratch(site, node, work, scratch)
-    site = execute.with_binds(site, [scratch, work])
-
-    def log(msg):
-        line = f"{execute.now()} {msg}"
-        print(line, flush=True)
-        with open(work / "bench.log", "a") as f:
-            f.write(line + "\n")
+    site, scratch, _, notes = _bound_scratch(site, node, work)
+    log = _job_log(work / "bench.log")
     for n in notes:
         log(n)
     log(f"bench of {problem.model_name} Lambda {problem.numerics['lambda']} on {node.host} "
@@ -725,13 +733,10 @@ def cmd_bench(args):
 
 
 def cmd_regress(args):
-    """bootlab regress: on the login node, the regression's inputs (examples/ising, three
-    steps) in <runs>/regress-input-<time>-<pid>/ (two in the same second apart) and a job of one whole node that runs them and checks them against
-    bt r3.8's steps (regress.check); in the job (run), the run and the check; check, a run directory anywhere.
-    PASS or FAIL in the job's output and in <run dir>/regress.json; FAIL exits 1."""
+    """Check three Ising steps against bt r3.8. Save regress.json and exit 1 on failure."""
     if getattr(args, "dry", False) and (args.action != "submit" or args.wait):
         raise SystemExit("regress --dry is only for submission and cannot be combined with --wait")
-    if args.action == "check" or args.action == "run":
+    if args.action in ("check", "run"):
         if not args.target:
             raise SystemExit(f"regress {args.action} needs a target")
         card = Path(args.target) / "run.toml" if args.action == "check" else Path(args.target)
@@ -770,10 +775,8 @@ BOOT = "import sys; sys.path.insert(0, sys.argv.pop(1)); from bootlab.cli import
 
 
 def local_submit(site, what: str, target: Path, dry: bool, systemd: bool, why: str):
-    """bootlab submit on a machine without Slurm: the driver started in the background in
-    a session of its own (setsid; its process group is what bootlab stop reaches), output to
-    <runs>/local-<what>-<time>.log; with systemd, as a transient user unit (it outlives the login only with
-    loginctl enable-linger; some systems end a session's processes at logout, KillUserProcesses)."""
+    """Start a separate process group for bootlab stop. A transient user unit needs
+    loginctl enable-linger to survive logout."""
     runs = Path(site.runs)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log = runs / f"local-{what.replace(' ', '-')}-{stamp}.log"
@@ -786,7 +789,7 @@ def local_submit(site, what: str, target: Path, dry: bool, systemd: bool, why: s
                 "-p", f"StandardError=append:{log}"] + [a for k, v in keep.items() for a in ("--setenv", f"{k}={v}")]
                + cmd)
     print(f"# launcher local: {why}")
-    print(" ".join(shlex.quote(c) for c in cmd))
+    print(shlex.join(cmd))
     if dry:
         return
     runs.mkdir(parents=True, exist_ok=True)
@@ -804,11 +807,8 @@ def local_submit(site, what: str, target: Path, dry: bool, systemd: bool, why: s
 
 
 def cmd_stop(args):
-    """bootlab stop <run dir> (local mode): while the solver runs, SIGTERM to its ranks only, which write the
-    checkpoint and end the call ("SIGTERM signal received"), so the driver records the step as unfinished and
-    ends (mpirun given a SIGTERM would SIGKILL the ranks a few seconds later); before that, SIGTERM to the
-    driver's process group (the step is done again from the last checkpoint on resume). Waits up to --wait
-    seconds for the driver's group to end."""
+    """Send SIGTERM directly to solver ranks so they can checkpoint before the driver stops.
+    Signalling mpirun can kill them mid-write. Before a solve, stop the driver's process group."""
     run_dir = Path(args.run_dir).resolve()
     d = json.loads((run_dir / "driver.pid").read_text())
     host = socket.gethostname().split(".")[0]
@@ -995,13 +995,7 @@ def efm_summary(run_dir: Path, per_channel: int = 3, *, result=None) -> list:
 
 
 def cmd_efm(args):
-    """bootlab efm [submit] <run dir> [options] (login node: sbatch of one node) | run <run dir> [options] (in a job,
-    or anywhere with --workers): the EFM of one optimal solve of a run, by hand (docs/*/interfaces.md section 20).
-    The solve: the run's endpoint/ (its PMP parts and solution, kept by a converged run), or --solution <out dir>
-    with --pmp <directory with pmp.nsv>. Into --out, else a new <run dir>/efm/manual-<time>; nothing that is
-    already in the run directory is changed (summary.md included). --z the thresholds (main first; default the
-    run's [efm] z), --minima an earlier call's minima.json of the same solve (then the spectrum program, which
-    needs a job, is not run)."""
+    """Analyze an endpoint or explicit PMP and solution in a separate output directory."""
     if args.action == "run" and args.dry:
         raise SystemExit("efm run does not support --dry. Use efm submit --dry to preview submission.")
     run_dir = Path(args.run_dir).resolve()
@@ -1016,20 +1010,16 @@ def cmd_efm(args):
     if args.action == "submit":
         if not site.python:
             raise SystemExit("efm submit requires site.python on the compute node")
-        s = site.slurm or {}
-        cmd = ["sbatch", "--job-name=bootlab-efm", "--exclusive", "--hint=nomultithread", "--mem=0", "--nodes=1",
-               f"--time={args.time}", f"--output={Path(site.runs) / 'slurm-%j.out'}"]
-        cmd += [f"--{k}={s[k]}" for k in ("partition", "account", "qos") if s.get(k)] + list(s.get("extra", []))
-        cmd += [f"--nodelist={args.node}"] if args.node else []
-        setup = f". {shlex.quote(str(site.site_dir / site.setup))}; " if site.setup else ""
-        opts = [("--site", args.site), ("--solution", args.solution), ("--pmp", args.pmp), ("--z", args.z),
-                ("--minima", args.minima), ("--continue-to", args.continue_to), ("--out", str(dest))]
-        wrap = (f"set -eu; {setup}export PYTHONPATH={shlex.quote(str(execute.REPO / 'src'))}; exec "
-                f"{shlex.quote(site.python)} -m bootlab.cli efm run {shlex.quote(str(run_dir))}"
-                + "".join(f" {k} {shlex.quote(str(Path(v).resolve()) if k in ('--solution', '--pmp', '--minima') else v)}"
-                          for k, v in opts if v))
-        cmd += ["--wrap", wrap]
-        print(" ".join(shlex.quote(c) for c in cmd))
+        command = ["efm", "run", str(run_dir)]
+        for key in ("site", "solution", "pmp", "z", "minima", "continue_to"):
+            value = getattr(args, key)
+            if value:
+                if key in ("solution", "pmp", "minima"):
+                    value = str(Path(value).resolve())
+                command.extend(["--" + key.replace("_", "-"), value])
+        command.extend(["--out", str(dest)])
+        cmd = _sbatch(site, "bootlab-efm", args.time, shlex.join(command), node=args.node)
+        print(shlex.join(cmd))
         if not args.dry:
             subprocess.run(cmd, check=True)
         return
@@ -1075,21 +1065,13 @@ def cmd_efm(args):
     if args.workers:              # here, whatever this machine is: no Slurm step
         node = SimpleNamespace(cores=args.workers, mem_mb=0, host=socket.gethostname(), launcher="none")
     else:
-        execute.apply_env(site)
-        launcher, why = execute.site_launcher(site)
-        node = execute.Node.here(site.node_types, launcher, site.mem_gb)
-        node.launcher_why = why
+        node = _driver_node(site)
     model_file = run_dir / "model.json"
     model = problem.model if at_endpoint else (
         json.loads(model_file.read_text()) if model_file.exists() else {})
     o = inputs.efm_options(problem.run)
     z = [v.strip() for v in args.z.split(",")] if args.z else o["z"]
-
-    def log(msg):
-        line = f"{execute.now()} {msg}"
-        print(line, flush=True)
-        with open(dest / "log.txt", "a") as f:
-            f.write(line + "\n")
+    log = _job_log(dest / "log.txt")
     try:
         if args.continue_to:
             efm.read_pmp(pmp_dir)  # fail before an expensive solve for unsupported sampling
@@ -1107,44 +1089,41 @@ def main(argv=None):
     from . import navigator_cli, sdpx_navigator
     ap = argparse.ArgumentParser(prog="bootlab")
     sub = ap.add_subparsers(required=True)
+
+    def command(name, fn, **kwargs):
+        parser = sub.add_parser(name, **kwargs)
+        parser.set_defaults(fn=fn)
+        return parser
+
     sdpx_navigator.add_parser(sub)
     navigator_cli.add_parser(sub)
-    p = sub.add_parser("check-dual-mu", help="verify the pinned solver and its flags inside the site image")
+    p = command("check-dual-mu", cmd_check_dual_mu,
+                help="verify the pinned solver and its flags inside the site image")
     p.add_argument("--site")
     kernels = p.add_mutually_exclusive_group()
     kernels.add_argument("--beta-proposals", action="store_true", help="check the low-mu beta proposal kernel")
     kernels.add_argument("--optimized", action="store_true", help="check the paired response and block-screen kernel")
     kernels.add_argument("--sparse", action="store_true", help="check the sparse perturbation kernel")
-    p.set_defaults(fn=cmd_check_dual_mu)
-    p = sub.add_parser("run")
-    p.add_argument("run_toml")
-    p.set_defaults(fn=cmd_run)
-    p = sub.add_parser("resume")
-    p.add_argument("run_dir")
-    p.set_defaults(fn=cmd_resume)
-    p = sub.add_parser("submit", help="choose the nodes and sbatch run.sbatch (on the login node)")
+    command("run", cmd_run).add_argument("run_toml")
+    command("resume", cmd_resume).add_argument("run_dir")
+    p = command("submit", cmd_submit, help="choose the nodes and sbatch run.sbatch (on the login node)")
     p.add_argument("target", help="run.toml, or with --resume the run directory")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--dry", action="store_true", help="print the sbatch command only")
     p.add_argument("--systemd", action="store_true", help="local mode: start the driver as a transient user unit")
-    p.set_defaults(fn=cmd_submit)
-    p = sub.add_parser("stop", help="local mode: end a run (its solver writes the checkpoint)")
+    p = command("stop", cmd_stop, help="local mode: end a run (its solver writes the checkpoint)")
     p.add_argument("run_dir")
     p.add_argument("--wait", type=int, default=600, help="seconds to wait for the driver to end")
-    p.set_defaults(fn=cmd_stop)
-    p = sub.add_parser("summary")
-    p.add_argument("run_dir")
-    p.set_defaults(fn=cmd_summary)
-    p = sub.add_parser("bench", help="measure the solver on a run's problem on one node: bin/bootlab bench "
-                                     "<run.toml> [--node H] (login node) | run <run.toml> (in the job)")
+    command("summary", cmd_summary).add_argument("run_dir")
+    p = command("bench", cmd_bench, help="measure the solver on a run's problem on one node: bin/bootlab bench "
+                                         "<run.toml> [--node H] (login node) | run <run.toml> (in the job)")
     p.add_argument("words", nargs="+", metavar="[run] run.toml",
                    help="the run.toml whose problem (model, Lambda, start point) is measured; run: in the job")
     p.add_argument("--node", help="the node to measure (default: where Slurm puts the job); waits when busy")
     p.add_argument("--time", default="02:00:00", help="the job's time limit")
     p.add_argument("--dry", action="store_true", help="print the sbatch command only")
-    p.set_defaults(fn=cmd_bench)
-    p = sub.add_parser("regress", help="Ising Lambda 11, three steps, against bt r3.8: bin/bootlab regress "
-                                       "[submit] (login node) | run (in the job) | check <run dir>")
+    p = command("regress", cmd_regress, help="Ising Lambda 11, three steps, against bt r3.8: bin/bootlab regress "
+                                             "[submit] (login node) | run (in the job) | check <run dir>")
     p.add_argument("action", nargs="?", default="submit", choices=["submit", "run", "check"])
     p.add_argument("target", nargs="?", help="run: the run.toml; check: the run directory")
     p.add_argument("--site", help="the site (default: bootlab.toml's)")
@@ -1152,9 +1131,8 @@ def main(argv=None):
     p.add_argument("--time", default="01:00:00", help="the job's time limit")
     p.add_argument("--dry", action="store_true", help="print the sbatch command only")
     p.add_argument("--wait", action="store_true", help="local mode: run here and wait for PASS or FAIL")
-    p.set_defaults(fn=cmd_regress)
-    p = sub.add_parser("efm", help="the extremal functional spectrum of a converged run's endpoint: bin/bootlab "
-                                   "efm [submit] <run dir> [--node H] (login node) | run <run dir> (in the job)")
+    p = command("efm", cmd_efm, help="the extremal functional spectrum of a converged run's endpoint: bin/bootlab "
+                                     "efm [submit] <run dir> [--node H] (login node) | run <run dir> (in the job)")
     p.add_argument("action", nargs="?", default="submit", choices=["submit", "run"])
     p.add_argument("run_dir")
     p.add_argument("--site", help="the site (default: the run's)")
@@ -1170,15 +1148,13 @@ def main(argv=None):
                    help="first solve the end point on to this duality gap from endpoint/checkpoint (same point and "
                         "precision, plain sdpb on endpoint/pmp), then its EFM")
     p.add_argument("--dry", action="store_true", help="print the sbatch command only")
-    p.set_defaults(fn=cmd_efm)
-    p = sub.add_parser("selftest", help="every unit test of the installation (no cluster needed)")
-    p.set_defaults(fn=cmd_selftest)
-    p = sub.add_parser("probe", help="the cluster probe: plan | node | merge (bootlab.probe)", add_help=False)
+    command("selftest", cmd_selftest, help="every unit test of the installation (no cluster needed)")
+    p = command("probe", lambda a: probe.main(a.rest), add_help=False,
+                help="the cluster probe: plan | node | merge (bootlab.probe)")
     p.add_argument("rest", nargs=argparse.REMAINDER)
-    p.set_defaults(fn=lambda a: probe.main(a.rest))
-    p = sub.add_parser("site", help="a site from the probe: gen | diff (bootlab.sitegen)", add_help=False)
+    p = command("site", lambda a: sitegen.main(a.rest), add_help=False,
+                help="a site from the probe: gen | diff (bootlab.sitegen)")
     p.add_argument("rest", nargs=argparse.REMAINDER)
-    p.set_defaults(fn=lambda a: sitegen.main(a.rest))
     args = ap.parse_args(argv)
     args.fn(args)
 

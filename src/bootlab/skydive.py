@@ -48,7 +48,7 @@ GENERATOR_STALL_FLOOR = 600
 GENERATOR_STALL_DEFAULT = 3600
 
 
-class Run:
+class Run(report.DriverLog):
     # Compatibility for the existing CLI, built-in generators and trials.
     sdp_mem = build_field("sdp_mem")
     pmp_ahead_s = build_field("pmp_ahead_s")
@@ -155,14 +155,6 @@ class Run:
 
     # ------------------------------------------------------------ records
 
-    def log(self, msg: str):
-        """To the job's output and driver.log (report: the levels)."""
-        report.emit(self.dir, msg)
-
-    def detail(self, msg: str):
-        """To driver.log only."""
-        report.emit(self.dir, f"    {msg}", echo=False)
-
     def detail_changed(self, key: str, n: int, text: str):
         """A routine line of step n to driver.log when its text differs from the last one of its kind."""
         if self.said.get(key) != text:
@@ -171,9 +163,6 @@ class Run:
 
     def event(self, n: int, text: str):
         self.log(f">> step {n}: {text}")
-
-    def warn(self, msg: str):
-        self.log(f"!! {msg}")
 
     def watch(self) -> list:
         return report.watched(self.p.coords, inputs.boundary_direction(self.p.run))

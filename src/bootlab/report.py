@@ -90,6 +90,34 @@ def emit(run_dir: Path, msg: str, echo: bool = True):
         f.write(text + "\n")
 
 
+class DriverLog:
+    """Common output levels for drivers with a run directory."""
+    dir: Path
+
+    def log(self, msg: str):
+        """To the job's output and driver.log (report: the levels)."""
+        emit(self.dir, msg)
+
+    def detail(self, msg: str):
+        """To driver.log only."""
+        emit(self.dir, f"    {msg}", echo=False)
+
+    def warn(self, msg: str):
+        self.log(f"!! {msg}")
+
+
+def save_json(path: Path, data: dict):
+    tmp = path.with_suffix(".new")
+    tmp.write_text(json.dumps(data) + "\n")
+    tmp.replace(path)
+
+
+def publish_result(run_dir: Path, result: dict, *, indent=1):
+    pending = run_dir / "result.json.new"
+    pending.write_text(json.dumps(result, indent=indent) + "\n")
+    pending.replace(run_dir / "result.json")
+
+
 def item(label: str, text: str) -> str:
     """A line of the start or end block."""
     return f"  {label:<12}{text}"
