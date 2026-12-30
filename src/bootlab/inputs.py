@@ -209,17 +209,24 @@ INFINITESIMAL_MIN = "1e-25"
 WIDE_INFINITESIMAL_MIN = "1e-40"
 
 
-def _exact(v) -> bool:
-    """An integer, or a string numbers.frac reads exactly."""
-    if isinstance(v, bool):
-        return False
+def _number(v):
+    """Parse once for range checks. TOML booleans are never numbers."""
     if isinstance(v, int):
-        return True
+        return None if isinstance(v, bool) else v
     try:
-        frac(v)
-        return True
+        return frac(v)
     except (ValueError, ZeroDivisionError):
-        return False
+        return None
+
+
+def _exact(v) -> bool:
+    return _number(v) is not None
+
+
+def _finite_decimal(v):
+    if isinstance(v, float) or (number := _number(v)) is None:
+        raise ValueError
+    return decimal_text(number)
 
 
 def boundary_direction(run):
@@ -244,39 +251,36 @@ DEFAULT_FEASIBILITY_SDPB = "3.1.0"
 FEASIBILITY_SDPB = {v: (f"pmp2sdp_{v}", f"sdpb_{v}") for v in (DEFAULT_FEASIBILITY_SDPB, "3.0sky")}
 
 
+_POINT_SWITCHES = {"findPrimalFeasible", "findDualFeasible", "detectPrimalFeasibleJump",
+                   "detectDualFeasibleJump", "noFinalCheckpoint"}
+_POINT_VALUES = {
+    "writeSolution": r"(?:[xXyYz](?:,[xXyYz])*)?",
+    "maxSharedMemory": r"[0-9]+[kKmMgG]?[bB]?",
+    "verbosity": r"[0-3]|none|regular|debug|trace",
+    **dict.fromkeys(("precision", "procGranularity", "procsPerNode", "maxIterations", "maxRuntime",
+                     "checkpointInterval"), r"[+]?[0-9]+"),
+    **dict.fromkeys(("dualityGapThreshold", "primalErrorThreshold", "dualErrorThreshold", "initialMatrixScalePrimal",
+                     "initialMatrixScaleDual", "feasibleCenteringParameter", "infeasibleCenteringParameter",
+                     "stepLengthReduction", "minPrimalStep", "minDualStep", "maxComplementarity"),
+                    r"[+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"),
+}
+
+
 def _point_solver_errors(solver, decide):
-    """Only full names of plain SDPB options. Never pass path options, --key=value or abbreviations."""
+    """Only full names of plain SDPB options. Never pass paths, --key=value or abbreviations."""
     if not isinstance(solver, dict):
         return ["run.toml [solver] must be a table"]
-    switches = {"findPrimalFeasible", "findDualFeasible", "detectPrimalFeasibleJump", "detectDualFeasibleJump",
-                "noFinalCheckpoint"}
-    integers = {"precision", "procGranularity", "procsPerNode", "maxIterations", "maxRuntime", "checkpointInterval"}
-    decimals = {"dualityGapThreshold", "primalErrorThreshold", "dualErrorThreshold", "initialMatrixScalePrimal",
-                "initialMatrixScaleDual", "feasibleCenteringParameter", "infeasibleCenteringParameter",
-                "stepLengthReduction", "minPrimalStep", "minDualStep", "maxComplementarity"}
     errors = []
     for key, value in solver.items():
         at = f"run.toml [solver] {key}"
-        if key in switches:
+        if key in _POINT_SWITCHES:
             if not isinstance(value, bool):
                 errors.append(f"{at} must be true or false")
             elif value and decide == "sign" and key != "noFinalCheckpoint":
                 errors.append(f"{at} conflicts with sign optimization")
-            continue
-        if key == "writeSolution":
-            pattern = r"(?:[xXyYz](?:,[xXyYz])*)?"
-        elif key == "maxSharedMemory":
-            pattern = r"[0-9]+[kKmMgG]?[bB]?"
-        elif key == "verbosity":
-            pattern = r"[0-3]|none|regular|debug|trace"
-        elif key in integers:
-            pattern = r"[+]?[0-9]+"
-        elif key in decimals:
-            pattern = r"[+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-        else:
+        elif key not in _POINT_VALUES:
             errors.append(f"{at} is not a supported SDPB option or is driver-managed")
-            continue
-        if not isinstance(value, (str, int)) or not re.fullmatch(pattern, str(value)):
+        elif not isinstance(value, (str, int)) or not re.fullmatch(_POINT_VALUES[key], str(value)):
             errors.append(f"{at} has an invalid value {value!r}")
         elif key in ("maxRuntime", "procGranularity", "procsPerNode") and not int(value):
             errors.append(f"{at} must be positive")
@@ -288,9 +292,10 @@ def _sigma_navigator_errors(target):
             or "normalization" in target):
         return ["sign currently requires identity objective and Sigma navigator normalization"]
     sigma = {"coeff": "1", **target["sigma"]}
-    errors = _unknown_keys("sigma", sigma, ["shift", "step", "width", "coeff"])
+    keys = ("shift", "step", "width", "coeff")
+    errors = _unknown_keys("sigma", sigma, keys)
     # The generator samples gap + shift + k*step for k = 0 .. floor(width/step).
-    for key in ("shift", "step", "width", "coeff"):
+    for key in keys:
         positive = key in ("step", "coeff")
         try:
             if not isinstance(sigma[key], (str, int)):
@@ -318,7 +323,7 @@ def is_navigator(model, kind) -> bool:
     terms = target.get("normalization")
     return isinstance(terms, list) and bool(terms) and all(
         isinstance(term, dict) and term.get("channel") and "spin" in term and "delta" in term
-        and _exact(term.get("coeff")) and frac(term["coeff"]) < 0 for term in terms)
+        and (coeff := _number(term.get("coeff"))) is not None and coeff < 0 for term in terms)
 
 
 def check_feasibility(run, coords, kind, model=None):
@@ -335,14 +340,11 @@ def check_feasibility(run, coords, kind, model=None):
         errors.append("run.toml name must be a single directory name")
     if len(set(coords)) != len(coords):
         errors.append("run.toml [coords] coordinate names must be unique")
-    table = run["feasibility"]
-    point = run.get("point", {})
-    slots = run.get("slots", {})
-    for name, value in (("feasibility", table), ("point", point), ("slots", slots)):
-        if not isinstance(value, dict):
-            errors.append(f"run.toml [{name}] must be a table")
-    if not all(isinstance(v, dict) for v in (table, point, slots)):
-        return errors
+    sections = ("feasibility", "point", "slots")
+    invalid = [key for key in sections if not isinstance(run.get(key, {}), dict)]
+    if invalid:
+        return errors + [f"run.toml [{key}] must be a table" for key in invalid]
+    table, point, slots = (run.get(key, {}) for key in sections)
     errors += _unknown_keys("run.toml [feasibility]", table, ["points", "sdpb_version"])
     version = table.get("sdpb_version", DEFAULT_FEASIBILITY_SDPB)
     if not isinstance(version, str) or version not in FEASIBILITY_SDPB:
@@ -350,12 +352,11 @@ def check_feasibility(run, coords, kind, model=None):
     errors += _unknown_keys("run.toml [point]", point, ["decide", "warm_start"])
     errors += _unknown_keys("run.toml [slots]", slots, ["count"])
     decide = point.get("decide", "jump")
+    required = "feasibility" if decide == "jump" else "navigator"
     if decide not in ("jump", "sign"):
         errors.append('run.toml [point] decide must be "jump" or "sign"')
-    elif kind != {"jump": "feasibility", "sign": "navigator"}[decide]:
-        required = {"jump": "feasibility", "sign": "navigator"}[decide]
-        errors.append(f"run.toml [point] decide = {decide!r} requires objective kind "
-                      f"{required!r}")
+    elif kind != required:
+        errors.append(f"run.toml [point] decide = {decide!r} requires objective kind {required!r}")
     elif model is not None:
         target = model.get("objectives", {}).get(kind, {})
         identity = [{"fixed": "identity"}]
@@ -380,20 +381,25 @@ def check_feasibility(run, coords, kind, model=None):
                 errors.append(f"run.toml [feasibility] points[{i}] needs {len(coords)} coordinates")
                 continue
             try:
-                if any(isinstance(v, (bool, float)) or not _exact(v) for v in values):
-                    raise ValueError
                 for v in values:
-                    decimal_text(frac(v))
+                    _finite_decimal(v)
             except (ValueError, ZeroDivisionError):
                 errors.append(f"run.toml [feasibility] points[{i}] needs exact finite decimals")
     return errors
 
 
+_SKYDIVE_SWITCHES = {
+    "gap_threshold_tighten": "false keeps [solver] dualityGapThreshold at every step, true (the default) tightens it "
+                             "with N (docs/en/interfaces.md 10)",
+    "mixed_precision": "true runs the solver and pmp2sdp at the lowest precision that keeps enough digits and ends "
+                       "the run at the problem's own (precision.py); false (the default) keeps the problem's at every call",
+    "large_steps": "true takes the next point up to 8 solver steps ahead on straight stretches of the path (jump.py); "
+                   "false (the default) takes the solver's step",
+}
+
+
 def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN, builtin=False) -> list:
-    """Every number of run.toml that reaches a program keeps the digits written: [skydive]'s numbers are
-    strings frac reads or integers, its vectors have one entry per coordinate (hessian_guess and
-    find_boundary_direction when given), and [skydive], [solver] and [dynamical] have no TOML float, which
-    has already lost the digits written. Booleans and other strings (writeSolution = "x,y") are left as they are."""
+    """Validate exact run-card numbers before any float conversion or solver launch."""
     errors = check_solver_precision(run) + option_errors(run, builtin=builtin)
     if len(set(coords)) != len(coords):
         errors.append("run.toml [coords] coordinate names must be unique")
@@ -405,10 +411,10 @@ def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN, built
     o = run.get("skydive", {})
     solver = run.get("solver", {})
     for key in ("dualityGapThreshold", "primalErrorThreshold", "dualErrorThreshold"):
-        if key in solver and (not _exact(solver[key]) or frac(solver[key]) <= 0):
+        if key in solver and ((value := _number(solver[key])) is None or value <= 0):
             errors.append(f"run.toml [solver] {key} must be positive")
     if "skydive" in run:
-        if "gap_upper_limit" in o and _exact(o["gap_upper_limit"]) and frac(o["gap_upper_limit"]) < 0:
+        if "gap_upper_limit" in o and (limit := _number(o["gap_upper_limit"])) is not None and limit < 0:
             errors.append("run.toml [skydive] gap_upper_limit must be nonnegative")
         for key in ("start", "box_min", "box_max", "gap_upper_limit"):
             if key not in o:
@@ -442,7 +448,7 @@ def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN, built
                 and not isinstance(o[k], float) and not _exact(o[k]):
             errors.append(f"run.toml [skydive] {k}: {o[k]!r} is not a number")
     c = o.get("gap_upper_limit_track")
-    if isinstance(c, (int, str)) and c != TRACK_OFF and _exact(c) and not 0 < frac(c) <= TRACK_MAX:
+    if isinstance(c, (int, str)) and (value := _number(c)) is not None and not 0 < value <= TRACK_MAX:
         errors.append(f"run.toml [skydive] gap_upper_limit_track {c} is not in (0, {TRACK_MAX}]: with the gap upper "
                       f"limit much larger than |N| (about 10 |N|) the runs drifted, and above {TRACK_MAX} it is untested "
                       f"with correct gradients; \"{TRACK_OFF}\" gives bt's limits (docs/en/interfaces.md 10)")
@@ -454,18 +460,9 @@ def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN, built
         errors.append("run.toml [skydive] gap_upper_limit_track_floor is set while the gap upper limit does not track N "
                       f"(gap_upper_limit_track = \"{TRACK_OFF}\" or gap_upper_limit_first_only = true): it is the kappa "
                       "of the tracked limit and does nothing alone (docs/en/interfaces.md 10)")
-    if not isinstance(o.get("gap_threshold_tighten", True), bool):
-        errors.append(f"run.toml [skydive] gap_threshold_tighten = {o['gap_threshold_tighten']!r} is not true or false: "
-                      "false keeps [solver] dualityGapThreshold at every step, true (the default) tightens it with N "
-                      "(docs/en/interfaces.md 10)")
-    if not isinstance(o.get("mixed_precision", False), bool):
-        errors.append(f"run.toml [skydive] mixed_precision = {o['mixed_precision']!r} is not true or false: true runs "
-                      "the solver and pmp2sdp at the lowest precision that keeps enough digits and ends the run at "
-                      "the problem's own (precision.py); false (the default) keeps the problem's at every call")
-    if not isinstance(o.get("large_steps", False), bool):
-        errors.append(f"run.toml [skydive] large_steps = {o['large_steps']!r} is not true or false: true takes the "
-                      "next point up to 8 solver steps ahead on straight stretches of the path (jump.py); false (the "
-                      "default) takes the solver's step")
+    for key, explanation in _SKYDIVE_SWITCHES.items():
+        if key in o and not isinstance(o[key], bool):
+            errors.append(f"run.toml [skydive] {key} = {o[key]!r} is not true or false: {explanation}")
     for key, least, what in (("precision_return_after", 1, "healthy calls at full precision in a row before a mixed "
                                                            "precision run goes back down"),
                              ("precision_return_limit", 0, "times a mixed precision run may go back down"),
@@ -484,7 +481,7 @@ def check_run_numbers(run, coords, *, infinitesimal_min=INFINITESIMAL_MIN, built
         errors.append(f"run.toml [skydive] large_steps_sign_cooldown = {k!r} is not a whole number from 1: the calls "
                       "at one step after N changed sign following a large step; left out, no more large steps (jump.py)")
     eps = o.get("infinitesimal")
-    if isinstance(eps, (int, str)) and _exact(eps) and frac(eps) < frac(infinitesimal_min):
+    if isinstance(eps, (int, str)) and (value := _number(eps)) is not None and value < frac(infinitesimal_min):
         errors.append(f"run.toml [skydive] infinitesimal {eps} is below {infinitesimal_min}, the supported "
                       f"minimum for this generator (docs/en/interfaces.md section 6); use {INFINITESIMAL} (the default) or leave it out")
     return errors
@@ -528,8 +525,11 @@ def efm_options(run) -> dict:
 
 
 def check_efm(run) -> list:
+    def positive(v):
+        return not isinstance(v, float) and (number := _number(v)) is not None and number > 0
+
     o = run.get("efm", {})
-    errors = _unknown_keys("run.toml [efm]", o, list(EFM_DEFAULTS))
+    errors = _unknown_keys("run.toml [efm]", o, EFM_DEFAULTS)
     for k in ("low", "high"):
         if not isinstance(o.get(k, EFM_DEFAULTS[k]), bool):
             errors.append(f"run.toml [efm] {k} = {o[k]!r} is not true or false")
@@ -539,10 +539,10 @@ def check_efm(run) -> list:
         errors.append(f"run.toml [efm] precision = {p!r}: the bits of the high-precision solve, a whole number from 64 "
                       f"to the block tables' precision {top} (more bits than the blocks have add nothing)")
     for k in ("gap", "rank_factor"):
-        if k in o and (isinstance(o[k], float) or not _exact(o[k]) or frac(o[k]) <= 0):
+        if k in o and not positive(o[k]):
             errors.append(f"run.toml [efm] {k} = {o[k]!r}: a positive number in quotes")
     z = o.get("z", EFM_DEFAULTS["z"])
-    if not isinstance(z, list) or not z or not all(not isinstance(v, float) and _exact(v) and frac(v) > 0 for v in z):
+    if not isinstance(z, list) or not z or not all(map(positive, z)):
         errors.append(f"run.toml [efm] z = {z!r}: a list of positive numbers in quotes, the main threshold first")
     return errors
 
@@ -599,7 +599,7 @@ class Problem:
     @property
     def model_name(self) -> str:
         """The model as bench rows and logs name it: bt-model/2's name, a built-in model's card its bound (the card has no name)."""
-        return self.model["bound"] if self.model.get("format") == "bootlab-builtin/1" else self.model["name"]
+        return self.model["bound"] if self.builtin else self.model["name"]
 
     @property
     def builtin(self) -> bool:
@@ -676,8 +676,8 @@ def _default_search(run):
             or o.get("gap_threshold_tighten") or "freezeOnNegative" in dyn
             or "finiteDualityGapTarget" in dyn or "maxClimbingSteps" in dyn):
         return
-    threshold = solver.get("dualityGapThreshold", "1e-15")
-    if not _exact(threshold) or frac(threshold) >= frac("1e-12"):
+    threshold = _number(solver.get("dualityGapThreshold", "1e-15"))
+    if threshold is None or threshold >= frac("1e-12"):
         return  # preserve explicit coarse tolerances and let normal validation handle bad input
     run.setdefault("solver", {}).setdefault("dualityGapThreshold", "1e-15")
     o.update(dual_mu=True, dual_mu_adaptive=True, dual_mu_stable_centering=True,
@@ -733,7 +733,7 @@ def _build_problem(run_toml, run, model, spectrum, objective, *, fresh=False) ->
             raise SystemExit("coords.fixed is supported only for bt-model/2 inputs")
         return builtin.load(run_toml, run, model, spectrum, objective)
 
-    errors, warnings = [], []
+    errors = []
     if "feasibility" in run:
         for key in ("solver", "skydive", "dynamical"):
             if not isinstance(run.get(key, {}), dict):
@@ -786,9 +786,8 @@ def _build_problem(run_toml, run, model, spectrum, objective, *, fresh=False) ->
     model_coords = model_coordinates(model)
     if len(set(model_coords)) != len(model_coords):
         raise SystemExit("model coordinate names must be unique, including fixed coordinates")
-    errs, warns, gap_spins, names = check_spectrum(spectrum, channels, spins)
+    errs, warnings, gap_spins, names = check_spectrum(spectrum, channels, spins)
     errors += errs
-    warnings += warns
     extra = [name for name in names if name not in model_coords]
 
     fixed = run["coords"].get("fixed", {})
@@ -798,9 +797,7 @@ def _build_problem(run_toml, run, model, spectrum, objective, *, fresh=False) ->
     fixed_coords = {}
     for name, value in fixed.items():
         try:
-            if isinstance(value, float) or not _exact(value):
-                raise ValueError
-            fixed_coords[name] = decimal_text(frac(value))
+            fixed_coords[name] = _finite_decimal(value)
         except (ValueError, ZeroDivisionError):
             errors.append(f"run.toml coords.fixed.{name}: use an exact finite decimal, not {value!r}")
     coords = [name for name in model_coords if name not in fixed] + extra

@@ -27,7 +27,7 @@ import sys
 
 from .numbers import frac
 from .solver_contract import JumpProfile
-from .trajectory import accepted_step, after_jump, origin
+from .trajectory import accepted_step, after_jump, incoming, origin
 
 # Historical names for the default single-mu profile.
 _DEFAULT = JumpProfile()
@@ -90,11 +90,10 @@ def decide(line: dict, history: list, sign_cooldown: int | None = None, *, profi
         profile = _DEFAULT
     if sign_cooldown is None:
         sign_cooldown = profile.sign_cooldown
-    k, retry = origin(history)
+    k, _, m_prev = incoming(history)
     if not k:
         return {"jump": 1, "jump_cooldown": 0, "jump_note": "first step"}
     prev = history[k - 1]
-    m_prev = retry["m"] if retry else prev.get("jump", 1)
     if back := rejection(line, prev, m_prev, k):
         return back
 

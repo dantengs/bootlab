@@ -6,25 +6,26 @@ from pathlib import Path
 
 from . import execute
 from .execute import run_dynamical_sdp  # legacy backend entry point
-from .solver_contract import Capabilities, SolveRequest, SolveResult
+from .solver_contract import SOLVER_STATE, Capabilities, SolveRequest, SolveResult
 from .solver_defaults import SOLVER_COMMON
 from .solver_io import call_iterations, check_dive, read_dive, read_ext_step_plus, resolve_centering, step_stdout_fields
 
 
 def read_result(request: SolveRequest, out: Path, log: Path, code: int, *, saved_dive=None, from_receipt=True) -> SolveResult:
-    stderr = {"stderr": log.with_suffix(".err")} if request.read_stderr else {}
-    custom = any(request.solver.get(key, SOLVER_COMMON[key]) != SOLVER_COMMON[key]
-                 for key in ("primalErrorThreshold", "dualErrorThreshold"))
-    if saved_dive is not None and code == 0:
-        if isinstance(saved_dive, execute.Dive):
-            saved_dive = vars(saved_dive)
-        dive = read_dive(out, code, log.with_suffix(".out"), saved_dive=saved_dive, from_receipt=from_receipt,
-                         solver=request.solver, **stderr)
-    elif custom:
-        dive = read_dive(out, code, log.with_suffix(".out"), solver=request.solver, **stderr)
-    else:
-        # Same-precision EFM also supports three-argument read_dive replacements.
-        dive = execute.read_dive(out, code, log.with_suffix(".out"), **stderr)
+    options = {}
+    custom = any(request.solver.get(k, SOLVER_COMMON[k]) != SOLVER_COMMON[k]
+                 for k in ("primalErrorThreshold", "dualErrorThreshold"))
+    receipt = saved_dive is not None and code == 0
+    if receipt:
+        options.update(saved_dive=vars(saved_dive) if isinstance(saved_dive, execute.Dive) else saved_dive,
+                       from_receipt=from_receipt)
+    # Same-precision EFM also supports three-argument execute.read_dive replacements.
+    if receipt or custom:
+        options["solver"] = request.solver
+    reader = read_dive if options else execute.read_dive
+    if request.read_stderr:
+        options["stderr"] = log.with_suffix(".err")
+    dive = reader(out, code, log.with_suffix(".out"), **options)
     check_dive(dive, len(request.coords))
     # A rejected, possibly corrupt out.txt must not be read again for its residuals.
     failed = dive.verdict == "aborted" and dive.reason.startswith("failed: ")
@@ -52,10 +53,7 @@ class SdpbCpuBackend:
     runner: Callable[[list, int, Path], int] | None = None
 
     def solve(self, request: SolveRequest) -> SolveResult:
-        state = {"gap_upper_limit": request.gap_upper_limit, "box_min": request.box_min, "box_max": request.box_max,
-                 "total_iterations": request.total_iterations, "boundary_direction": request.boundary_direction,
-                 "prev_step": request.prev_step, "prev_gradient": request.prev_gradient,
-                 "prev_hessian": request.prev_hessian, "hessian_guess": request.hessian_guess}
+        state = {k: getattr(request, k) for k in SOLVER_STATE}
         # Trials wrap this public entry point to record the actual solver launch.
         caches = [request.dynamical[k] for k in ("dualCacheDirectory", "dualSeedDirectory")
                   if request.dynamical.get(k)]

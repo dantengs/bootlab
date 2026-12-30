@@ -133,11 +133,10 @@ class ReplayBackend:
         dyn = launch_dynamical(request, self.capabilities)
         for field in fields(request):
             name = field.name
-            if name == "inputs" and "inputs" not in call:
-                continue  # reconstructed fixtures: always marked as replay, never certified
-            if (name == "inputs" and not recorded_pin and self.legacy_inputs is not None
-                    and recorded.inputs == self.legacy_inputs):
-                continue  # legacy digest matches only for offline replay, never live recovery
+            # Reconstructed fixtures and unpinned legacy digests are replay-only.
+            if name == "inputs" and ("inputs" not in call or (
+                    not recorded_pin and self.legacy_inputs is not None and recorded.inputs == self.legacy_inputs)):
+                continue
             actual = dyn if name == "dynamical" else getattr(request, name)
             expected = getattr(expected_call, name)
             if name in ("solver", "dynamical"):

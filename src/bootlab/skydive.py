@@ -55,14 +55,8 @@ class Run(report.DriverLog):
     block_calls = build_field("block_calls")
     gen_first_s = build_field("gen_first_s")
     stall_logged = build_field("stall_logged")
-
-    @property
-    def solve_generations(self):
-        return self.attempt.generations
-
-    @solve_generations.setter
-    def solve_generations(self, generations):
-        self.attempt.generations = generations
+    solve_generations = property(lambda self: self.attempt.generations,
+                                 lambda self, generations: setattr(self.attempt, "generations", generations))
 
     def __init__(self, problem, site, node, run_dir: Path, scratch: Path = None, *,
                  backend: SolverBackend | str | None = "cpu", **backend_options):
@@ -182,8 +176,11 @@ class Run(report.DriverLog):
         return {"node": self.node.host, "nodes": self.node.hosts} if self.node.multi else {"node": self.node.host}
 
     def records(self) -> int:
-        f = self.dir / "solves.jsonl"
-        return sum(1 for l in f.read_text().splitlines() if l.strip()) if f.exists() else 0
+        path = self.dir / "solves.jsonl"
+        if not path.exists():
+            return 0
+        with path.open() as records:
+            return sum(1 for row in records for line in row.splitlines() if line.strip())
 
     def record(self, line: dict, *, preserve_checkpoint: bool = False):
         if self.replay is not None:
@@ -327,12 +324,12 @@ class Run(report.DriverLog):
 
     def _step_failed(self, e, n, x, state, procs, source, retry, generator_fields):
         status = "unfinished" if isinstance(e, execute.Stalled) else "failed"   # stalled: resumable
-        generator_fields = {**generator_fields, **journal.kernel_fields(state)}
         if retry and self.ck_store is not None:
             self.ck_store.jump_layout(source, self.node, procs)
         self.record({"step": n + 1, "x": [x[c] for c in self.p.coords], "verdict": "aborted",
                      "reason": f"{status}: {e}", "procs": procs, **self.where(),
-                     "pmp2sdp": self.sdp_mem, "precision": state["precision"], **generator_fields},
+                     "pmp2sdp": self.sdp_mem, "precision": state["precision"], **generator_fields,
+                     **journal.kernel_fields(state)},
                     preserve_checkpoint=retry is not None)
         if retry:
             self.restore_jump_checkpoint(source, procs)
@@ -351,9 +348,9 @@ class Run(report.DriverLog):
             self.replay = {}
             self.log("Replay only: no physical certification or endpoint")
         history = read_records(self.dir, problem=self.p if resume else None)
-        if self.replay is None and any("replay" in row for row in history):
-            raise ValueError("cannot solve from a replay journal")
         if self.replay is None:
+            if any("replay" in row for row in history):
+                raise ValueError("cannot solve from a replay journal")
             run_identity.single_solver(self.site, self.dir, bind=True)
             run_identity.bind(self.p, self.dir, history)
         execute.prepare_scratch(self.site, self.node, self.dir, self.scratch)
@@ -381,21 +378,18 @@ class Run(report.DriverLog):
                 self.keep_checkpoint()
                 return self.finish("unfinished", "unfinished: max steps", x, n)
             source, retry = plan.source, plan.retry
-            if retry and self.ck_store is not None and not (recorded and completed.get("endpoint")):
+            recovery, completed = completed or {}, None  # only the first iteration can consume a receipt
+            published = recovery.get("endpoint")
+            if retry and self.ck_store is not None and not (recorded and published):
                 self.ck_store.jump_layout(source, self.node, procs)
             state = call_state(self.p, bfgs, boundary_on, threshold)
             self.detail(report.describe_call(n + 1, state))
             where = self.where()
             self.attempt = Attempt()  # also covers recovered receipts and legacy step overrides
-            published = completed and completed.get("endpoint")
-            spectra = completed.get("endpoint_efm") if completed else None
-            receipt_digest = completed.get("record_sha256") if completed and (
-                "solver_mode" in state or "dual_targets" in state) else None
             try:
-                if completed:
+                if recovery:
                     dive, procs, seconds, sdir, center_pmp, where = step_driver.recover_step(
-                        self, completed, n + 1, len(history) + 1)
-                    completed = None
+                        self, recovery, n + 1, len(history) + 1)
                 else:
                     dive, procs, seconds, sdir, center_pmp = self.step(n + 1, x, state, procs)
             except execute.StepFailed as e:
@@ -412,7 +406,9 @@ class Run(report.DriverLog):
                     previous = history[source - 1].get("dual_feedback") if source else None
                     line["dual_feedback"] = feedback(o, state["dual_targets"], dive, self.attempt.low_state, previous)
                 line = policy.decide(line, history, plan, x, self.precision_fields)
-                if receipt_digest is not None and record_digest(line) != receipt_digest:
+                digest = recovery.get("record_sha256")
+                if (digest is not None and ("solver_mode" in state or "dual_targets" in state)
+                        and record_digest(line) != digest):
                     raise execute.SolverFormatError("recovered solve differs from the pending record digest")
             if "jump_note" in line:
                 self.detail(f"step {n + 1}: large steps: {line['jump_note']}; next point {line['jump']} steps ahead")
@@ -454,7 +450,7 @@ class Run(report.DriverLog):
                 continue
             if plan.action is Action.OPTIMAL:
                 return endpoint.finish_optimal(self, n + 1, x, state, dive, line, procs, sdir, center_pmp,
-                                               published, spectra)
+                                               published, recovery.get("endpoint_efm"))
             x_next = moved(x, dive.ext_step, plan.multiplier)
             negative = frac(dive.navigator) < 0
             if o.get("stop_on_negative", False) and negative:
@@ -472,12 +468,10 @@ class Run(report.DriverLog):
             x, n = x_next, n + 1
 
     def precision_fields(self, line: dict, history: list, full: int) -> dict:
-        """A mixed precision record's precision_state, precision_next and precision_note (precision.decide); line
-        has call_iterations and first_call, history the records before it."""
+        """Preserve the omitted sizing gap for v1 receipts and legacy step hooks."""
         effective = self.attempt.effective
-        if effective is None:   # recovered v1 receipt or legacy step hook
-            return precision.decide(line, history, full, self.opts)
-        return precision.decide(line, history, full, self.opts, sizing_gap=effective.sizing_gap)
+        options = {"sizing_gap": effective.sizing_gap} if effective is not None else {}
+        return precision.decide(line, history, full, self.opts, **options)
 
     def restore_jump_checkpoint(self, record: int, procs):
         """Restore the source generation after recording the rejected call."""

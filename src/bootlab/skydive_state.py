@@ -178,8 +178,11 @@ def source_state(coords, history, plan: Transition):
         x = moved(dict(zip(coords, ref["x"])), ref["ext_step"], plan.multiplier)
     else:
         x = dict(zip(coords, history[-1]["x"]))
-    previous = _recover_hessian(history[:plan.source], ref["step"], len(coords))
-    return x, step_bfgs(ref, plan.multiplier, previous)
+    step = ref["step"]
+    bfgs = step_bfgs(ref, plan.multiplier)
+    if not bfgs["prev_hessian"]:  # older records may omit the matrix
+        bfgs["prev_hessian"] = _recover_hessian(history[:plan.source], step, len(coords))
+    return x, bfgs
 
 
 def in_box(x: dict, box_min: list, box_max: list) -> bool:
@@ -196,7 +199,7 @@ def ending(status: str, reason: str, n_bound=None) -> str:
 
 def start_state(problem) -> dict:
     o = problem.run["skydive"]
-    x = dict(zip(problem.coords, [str(v) for v in o["start"]]))
+    x = dict(zip(problem.coords, map(str, o["start"])))
     return {"x": x, "n": 0, "bfgs": {"total_iterations": 0, "first_call": True}, "boundary_on": False, "procs": None}
 
 
@@ -231,29 +234,27 @@ def call_state(problem, bfgs: dict, boundary_on: bool, threshold) -> dict:
     phase = ("travel" if tighten else "finish") if boundary_mode else "finding_minimum"
     effective = gap_threshold(threshold, None if first else bfgs.get("prev_navigator"), tighten)
     mode = DualMu.configured(o)
+    state = dict(bfgs)
     if mode and mode.adaptive:
-        targets = bfgs.get("dual_targets", mode.initial_targets())
+        targets = state["dual_targets"] if "dual_targets" in state else mode.initial_targets()
         if mode.start_upper is not None:
-            bfgs = {**bfgs, "dual_mu_start_upper": mode.start_upper}
-        if mode.relative_entry:
-            bfgs = {**bfgs, "dual_mu_relative_entry": True}
-        if mode.low_handoff:
-            bfgs = {**bfgs, "dual_mu_low_handoff": True}
-        if mode.warm_low:
-            bfgs = {**bfgs, "dual_mu_warm_low": True}
+            state["dual_mu_start_upper"] = mode.start_upper
+        for key in ("dual_mu_relative_entry", "dual_mu_low_handoff", "dual_mu_warm_low"):
+            if o.get(key):
+                state[key] = True
         for key in ("dual_mu_seed_max_shift", "dual_mu_handoff_factor"):
             if key in o:
-                bfgs = {**bfgs, key: str(o[key])}
+                state[key] = str(o[key])
         mode = resolve(mode, targets)
-        bfgs = {**bfgs, "dual_targets": targets}
+        state["dual_targets"] = targets
         if mode and mode.stable_centering:
-            bfgs["dual_mu_stable_centering"] = True
+            state["dual_mu_stable_centering"] = True
             if mode.beta_mode:
-                bfgs["dual_mu_beta_mode"] = mode.beta_mode
+                state["dual_mu_beta_mode"] = mode.beta_mode
             if mode.profile != "legacy":
-                bfgs["dual_mu_profile"] = mode.profile
-    elif "dual_targets" in bfgs:
-        bfgs = {k: v for k, v in bfgs.items() if k != "dual_targets"}
+                state["dual_mu_profile"] = mode.profile
+    else:
+        state.pop("dual_targets", None)
     if mode:
         limit, ref_name = mode.upper, "none (fixed)"
         # The legacy seven-digit formatter can round a tightened threshold up to the low target.
@@ -261,22 +262,24 @@ def call_state(problem, bfgs: dict, boundary_on: bool, threshold) -> dict:
             effective = str(threshold)
     elif first:
         limit = str(o["gap_upper_limit"])
-    elif inputs.track_c(o) is not None:
-        limit = tracked_gap_limit(o["gap_upper_limit"], inputs.track_c(o),
+    elif (c := inputs.track_c(o)) is not None:
+        limit = tracked_gap_limit(o["gap_upper_limit"], c,
                                   o.get("gap_upper_limit_track_floor", TRACK_KAPPA) if n_ref is not None else "0",
                                   bfgs.get("prev_navigator"), n_ref if n_ref is not None else "0")
     else:
         limit = "0" if o.get("gap_upper_limit_first_only", True) else str(o["gap_upper_limit"])
-    direction = [str(v) for v in inputs.boundary_direction(problem.run)]
+    direction = list(map(str, inputs.boundary_direction(problem.run)))
     active = boundary_on or not o.get("find_boundary_direction") or not o.get("find_boundary_when_allowed", True)
     guess = o.get("hessian_guess", [])
-    return {**bfgs, **kernel_identity(problem), "gap_upper_limit": limit, **({"solver_mode": mode.settings()} if mode else {}),
-            "boundary_direction": direction if direction and active else None,
-            "box_min": [str(v) for v in o["box_min"]], "box_max": [str(v) for v in o["box_max"]],
-            "hessian_guess": [str(guess[i]) if i == j else "0" for i in range(k) for j in range(k)] if guess else None,
-            "gap_threshold": effective,
-            "gap_limit_reference": ref_name, "gap_threshold_tightened": tighten, "gap_phase": phase,
-            "precision": call_precision(problem, bfgs)}
+    state.update(kernel_identity(problem), gap_upper_limit=limit)
+    if mode:
+        state["solver_mode"] = mode.settings()
+    state.update(boundary_direction=direction if direction and active else None,
+                 box_min=list(map(str, o["box_min"])), box_max=list(map(str, o["box_max"])),
+                 hessian_guess=[str(guess[i]) if i == j else "0" for i in range(k) for j in range(k)] if guess else None,
+                 gap_threshold=effective, gap_limit_reference=ref_name, gap_threshold_tightened=tighten,
+                 gap_phase=phase, precision=call_precision(problem, state))
+    return state
 
 
 def bounded_jump(line, history, x, box_min, box_max, cooldown=None, *, profile=None):

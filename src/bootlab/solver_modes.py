@@ -204,7 +204,8 @@ def preflight_program(problem, site, *, probe=False):
 
 # Accept complete option names only. Boost long-option guessing, paramFile and
 # duplicate paths must never override an argument owned by the driver.
-_SOLVER = set(solver_defaults(1)) | {"precision", "maxRuntime", "maxSharedMemory", "minPrimalStep", "minDualStep"}
+_SOLVER = set(solver_defaults(1)) | {
+    "precision", "maxRuntime", "maxSharedMemory", "minPrimalStep", "minDualStep", "centeringRThreshold"}
 _DYNAMICAL = (set(DYNAMICAL_DEFAULTS) - {"finiteDualityGapTarget", "maxClimbingSteps"}) | _BETA
 _STABLE = {"stableDualCentering", "dualSeedDirectory", "dualHandoffThreshold", "dualBetaMode", "dualMuProfile"}
 MODE_OPTIONS = _STABLE | _BETA | set(DYNAMICAL_DEFAULTS) | {
@@ -214,6 +215,13 @@ MODE_OPTIONS = _STABLE | _BETA | set(DYNAMICAL_DEFAULTS) | {
 def stable_option(key):
     """Boost also accepts unambiguous prefixes and --name=value."""
     return any(name.startswith(key.partition("=")[0]) for name in _STABLE)
+
+
+def _unsupported(solver, dyn, allowed_dyn):
+    for section, values, allowed in (("solver", solver, _SOLVER), ("dynamical", dyn, allowed_dyn)):
+        for key, value in values.items():
+            if key not in allowed or not isinstance(value, (str, int)) or str(value).lstrip().startswith("--"):
+                yield section, key, value
 
 
 def sparse_option_errors(run, solver, dyn, builtin):
@@ -238,11 +246,8 @@ def sparse_option_errors(run, solver, dyn, builtin):
     # Single-mu normally forwards arbitrary native flags. On the sparse binary
     # apply the same ownership rules as a paired call (including paramFile).
     if not o.get("dual_mu"):
-        for section, values, allowed in (("solver", solver, _SOLVER | {"centeringRThreshold"}),
-                                         ("dynamical", dyn, _DYNAMICAL | {"freezeOnNegative"})):
-            for key, value in values.items():
-                if key not in allowed or not isinstance(value, (str, int)) or str(value).lstrip().startswith("--"):
-                    errors.append(f"sparse_perturbations: unsupported or driver-managed [{section}] {key}")
+        for section, key, _ in _unsupported(solver, dyn, _DYNAMICAL | {"freezeOnNegative"}):
+            errors.append(f"sparse_perturbations: unsupported or driver-managed [{section}] {key}")
     return errors
 
 
@@ -262,14 +267,15 @@ def option_errors(run, *, generated=None, builtin=False):
         errors.append("beta scan options require Skydive")
     if type(o.get("dual_mu", False)) is not bool:
         return ["[skydive] dual_mu must be true or false"]
-    if type(o.get("dual_mu_adaptive", False)) is not bool:
-        errors.append("[skydive] dual_mu_adaptive must be true or false")
-    elif o.get("dual_mu_adaptive") and not o.get("dual_mu"):
-        errors.append("dual_mu_adaptive requires dual_mu")
-    if type(o.get("dual_mu_stable_centering", False)) is not bool:
-        errors.append("[skydive] dual_mu_stable_centering must be true or false")
-    elif o.get("dual_mu_stable_centering") and not o.get("dual_mu_adaptive"):
-        errors.append("dual_mu_stable_centering requires dual_mu_adaptive")
+
+    def require_switch(name, prerequisite):
+        if type(o.get(name, False)) is not bool:
+            errors.append(f"[skydive] {name} must be true or false")
+        elif o.get(name) and not o.get(prerequisite):
+            errors.append(f"{name} requires {prerequisite}")
+
+    require_switch("dual_mu_adaptive", "dual_mu")
+    require_switch("dual_mu_stable_centering", "dual_mu_adaptive")
     beta_mode = o.get("dual_mu_beta_mode", 0)
     if type(beta_mode) is not int or beta_mode not in (0, 1, 2):
         errors.append("dual_mu_beta_mode must be the integer 0, 1 or 2")
@@ -288,14 +294,10 @@ def option_errors(run, *, generated=None, builtin=False):
                 errors.append("dual_mu_profile requires staged dual_mu with stable centering")
             if beta_mode:
                 errors.append("dual_mu_beta_mode requires an omitted or legacy dual_mu_profile")
-    for name in ("dual_mu_low_handoff", "dual_mu_warm_low"):
-        if type(o.get(name, False)) is not bool:
-            errors.append(f"[skydive] {name} must be true or false")
-        elif o.get(name) and not o.get("dual_mu_stable_centering"):
-            errors.append(f"{name} requires dual_mu_stable_centering")
-    if "dual_mu_start_upper" in o:
-        if not _positive(o["dual_mu_start_upper"]) or not o.get("dual_mu_stable_centering"):
-            errors.append("dual_mu_start_upper requires a positive decimal and dual_mu_stable_centering")
+    require_switch("dual_mu_low_handoff", "dual_mu_stable_centering")
+    require_switch("dual_mu_warm_low", "dual_mu_stable_centering")
+    if "dual_mu_start_upper" in o and (not _positive(o["dual_mu_start_upper"]) or not o.get("dual_mu_stable_centering")):
+        errors.append("dual_mu_start_upper requires a positive decimal and dual_mu_stable_centering")
     if type(o.get("dual_mu_relative_entry", False)) is not bool:
         errors.append("dual_mu_relative_entry must be true or false")
     elif o.get("dual_mu_relative_entry") and "dual_mu_start_upper" not in o:
@@ -307,13 +309,13 @@ def option_errors(run, *, generated=None, builtin=False):
             not o.get("dual_mu_low_handoff") or not _positive(o["dual_mu_handoff_factor"])
             or _decimal(o["dual_mu_handoff_factor"]) > 100):
         errors.append("dual_mu_handoff_factor requires dual_mu_low_handoff and 0 < factor <= 100")
-    staged = staged_dual(o)
-    if staged and builtin:
-        errors.append("staged dual_mu requires a navigator run")
-    if staged and (o.get("mixed_precision") or o.get("large_steps") or o.get("stop_on_negative")):
-        errors.append("staged dual_mu requires fixed precision, unit hops and normal optimality checks")
-    if staged and o.get("gap_threshold_tighten", True):
-        errors.append("staged dual_mu requires gap_threshold_tighten = false")
+    if staged_dual(o):
+        if builtin:
+            errors.append("staged dual_mu requires a navigator run")
+        if o.get("mixed_precision") or o.get("large_steps") or o.get("stop_on_negative"):
+            errors.append("staged dual_mu requires fixed precision, unit hops and normal optimality checks")
+        if o.get("gap_threshold_tighten", True):
+            errors.append("staged dual_mu requires gap_threshold_tighten = false")
     for key in merged.keys() | dyn.keys():
         if "freezeOnNegative".startswith(key.partition("=")[0]) and (key in merged or key != "freezeOnNegative"):
             errors.append("use the full freezeOnNegative name in [dynamical] only")
@@ -340,11 +342,8 @@ def option_errors(run, *, generated=None, builtin=False):
         errors.append("dual_mu does not support find_boundary_direction")
     if "dual_mu_solver" in o and (not isinstance(o["dual_mu_solver"], str) or not o["dual_mu_solver"].strip()):
         errors.append("dual_mu_solver must name the executable declared by the site")
-    for section, values, allowed in (("solver", merged, _SOLVER | {"centeringRThreshold"}),
-                                     ("dynamical", dyn, _DYNAMICAL)):
-        for key, value in values.items():
-            if key not in allowed or not isinstance(value, (str, int)) or str(value).lstrip().startswith("--"):
-                errors.append(f"dual_mu: unsupported or driver-managed [{section}] {key} = {value!r}")
+    for section, key, value in _unsupported(merged, dyn, _DYNAMICAL):
+        errors.append(f"dual_mu: unsupported or driver-managed [{section}] {key} = {value!r}")
     reduction = merged.get("stepLengthReduction", SOLVER_COMMON["stepLengthReduction"])
     if not _positive(reduction) or Decimal(reduction) >= 1:
         errors.append("dual_mu requires 0 < stepLengthReduction < 1 to stay inside the PSD cone")

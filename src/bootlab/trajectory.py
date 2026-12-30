@@ -37,10 +37,17 @@ def origin(history: list, before: int = None) -> tuple:
     return 0, None
 
 
+def incoming(history, before=None):
+    """Source record, pending retry and actual multiplier entering a call."""
+    source, retry = origin(history, before)
+    if not source:
+        return 0, None, 1
+    return source, retry, retry["m"] if retry else history[source - 1].get("jump", 1)
+
+
 def after_jump(history: list, k: int) -> bool:
     """The call at zero-based index k in the raw history started more than one step ahead."""
-    source, retry = origin(history, k)
-    return bool(source) and (retry["m"] if retry else history[source - 1].get("jump", 1)) > 1
+    return incoming(history, k)[2] > 1
 
 
 def state_records(history: list) -> list:
@@ -110,10 +117,7 @@ def transition(history: list, full: int | None = None) -> Transition:
     """Interpret a committed prefix identically in the live driver and on resume."""
     if not history:
         return Transition(Action.START, 0, None, 1, (0, False))
-    source, retry = origin(history)
-    multiplier = history[source - 1].get("jump", 1) if source else 1
-    if retry:
-        multiplier = retry["m"]
+    source, retry, multiplier = incoming(history)
     last = history[-1]
     selected = action(last, full, retry)
     if last.get("verdict") == "optimal":

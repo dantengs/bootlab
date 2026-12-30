@@ -46,7 +46,6 @@ def append_record(run_dir: Path, line: dict):
 
 def solve_record(step, point, state, dive, *, procs, where, seconds, memory, generator, track_calls):
     """Build the journal row before jump and precision decisions, preserving v1 field order."""
-    ref_name, tighten, phase = (state[k] for k in ("gap_limit_reference", "gap_threshold_tightened", "gap_phase"))
     iterations, unknown = record_iterations(dive, state["total_iterations"])
     line = {"step": step, "x": point, "verdict": dive.verdict, "reason": dive.reason,
             "navigator": dive.navigator, "primal": dive.primal, "dual": dive.dual, "gap": dive.gap,
@@ -54,8 +53,8 @@ def solve_record(step, point, state, dive, *, procs, where, seconds, memory, gen
             "iterations": iterations, **({"iterations_unknown": unknown} if unknown else {}),
             "alpha_p": dive.alpha_p, "alpha_d": dive.alpha_d, "beta": dive.beta,
             "climbed": dive.climbed, "find_minimum": dive.find_minimum,
-            "gap_upper_limit": state["gap_upper_limit"], "gap_threshold": state["gap_threshold"],
-            "gap_limit_reference": ref_name, "gap_threshold_tightened": tighten, "gap_phase": phase,
+            **{k: state[k] for k in ("gap_upper_limit", "gap_threshold", "gap_limit_reference",
+                                     "gap_threshold_tightened", "gap_phase")},
             "boundary_on": bool(state["boundary_direction"]),
             "procs": procs, **where, "seconds": seconds, "pmp2sdp": memory,
             "precision": state["precision"], **generator}
@@ -66,13 +65,8 @@ def solve_record(step, point, state, dive, *, procs, where, seconds, memory, gen
         line["solver_mode"] = state["solver_mode"]
         if state.get("dual_mu_stable_centering"):
             line["dual_mu_stable_centering"] = True
-            if "dual_mu_beta_mode" in state:
-                line["dual_mu_beta_mode"] = state["dual_mu_beta_mode"]
-            if "dual_mu_profile" in state:
-                line["dual_mu_profile"] = state["dual_mu_profile"]
-    for key in STAGED_KEYS:
-        if key in state:
-            line[key] = state[key]
+            line.update((k, state[k]) for k in ("dual_mu_beta_mode", "dual_mu_profile") if k in state)
+    line.update((k, state[k]) for k in STAGED_KEYS if k in state)
     if "dual_targets" in state and dive.verdict == "stepped":
         line["dual_mu_adaptive"] = True  # distinguish a missing update from a pre-adaptive row
     if track_calls:
@@ -339,8 +333,7 @@ def record_iterations(dive, before: int) -> tuple:
 def resume_iterations(lines: list) -> tuple:
     """(total, warning) for a resume: the cumulative count of the last record that has one (aborted calls
     count, record_iterations); a last aborted record with its iterations unknown is passed, with a warning."""
-    counted = [l for l in lines if l.get("iterations") is not None]
-    total = counted[-1]["iterations"] if counted else 0
+    total = next((row["iterations"] for row in reversed(lines) if row.get("iterations") is not None), 0)
     last = lines[-1]
     if last.get("iterations_unknown"):
         return total, (f"the last call's iterations are unknown ({last['iterations_unknown']}): the cumulative "
@@ -364,11 +357,10 @@ def physical_record(line: dict, problem) -> bool:
     if type(line.get("procs")) is not int or line["procs"] < 1:
         return False
     # Strategy switches may have changed since this row was committed.
-    if "precision_next" in line and (type(line["precision_next"]) is not int or line["precision_next"] < 1):
-        return False
+    for key in ("precision_next", "jump"):
+        if key in line and (type(line[key]) is not int or line[key] < 1):
+            return False
     if "precision_state" in line and "jump_retry" not in line and "precision_next" not in line:
-        return False
-    if "jump" in line and (type(line["jump"]) is not int or line["jump"] < 1):
         return False
     fields = ("verdict", "reason", "iterations", "primal", "dual", "gap", "navigator", "ext_step", "gradient", "hessian")
     return complete_dive(solver_io.Dive(**{key: line.get(key) for key in fields}), dimension, 0)
@@ -409,8 +401,8 @@ def _check_adaptive_source(problem, run_dir, lines):
                 raise ValueError("record digest mismatch")
             if saved["call"]["inputs"] != solve_inputs(problem):
                 return  # do not reinterpret a verified decision with changed run controls
-        previous = next((r.get("dual_feedback") for r in reversed(lines[:source - 1])
-                         if trajectory.accepted_step(r)), None)
+        previous = next((lines[i].get("dual_feedback") for i in range(source - 2, -1, -1)
+                         if trajectory.accepted_step(lines[i])), None)
         if previous is None and "dual_feedback" not in row and "dual_mu_adaptive" not in row:
             return  # legacy source without a retained receipt
         controls = dict(opts)
@@ -519,10 +511,12 @@ def resume_state(problem, run_dir: Path, hot: bool, *, lines=None) -> dict:
                      "boundary_navigator": b["navigator"] if b else None, "boundary_step": b["step"] if b else None})
     else:
         x = dict(zip(problem.coords, last["x"]))
-    decision = next((row for _, row in reversed(trajectory.state_records(lines)) if "precision_next" in row), {})
     # Even a fixed-precision optimum without a precision_next must be re-solved at full.
-    bfgs["precision"] = (problem.solver_precision() if last["verdict"] == "optimal"
-                         and problem.run["skydive"].get("mixed_precision") else next_precision(problem, decision))
+    if last["verdict"] == "optimal" and problem.run["skydive"].get("mixed_precision"):
+        bfgs["precision"] = problem.solver_precision()
+    else:
+        decision = next((row for _, row in reversed(trajectory.state_records(lines)) if "precision_next" in row), {})
+        bfgs["precision"] = next_precision(problem, decision)
     sdp_mem = next((l["pmp2sdp"] for l in reversed(lines) if l.get("pmp2sdp")), None)
     procs = last.get("procs")
     if retry and procs is None:

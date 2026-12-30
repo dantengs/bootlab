@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .checkpoint_store import CheckpointStore, convert_rank_file, limbs, rank_files
 from .errors import SolverFormatError
-from .trajectory import accepted_step, after_jump, origin, state_records
+from .trajectory import accepted_step, after_jump, incoming, origin, state_records
 
 _FROM_RECORD = object()
 LADDER = (384, 512, 768, 1024)
@@ -58,23 +58,23 @@ def choose(full: int, gap, margin: float = MARGIN) -> int:
 
 
 def health(line: dict, history: list):
-    """Why the call of record `line` (after the records `history`) asks for full precision, or None: it was
-    aborted; findMinimumQ is True after a stepped record where it was False (the path left the allowed region: from
-    False to True; the other way, entering the region, is a Skydive run's usual path); or a call that
-    neither climbed, started cold nor
-    started a large step ahead (after_jump) made more than max(4, 2 x the median of the last 5 such stepped
-    calls) iterations (no check without such calls). The navigator's sign is not checked (it changes near the
-    boundary), climbing calls are not, nor the recovery after a large step (its own budget)."""
+    """Return the reason to confirm a call at full precision, or None."""
+    return _health_at(line, history, len(history))
+
+
+def _health_at(line, history, end):
+    """Use the raw prefix before end, without copying it for each historical decision."""
     if line["verdict"] == "aborted":
         return f"aborted at {line['precision']} bits"
-    source, _ = origin(history)
+    source, _, multiplier = incoming(history, end)
     if source and history[source - 1].get("find_minimum") is False and line.get("find_minimum") is True:
         return "findMinimumQ changed to True (left the allowed region)"
     it = line.get("call_iterations")
-    if it is None or line["climbed"] or line.get("first_call") or after_jump(history, len(history)):
+    if it is None or line["climbed"] or line.get("first_call") or multiplier > 1:
         return None
+    # Cold starts, climbs and landings after jumps have separate iteration budgets.
     usual = []
-    for k in range(len(history) - 1, -1, -1):
+    for k in range(end - 1, -1, -1):
         rec = history[k]
         if (accepted_step(rec) and not rec.get("climbed") and not rec.get("first_call")
                 and rec.get("call_iterations") is not None and not after_jump(history, k)):
@@ -118,7 +118,7 @@ def returns(history: list, full: int, *, calls=None) -> list:
         previous = state_of(prev, full)
         # A healthy confirmation can itself complete a streak of one. Reproducing the
         # low call's failure at full precision has always returned without using a slot.
-        if previous == "high" or (previous == "confirm" and health(rec, history[:index]) is None):
+        if previous == "high" or (previous == "confirm" and _health_at(rec, history, index) is None):
             back.append(k)
     return back
 
@@ -132,24 +132,18 @@ def healthy_in_a_row(history: list, calls: list, full: int) -> int:
         if rec.get("precision", full) != full or (prev and state_of(prev, full) not in ("confirm", "high")):
             count = 0
         elif not rec.get("climbed"):
-            count = count + 1 if health(rec, history[:k]) is None else 0
+            count = count + 1 if _health_at(rec, history, k) is None else 0
         prev = rec
     return count
 
 
 def decide(line: dict, history: list, full: int, opts: dict = None, *, sizing_gap=_FROM_RECORD) -> dict:
-    """precision_state, precision_next and (when either changes) precision_note after the call of record `line`;
-    history: the run's records before it; opts: [skydive] (precision_return_after, _limit, _margin).
-    Only callers omitting sizing_gap use the v1 record's gap. A backend may explicitly report zero or None.
-    - low: a failed health check asks for confirm, or for locked within RECENT calls of a return; an optimal call is
-      solved again at full precision (locked: the end); the ladder's choice at this gap otherwise, locked when that
-      is full.
-    - confirm (this call was the one before, again at full): it fails the check too: the path's own behaviour, low
-      again at the ladder's choice; it passes: high.
-    - high: locked when the run has returned precision_return_limit times or no lower precision keeps MARGIN +
-      precision_return_margin digits at this gap; low at that precision after precision_return_after healthy calls
-      in a row.
-    - locked stays."""
+    """Choose the next precision and record the reason for any change.
+
+    Omitted sizing_gap uses the historical gap. An explicit zero or None comes from the backend.
+    A suspect low call needs full confirmation. A healthy streak at full can return to low
+    within the configured budget, while locked always stays at full precision.
+    """
     o = opts or {}
     after = o.get("precision_return_after", RETURN_AFTER)
     limit = o.get("precision_return_limit", RETURN_LIMIT)
@@ -157,8 +151,7 @@ def decide(line: dict, history: list, full: int, opts: dict = None, *, sizing_ga
     bits = line["precision"]
     gap = line.get("gap") if sizing_gap is _FROM_RECORD else sizing_gap
     calls = state_records(history)
-    decisions = [rec for _, rec in calls]
-    state = state_of(decisions[-1], full) if decisions else "high"
+    state = state_of(calls[-1][1], full) if calls else "high"
 
     def out(s, p, note=None):
         return {"precision_state": s, "precision_next": p, **({"precision_note": note} if note else {})}
@@ -173,8 +166,8 @@ def decide(line: dict, history: list, full: int, opts: dict = None, *, sizing_ga
         why = health(line, history)
         if why:
             back = returns(history, full, calls=calls)
-            if back and len(decisions) - back[-1] <= RECENT:
-                return out("locked", full, f"{why}, {len(decisions) - back[-1]} calls after going back down to {bits} "
+            if back and len(calls) - back[-1] <= RECENT:
+                return out("locked", full, f"{why}, {len(calls) - back[-1]} calls after going back down to {bits} "
                                            f"bits: locked at full precision")
             return out("confirm", full, f"{why}: the same call again at full precision, from the generation before it")
         want = choose(full, gap)
@@ -188,7 +181,7 @@ def decide(line: dict, history: list, full: int, opts: dict = None, *, sizing_ga
             return out("low", want, f"gap {gap}: {bits} bits keep {digits_kept(bits, gap):.0f} digits, below {MARGIN}")
         return out("low", bits)
     if state == "confirm":
-        low = decisions[-1]
+        low = calls[-1][1]
         why = health(line, history)
         if not why and after > 1:
             return out("high", full, f"healthy at full precision where {low['precision']} bits were not: the "

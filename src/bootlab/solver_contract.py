@@ -27,6 +27,12 @@ def sizing_gap(gap, limit=None):
     raise SolverFormatError(f"invalid sizing gap {gap!r}")
 
 
+# The ordered state passed to run_dynamical_sdp. Driver-only fields stay on the request.
+_REQUIRED_STATE = ("gap_upper_limit", "box_min", "box_max", "total_iterations")
+_OPTIONAL_STATE = ("boundary_direction", "prev_step", "prev_gradient", "prev_hessian", "hessian_guess")
+SOLVER_STATE = _REQUIRED_STATE + _OPTIONAL_STATE
+
+
 @dataclass
 class SolveRequest:
     coords: tuple[str, ...]
@@ -68,11 +74,8 @@ class SolveRequest:
         """Capture the resolved inputs of Run.step at its call to run_dynamical_sdp."""
         return cls(coords=tuple(coords), x=tuple(x[c] for c in coords), center=center, neighbors=tuple(neighbors),
                    out_dir=out_dir, checkpoint=checkpoint, log=log, procs=procs, solver=solver, dynamical=dynamical,
-                   gap_upper_limit=state["gap_upper_limit"], box_min=state["box_min"], box_max=state["box_max"],
-                   total_iterations=state["total_iterations"], first_call=state.get("first_call", False),
-                   boundary_direction=state.get("boundary_direction"), prev_step=state.get("prev_step"),
-                   prev_gradient=state.get("prev_gradient"), prev_hessian=state.get("prev_hessian"),
-                   hessian_guess=state.get("hessian_guess"), read_stderr=read_stderr,
+                   **{k: state[k] for k in _REQUIRED_STATE}, first_call=state.get("first_call", False),
+                   **{k: state.get(k) for k in _OPTIONAL_STATE}, read_stderr=read_stderr,
                    dual_targets=state.get("dual_targets"))
 
 
