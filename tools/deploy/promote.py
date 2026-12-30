@@ -302,6 +302,8 @@ def _switch(prod_root, archive, public_root, expected_commit, items, lock_file, 
         stage = _make_stage_dir(prod_root, archive, prefix=prefix)
         source = archive if restoring else stage
         exchanged, placed, stashed = [], [], []
+        archived = set()
+        errors = []
         try:
             if not restoring:
                 for item in selected:
@@ -333,6 +335,7 @@ def _switch(prod_root, archive, public_root, expected_commit, items, lock_file, 
                 archive.mkdir(parents=True, exist_ok=True)
                 for item in swappable:
                     _move_entry(stage / item, archive / item)
+                    archived.add(item)
             if not restoring and placed:
                 manifest.write_text(json.dumps({"added": placed}, indent=2) + "\n", encoding="utf-8")
             elif manifest.exists():
@@ -346,7 +349,6 @@ def _switch(prod_root, archive, public_root, expected_commit, items, lock_file, 
             result["signature"] = expected
             return result
         except Exception as exc:
-            errors = []
             for item in reversed(stashed):
                 try:
                     if _lexists(stage / item):
@@ -362,15 +364,19 @@ def _switch(prod_root, archive, public_root, expected_commit, items, lock_file, 
                     errors.append(f"{what} {item}: {error}")
             for item in reversed(exchanged):
                 try:
+                    # A late archive or manifest failure may leave old files on another filesystem.
+                    if item in archived:
+                        _move_entry(archive / item, stage / item)
                     exchange(prod_root / item, source / item)
                 except Exception as error:
                     errors.append(f"revert exchange {item}: {error}")
             if errors:
                 what = "rollback revert errors" if restoring else "rollback errors"
-                raise PromoteError(f"{exc}; {what}: {'; '.join(errors)}") from exc
+                raise PromoteError(f"{exc}; {what}: {'; '.join(errors)}; retained {stage}") from exc
             raise
         finally:
-            shutil.rmtree(stage, ignore_errors=True)
+            if not errors:
+                shutil.rmtree(stage, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:

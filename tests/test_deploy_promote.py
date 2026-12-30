@@ -174,6 +174,49 @@ class PromoteTests(unittest.TestCase):
                     promote.activate(prod, rel, arch, items="sites,src,COMMIT")
             self.assertEqual(promote.signature(prod), sig_v1)
 
+    def test_archive_and_manifest_failures_restore_live_items(self):
+        for failure in ("archive", "manifest"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as d:
+                base = Path(d)
+                prod, rel, arch = base / "prod", base / "release", base / "archive"
+                _populate_tree(prod, "v1")
+                _populate_tree(rel, "v2", include_release_json=True)
+                before = promote.signature(prod)
+                move = promote._move_entry
+
+                def fail_second_archive_move(src, dst):
+                    if dst == arch / "src":
+                        raise OSError("archive full")
+                    move(src, dst)
+
+                if failure == "archive":
+                    fault = mock.patch.object(promote, "_move_entry", fail_second_archive_move)
+                else:
+                    fault = mock.patch.object(Path, "write_text", side_effect=OSError("manifest full"))
+                with exchange_ctx(base), fault, self.assertRaisesRegex(OSError, failure + " full"):
+                    promote.activate(prod, rel, arch, items="sites,src,COMMIT,DEPLOYED.release.json")
+                self.assertEqual(promote.signature(prod), before)
+
+    def test_failed_revert_keeps_the_original_for_recovery(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            prod, rel = base / "prod", base / "release"
+            _populate_tree(prod, "v1")
+            _populate_tree(rel, "v2")
+            original = promote.signature(prod / "sites")
+
+            def fail_after_first(src, dst):
+                if src == prod / "sites" or dst == prod / "src":
+                    raise OSError("swap failed")
+                python_exchange(src, dst)
+
+            with mock.patch.object(promote, "exchange", fail_after_first), self.assertRaisesRegex(
+                    promote.PromoteError, "retained") as error:
+                promote.activate(prod, rel, base / "archive", items="sites,src")
+            stage, = base.glob(".promote-stage-*")
+            self.assertIn(str(stage), str(error.exception))
+            self.assertEqual(promote.signature(stage / "sites"), original)
+
     def test_cli_roundtrip_with_mocked_exchange(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d)
