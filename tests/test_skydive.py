@@ -1649,6 +1649,13 @@ class Loop(unittest.TestCase):
         self.assertEqual(skydive.optimal_ending("1e-8", "-2e-8", True, execute.PRIMAL_DUAL_OPTIMAL, "3e-8", "1e-6"),
                          ("converged", "boundary"))
         optimal_reason = execute.PRIMAL_DUAL_OPTIMAL
+        # The boundary requires a strict gap. Ordinary optima allow equality.
+        self.assertEqual(skydive.optimal_ending("1e-8", "-2e-8", True, optimal_reason, "3e-8", "3e-8"),
+                         ("stopped", "stopped: boundary gap not certified"))
+        self.assertEqual(skydive.optimal_ending("4e-8", "1e-8", True, optimal_reason, "3e-8", "3e-8"),
+                         ("converged", "excluded"))
+        self.assertEqual(skydive.optimal_ending("1e-8", "-2e-8", True, optimal_reason, "3e-8", "3e-8", builtin=True),
+                         ("converged", "optimum"))
         for primal, dual, reason, threshold in (("1e-8", "-2e-8", None, "1e-6"),
                                                 ("1e-8", "-2e-8", optimal_reason, None),
                                                 (None, "-2e-8", optimal_reason, "1e-6"),

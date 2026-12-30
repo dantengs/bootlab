@@ -19,8 +19,8 @@ def resolve(base, targets):
     if not isinstance(targets, dict) or set(targets) != {"high_gap", "low_gap"} or not finite_values(targets.values()):
         raise SolverFormatError("missing adaptive dual-mu targets")
     high, low = targets["high_gap"], targets["low_gap"]
-    if not (frac(base.high) <= frac(high) <= frac(ADAPTIVE_HIGH_CAP)
-            and frac(base.low) <= frac(low) <= frac(high) / 100):
+    if not (frac(base.high) <= (upper := frac(high)) <= frac(ADAPTIVE_HIGH_CAP)
+            and frac(base.low) <= frac(low) <= upper / 100):
         raise SolverFormatError("adaptive dual-mu targets outside configured range")
     return replace(base, high=high, low=low)
 
@@ -45,8 +45,9 @@ def read_low_state(log, low, centering, solver):
     prefix = "finite-mu low_state "
     try:
         line, = [s[len(prefix):] for s in log.read_text().splitlines() if s.startswith(prefix)]
-        fields = dict(token.split("=", 1) for token in line.split())
-        if len(line.split()) != len(LOW_FIELDS):
+        tokens = line.split()
+        fields = dict(token.split("=", 1) for token in tokens)
+        if len(tokens) != len(LOW_FIELDS):
             raise ValueError("invalid field list")
         validate_low_state(fields, low, centering, solver)
         return fields
@@ -110,13 +111,13 @@ def feedback(opts, targets, dive, low, previous=None):
         if low or not finite_values([dive.primal, dive.dual, dive.gap]):
             raise SolverFormatError("invalid single-mu lead evidence")
         p, d = frac(dive.primal), frac(dive.dual)
-        if p < d or frac(dive.gap) < 0:
+        if p < d or (gap := frac(dive.gap)) < 0:
             raise SolverFormatError("inverted lead interval")
         if p > frac(base.start_upper):
             return {"next": LEAD, "reason": "above_upper"}
         if p < 0:
             return {"next": SINGLE, "reason": "negative"}
-        high = max(frac(base.high), min(frac(ADAPTIVE_HIGH_CAP), frac(dive.gap)))
+        high = max(frac(base.high), min(frac(ADAPTIVE_HIGH_CAP), gap))
         entry = base.low
         # A lead has no measured low center yet. Use a positive lower bound
         # only for the initial target. Subsequent low targets can only tighten.
@@ -131,7 +132,6 @@ def feedback(opts, targets, dive, low, previous=None):
     if p < d:
         raise SolverFormatError("inverted adaptive low interval")
     floor = frac(base.low)
-    scale = min(abs(p), abs(d))
     # A wide interval crossing zero first requests a tight low solve. The
     # transition is a search decision only. Certification stays in the normal solver.
     if p < 0 or (frac(mode.low) == floor and d <= base.handoff_threshold):
@@ -141,10 +141,11 @@ def feedback(opts, targets, dive, low, previous=None):
     alpha = min(frac(dive.alpha_p), frac(dive.alpha_d))
     if isinstance(previous, dict) and previous.get("reason") == "enter_dual":
         previous = None  # No low interval exists for the single-mu source.
-    hold = _hold_growth(dive, p, d, previous) if mode.stable_centering and alpha < frac("0.1") else None
+    grow = alpha < frac("0.1")
+    hold = _hold_growth(dive, p, d, previous) if mode.stable_centering and grow else None
     # The first centering beta is target/current. Large upward jumps can
     # stall the warm Newton solve before it gets to the new target.
-    if not hold and alpha < frac("0.1"):
+    if grow and not hold:
         high *= 4 if alpha < frac("0.01") else 2
     elif alpha > frac("0.8"):
         high /= 2
@@ -156,9 +157,8 @@ def feedback(opts, targets, dive, low, previous=None):
     if d <= 0:
         proposal = floor
     else:
-        width = max(p - d, frac(low["trace"]))
-        goal = scale * frac(low["trace"]) / (100 * width)
-        proposal = _decade_below(goal)
+        trace = frac(low["trace"])
+        proposal = _decade_below(d * trace / (100 * max(p - d, trace)))
     low_next = max(floor, min(proposal, high / 100))
     if mode.stable_centering:
         # Preserve the low BFGS surface across high-trace increases. A legacy

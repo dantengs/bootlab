@@ -203,6 +203,9 @@ dual-cache after mu=4.99e-12 R=1e-15
 """
         log.write_text(valid)
         check_hop(log, dive, 512, mode, "1e-20")
+        # A bad primal step is reported before parsing the malformed dual step.
+        with self.assertRaisesRegex(SolverFormatError, "inconsistent high/low state or damping"):
+            check_hop(log, replace(dive, alpha_p="-1", alpha_d="0.1_"), 512, mode, "1e-20")
         with self.assertRaisesRegex(SolverFormatError, "beta=1"):
             check_hop(log, replace(dive, beta="0.4"), 512, mode, "1e-20")
         with self.assertRaisesRegex(SolverFormatError, "dualStepSize"):

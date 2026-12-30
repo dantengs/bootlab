@@ -102,7 +102,7 @@ def assess(raw: dict | None, solver: dict, decide: str, *, exit_code: int = 0,
         return "aborted", f"failed: sdpb exit {exit_code}"
     if not isinstance(raw, dict):
         return "aborted", "failed: sdpb exit 0, no out.txt"
-    if not _complete(raw):
+    if not sigterm and not _complete(raw):
         return "aborted", "failed: incomplete or invalid out.txt"
     reason = raw["terminateReason"]
     if decide == "jump" and (reason in _STOPS or reason in ("SIGTERM signal received", "maxRuntime exceeded")):

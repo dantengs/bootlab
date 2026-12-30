@@ -26,12 +26,12 @@ _KV = re.compile(r'^\s*([A-Za-z][A-Za-z ]*?)\s*=\s*"?(.*?)"?\s*;?\s*$')
 def read_kv(path: Path) -> dict:
     out = {}
     for line in path.read_text().splitlines():
-        m = _KV.match(line)
-        if m:
-            if m[1] in out and m[1] in ("terminateReason", "primalObjective", "dualObjective",
-                                        "dualityGap", "primalError", "dualError"):
-                raise SolverFormatError(f"{path}: duplicate {m[1]}")
-            out[m.group(1)] = m.group(2)
+        if m := _KV.match(line):
+            key, value = m.groups()
+            if key in out and key in ("terminateReason", "primalObjective", "dualObjective",
+                                       "dualityGap", "primalError", "dualError"):
+                raise SolverFormatError(f"{path}: duplicate {key}")
+            out[key] = value
     return out
 
 
@@ -72,7 +72,7 @@ def check_residuals(raw: dict, reason: str, solver: dict, *, required=False):
             continue
         limit = solver.get(key, SOLVER_COMMON[key])
         try:
-            ok = 0 <= frac(value) <= frac(limit) and frac(limit) > 0
+            ok = 0 <= frac(value) <= (threshold := frac(limit)) and threshold > 0
         except (ValueError, TypeError, ZeroDivisionError):
             ok = False
         if not ok:
@@ -95,14 +95,15 @@ def objective_gap_consistent(primal, dual, gap, *, max_gap_raw=None, strict_uppe
             return False
         radius = _rounding_radius(primal) + _rounding_radius(dual)
         radius_g = _rounding_radius(gap)
-        lower = max(0, p - d - radius) / max(Fraction(1), abs(p) + abs(d) + radius)
-        upper = (p - d + radius) / max(Fraction(1), abs(p) + abs(d) - radius)
+        delta, scale = p - d, abs(p) + abs(d)
+        lower = max(0, delta - radius) / max(Fraction(1), scale + radius)
+        upper = (delta + radius) / max(Fraction(1), scale - radius)
         if lower > g + radius_g or upper < g - radius_g:
             return False
         if max_gap_raw is None:
             return True
-        limit = frac(max_gap_raw)
-        return limit > 0 and (max(g, lower) < limit if strict_upper else max(g, lower) <= limit)
+        required, limit = max(g, lower), frac(max_gap_raw)
+        return limit > 0 and (required < limit if strict_upper else required <= limit)
     except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
         return False
 
@@ -158,8 +159,7 @@ class Dive:
 def sdp_size(sdp: Path):
     """(N, blocks) of an SDP directory written by pmp2sdp 3.0: N from objectives.json's b, blocks from
     block_info_*.json (checked on a Lambda 11 SDP: b has 608 entries, its N)."""
-    import json
-    blocks = len(list(sdp.glob("block_info_*.json")))
+    blocks = sum(1 for _ in sdp.glob("block_info_*.json"))
     obj = json.loads((sdp / "objectives.json").read_text())
     return len(obj["b"]), blocks
 
@@ -232,10 +232,10 @@ def call_iterations(stdout: Path):
     """The iterations a dynamical_sdp call made, from its own output (the iteration table's numbers start at 1
     in every call, a call resumed from a checkpoint too); None without a table."""
     try:
-        rows = _ITERATION_ROW.findall(stdout.read_text(errors="replace"))
+        rows = _ITERATION_ROW.finditer(stdout.read_text(errors="replace"))
     except OSError:
         return None
-    return max(int(r[0]) for r in rows) if rows else None
+    return max((int(row[1]) for row in rows), default=None)
 
 
 def step_stdout_fields(record: dict) -> dict:
@@ -277,12 +277,7 @@ def read_ext_step_plus(stdout: Path, dimension: int, *, expected=None) -> list[s
     if marker is None or marker[1] != "ext-step_plus":
         return None
     values = marker[2].split()
-    try:
-        if len(values) == dimension and all(Decimal(value).is_finite() for value in values):
-            return values
-    except InvalidOperation:
-        pass
-    return None
+    return values if len(values) == dimension and finite_values(values) else None
 
 
 _STDERR_PRIMARY = re.compile(r"Error when computing|Cholesky|not numerically HPD|Segmentation fault")

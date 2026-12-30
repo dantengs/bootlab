@@ -32,10 +32,10 @@ def model_section(problem: Problem, model_file: Path, bits=None) -> dict:
     n = problem.numerics
     out = {"name": "data", "file": str(model_file), "lambda": n["lambda"],
            "blockPreset": n.get("block_preset", "simpleboot")}
-    if "block_precision" in n:
-        out["blockPrecision"] = n["block_precision"]
     if bits is not None and bits < problem.solver_precision():
         out["blockPrecision"] = min(bits, n.get("block_precision", bits))
+    elif "block_precision" in n:
+        out["blockPrecision"] = n["block_precision"]
     if "spins" in n:
         out["spinList"] = n["spins"]
     return out
@@ -125,8 +125,12 @@ def generate(site, node, request: Path, log: Path, stall_s: float = None, *, wid
     if wide and program == site.generator:
         raise execute.StepFailed("site.toml generator_wide must name a wide scalar generator, not generator")
     label = f"wide scalar generator {program}" if wide else "generator"
+    return _run_generator(site, node, [program], node.cores, request, log, stall_s, label)
+
+
+def _run_generator(site, node, command, cores, request, log, stall_s, label):
     t = time.time()
-    proc = execute.launch(site, node, [program, "pmp", request], 1, node.cores,
+    proc = execute.launch(site, node, [*command, "pmp", request], 1, cores,
                           node.mem_mb - site.driver_reserve_mb, False, log, hosts=node.solo())
     return wait_generator(proc, request, log, stall_s, t, label=label)
 
@@ -162,11 +166,8 @@ def generate_distributed(site, node, request, log, stall_s, *, wide=False):
         mem_mb=node.mem_mb-site.driver_reserve_mb), indent=2) + "\n")
     context.chmod(0o600)
     argv = ["env", *(f"{k}={v}" for k, v in env.items()), '/usr/bin/python3', transport,
-            '--inside', str(cores), context, program, "pmp", request]
-    t = time.time()
-    proc = execute.launch(site, node, argv, 1, cores,
-                          node.mem_mb-site.driver_reserve_mb, False, log, hosts=node.solo())
-    return wait_generator(proc, request, log, stall_s, t, label="distributed gen5")
+            '--inside', str(cores), context, program]
+    return _run_generator(site, node, argv, cores, request, log, stall_s, "distributed gen5")
 
 
 def pmp_lists(out: Path, names) -> dict:

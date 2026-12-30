@@ -99,21 +99,20 @@ def optimal_ending(primal: str, dual: str, boundary: bool = False, reason: str =
         if not finite_values([primal, dual]):
             return "stopped", "stopped: missing objective bounds"
         p, d = frac(primal), frac(dual)
-        if threshold is None or not objective_gap_consistent(primal, dual, gap, max_gap_raw=threshold):
-            if boundary and d <= 0 <= p:
-                return "stopped", "stopped: boundary gap not certified"
-            return "stopped", "stopped: objective gap not certified"
+        crossing = boundary and d <= 0 <= p
+        if threshold is None or not objective_gap_consistent(
+                primal, dual, gap, max_gap_raw=threshold, strict_upper=crossing and not builtin):
+            kind = "boundary" if crossing else "objective"
+            return "stopped", f"stopped: {kind} gap not certified"
         if builtin:  # OPE bounds have no navigator sign.
             return "converged", "optimum"
-        if p < 0 and d < 0:
+        # The gap check already established d <= p.
+        if p < 0:
             return "converged", "allowed"
-        if p > 0 and d > 0:
+        if d > 0:
             return "converged", "excluded"
-        if boundary:
-            if d <= 0 <= p and reached_gap(reason, gap, threshold) and objective_gap_consistent(
-                    primal, dual, gap, max_gap_raw=threshold, strict_upper=True):
-                return "converged", "boundary"
-            return "stopped", "stopped: boundary gap not certified"
+        if crossing:
+            return "converged", "boundary"
         return "stopped", "stopped: N undecided at optimal"
     if reason == PRIMAL_FEASIBLE:
         if finite_values([primal]) and frac(primal) < 0:

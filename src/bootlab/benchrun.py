@@ -9,7 +9,6 @@ steady seconds per iteration from sdpb's iteration table (`solver` rows). A row'
 machine only."""
 import datetime
 import json
-import re
 import threading
 import time
 from itertools import pairwise
@@ -17,13 +16,12 @@ from pathlib import Path
 
 from . import bench, execute, pmp, precision
 from .probe import cpu
+from .solver_io import _ITERATION_ROW as _ROW
 from .solver_modes import mode_settings
 
 ITERATIONS = 12
 SKIP = 3                  # the first iterations are not steady (the start, the first factorizations)
 SDPB = "sdpb_3.0sky"      # in the image
-# a row of sdpb's iteration table: its number, the seconds so far (whole), mu, P-obj (signed), ...
-_ROW = re.compile(r"^\s*(\d+)\s+(\d+)\s+\S+\s+[+-]\S+\s", re.M)
 
 
 def procs_to_try(cores: int) -> list:

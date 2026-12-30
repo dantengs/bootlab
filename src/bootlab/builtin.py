@@ -214,15 +214,13 @@ def generate(site, gen: dict, node, request: Path, local_dir: Path, log: Path, s
     return pmp.wait_generator(proc, request, log, stall_s, t)
 
 
+_DIRNAME = r"""\$\(\s*dirname\s+(?:--\s+)?['"]?(?:\$0|\$\{0\}|\$\{?BASH_SOURCE(?:\[0\])?\}?)['"]?\s*\)"""
+_CD_PWD = r"\$\(\s*cd\s+(?:-[LP]\s+)?(?:--\s+)?%s\s*(?:&&|;)\s*pwd(?:\s+-[LP])?\s*\)"
 _SCRIPT_DIR_EXPR = re.compile(
-    r"^(?:"
-    r"\$\(\s*cd\s+(?:-[LP]\s+)?(?:--\s+)?['\"]?\$\(\s*dirname\s+(?:--\s+)?['\"]?(?:\$0|\$\{0\}|\$\{?BASH_SOURCE(?:\[0\])?\}?)['\"]?\s*\)['\"]?\s*(?:&&|;)\s*pwd(?:\s+-[LP])?\s*\)"
-    r"|\$\(\s*dirname\s+(?:--\s+)?['\"]?(?:\$0|\$\{0\}|\$\{?BASH_SOURCE(?:\[0\])?\}?)['\"]?\s*\)"
-    r"|`\s*cd\s+[^`]*dirname[^`]*pwd\s*`"
-    r"|`\s*dirname\s+[^`]*`"
-    r")$"
+    r"^(?:" + (_CD_PWD % rf"""['"]?{_DIRNAME}['"]?""") + "|" + _DIRNAME
+    + r"|`\s*cd\s+[^`]*dirname[^`]*pwd\s*`|`\s*dirname\s+[^`]*`)$"
 )
-_CD_PWD_EXPR = re.compile(r"^\$\(\s*cd\s+(?:-[LP]\s+)?(?:--\s+)?(.+?)\s*(?:&&|;)\s*pwd(?:\s+-[LP])?\s*\)$")
+_CD_PWD_EXPR = re.compile("^" + (_CD_PWD % "(.+?)") + "$")
 _VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 _SCRIPT_ASSIGN = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 _SHELL_TOKEN = re.compile(r'"([^"]*)"|\'([^\']*)\'|([^\s"\']+)')
@@ -299,7 +297,7 @@ def _resolve_script_binary(program: Path, raw: bytes) -> str | None:
     script_dir = str(program.absolute().parent)
     env: dict[str, str] = {}
     depth = 0
-    exec_targets: list[str] = []
+    target_path = None
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -310,23 +308,19 @@ def _resolve_script_binary(program: Path, raw: bytes) -> str | None:
         if depth == 0 and opens == 0:
             if m := _EXEC_LINE.match(line):
                 tokens = _split_exec_tokens(m.group(1))
-                if not tokens or tokens[0][0].startswith("-"):
+                if target_path is not None or not tokens or tokens[0][0].startswith("-"):
                     return None
                 target_raw, single_only = tokens[0]
                 target = target_raw if single_only else _expand_script_vars(target_raw, env)
-                if not target:
+                if not target or not (target_path := Path(target)).is_absolute():
                     return None
-                exec_targets.append(target)
             elif m := _SCRIPT_ASSIGN.match(line):
                 val = _eval_script_rhs(m.group(2), script_dir, env)
                 if val is not None:
                     env[m.group(1)] = val
         depth = max(0, depth + opens - closes)
 
-    if len(exec_targets) != 1:
-        return None
-    target_path = Path(exec_targets[0])
-    if not target_path.is_absolute():
+    if target_path is None:
         return None
     norm = Path(os.path.normpath(target_path))
     if norm.is_file():
@@ -343,8 +337,7 @@ def generator_versions(gen: dict) -> dict:
         v["generator_in"] = "image"
         return v
     v["generator_sha256"] = file_sha256(program)
-    binary = gen.get("binary")
-    if binary:
+    if binary := gen.get("binary"):
         bp = Path(binary)
         if not bp.is_absolute() and not bp.is_file():
             bp = Path(program).parent / bp
@@ -353,14 +346,13 @@ def generator_versions(gen: dict) -> dict:
             v["generator_binary_sha256"] = file_sha256(bp)
     else:
         with open(program, "rb") as f:
-            head = f.read(2)
-            raw = head + f.read() if head == b"#!" else b""
-        if head == b"#!":
+            if f.read(2) != b"#!":
+                return v
             v["generator_is_script"] = True
-            resolved = _resolve_script_binary(Path(program), raw)
-            if resolved:
-                v["generator_binary"] = resolved
-                v["generator_binary_sha256"] = file_sha256(resolved)
+            resolved = _resolve_script_binary(Path(program), b"#!" + f.read())
+        if resolved:
+            v["generator_binary"] = resolved
+            v["generator_binary_sha256"] = file_sha256(resolved)
     return v
 
 
@@ -406,17 +398,15 @@ class Skydive(skydive.Run):
         shutil.copy(args, logs / "sdpb.args.json")
         opts = solver_options(args, pmp_bits)
         threshold = self.p.run.get("solver", {}).get("dualityGapThreshold", opts.get("dualityGapThreshold"))
-        if threshold is None or not inputs._exact(threshold) or frac(threshold) <= 0:
+        if (gap := inputs._number(threshold)) is None or gap <= 0:
             raise execute.StepFailed("generator: missing or invalid dualityGapThreshold")
-        mode = DualMu.configured(self.opts)
-        if mode and self.bound_solver is None:
-            errors = option_errors(self.p.run, generated=opts)
-            if errors:
+        if DualMu.configured(self.opts) and self.bound_solver is None:
+            if errors := option_errors(self.p.run, generated=opts):
                 raise execute.StepFailed("generator: " + ", ".join(errors))
-        if 0 < frac(inputs.skydive_gap_limit(self.opts)) <= frac(threshold):
+        if 0 < frac(inputs.skydive_gap_limit(self.opts)) <= gap:
             raise execute.StepFailed(f"gap_upper_limit must exceed the active dualityGapThreshold {threshold}")
-        same = {**opts, "precision": None} == {**(self.bound_solver or opts), "precision": None}
-        if not same:            # the bound's options but the precision are the same at every point and step
+        # Only precision may vary between calls.
+        if self.bound_solver and {**opts, "precision": None} != {**self.bound_solver, "precision": None}:
             raise execute.StepFailed(f"generator: the bound's solver options at step {n} are not those of the "
                                      f"run's first point: {opts} against {self.bound_solver}")
         self.bound_solver = opts

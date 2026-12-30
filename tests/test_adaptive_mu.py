@@ -129,7 +129,8 @@ class AdaptiveMu(unittest.TestCase):
             return "finite-mu low_state " + " ".join(f"{k}={v}" for k, v in data.items()) + "\n"
         log.read_text.return_value = message(values)
         self.assertEqual(ad.read_low_state(log, "1e-12", "1e-20", {}), values)
-        for s in ("", message(values)*2, message(dict(values, primal_error="nan")),
+        for s in ("", message(values)*2, message(values).rstrip() + " primal=1\n",
+                  message(dict(values, primal_error="nan")),
                   message(dict(values, primal="1e-9")), message(dict(values, trace="1e-11")),
                   message(dict(values, dual_error="1e-6")), message(dict(values, extra="1"))):
             log.read_text.return_value = s

@@ -21,8 +21,8 @@ from .adaptive_mu import keep_seed, read_low_state, resolve
 def _trace_scales(mu, target, tolerance):
     """Possible tr(XY)/mu, accounting for the kernel's short stdout mantissa."""
     radius = Fraction(10) ** Decimal(mu).as_tuple().exponent / 2
-    return ((frac(target) - tolerance) / (frac(mu) + radius),
-            (frac(target) + tolerance) / (frac(mu) - radius))
+    target, mu = frac(target), frac(mu)
+    return (target - tolerance) / (mu + radius), (target + tolerance) / (mu - radius)
 
 
 def _check_proposals(lines, mode, raw, alpha_d, bits):
@@ -46,14 +46,14 @@ def _check_proposals(lines, mode, raw, alpha_d, bits):
     if len(g) != n or len(h) != n*n or not finite_values([*g, *h, *model.groups()[2:]]):
         raise ValueError("invalid dual-beta model")
     g, h = list(map(frac, g)), list(map(frac, h))
-    trials, guards = {}, {}
-    for b, line in zip(("1", "0.5", "0.25"), events[1:-1], strict=True):
+    trials = {}
+    for b, line in zip((1, Fraction(1, 2), Fraction(1, 4)), events[1:-1], strict=True):
         match = re.fullmatch(r"dual-beta candidate beta=(\S+) alpha=(\S+) score=(\S+) upper=(\S+) raw_dp=(\S+)", line)
         if not match:
             raise ValueError("malformed dual-beta candidate")
         beta, alpha, score, upper, direction = match.groups()
         q = direction.split(",")
-        if len(q) != len(raw) or not finite_values([beta, upper, *q]) or frac(beta) != frac(b):
+        if len(q) != n or not finite_values([beta, upper, *q]) or frac(beta) != b:
             raise ValueError("invalid dual-beta candidate")
         v = list(map(frac, q))
         linear = [-gi * vi for gi, vi in zip(g, v)]
@@ -62,33 +62,31 @@ def _check_proposals(lines, mode, raw, alpha_d, bits):
         # Bound roundoff relative to unsigned terms, including near cancellation.
         scale = sum(map(abs, linear + quadratic))
         rounding = scale * Fraction(1, 1 << (bits * 3 // 4))
-        guards[frac(beta)] = scale * Fraction(8, 1 << (bits // 2))
         bound = (slope*slope / (2*curvature) if 0 < slope < curvature
                  else max(0, slope - curvature/2))
-        if abs(frac(upper) - bound) > rounding:
+        upper = frac(upper)
+        if abs(upper - bound) > rounding:
             raise ValueError("incorrect dual-beta score bound")
         if alpha == score == "skip":
-            if mode != 1 or not trials or not 0 <= frac(upper) < max(frac(t[1]) for t in trials.values()):
+            if mode != 1 or not trials or not 0 <= upper < max(t[1] for t in trials.values()):
                 raise ValueError("invalid dual-beta pruning")
             continue
-        if not finite_values([alpha, score]) or not 0 <= frac(alpha) <= 1:
+        if not finite_values([alpha, score]) or not 0 <= (a := frac(alpha)) <= 1:
             raise ValueError("invalid dual-beta response")
-        a = frac(alpha)
-        if abs(frac(score) - a*(slope - a*curvature/2)) > rounding:
+        score = frac(score)
+        if abs(score - a*(slope - a*curvature/2)) > rounding:
             raise ValueError("incorrect dual-beta score")
-        trials[frac(beta)] = alpha, score, q
+        trials[b] = alpha, score, q, scale * Fraction(8, 1 << (bits // 2))
     winner = re.fullmatch(r"dual-beta winner beta=(\S+) alpha=(\S+) score=(\S+) responses=(\d+)", events[-1])
     if (not winner or int(winner[4]) != len(trials) or not finite_values(winner.groups()[:3])
-            or frac(winner[1]) not in trials):
+            or (beta := frac(winner[1])) not in trials):
         raise ValueError("invalid dual-beta winner")
-    beta = frac(winner[1])
-    alpha, score, q = trials[beta]
-    if any(frac(s) > max(0, frac(score)) + guards[b] + guards[beta]
-           for b, (_, s, _) in trials.items()):
+    alpha, score, q, guard = trials[beta]
+    if any(s > max(0, score) + margin + guard for _, s, _, margin in trials.values()):
         raise ValueError("better dual-beta candidate ignored")
     # Compare to the baseline, leaving the solver's precision-dependent margin intact.
-    if (beta != 1 and frac(score) <= max(0, frac(trials[1][1]))) or (
-            frac(winner[2]) != frac(alpha) or frac(winner[3]) != frac(score) or not same(alpha_d, alpha)
+    if (beta != 1 and score <= max(0, trials[1][1])) or (
+            frac(winner[2]) != frac(alpha) or frac(winner[3]) != score or not same(alpha_d, alpha)
             or not all(same(x, y) for x, y in zip(q, raw))):
         raise ValueError("dual-beta winner differs from high response")
 
@@ -119,26 +117,27 @@ def check_hop(log: Path, dive, bits, mode, centering):
             raise ValueError("bad high/low state, damping or proposal")
         # Nearby targets may print identically. Their trace windows are disjoint by construction.
         if not (0 < frac(low) <= frac(high) and frac(after) > 0 and min(map(frac, [saved, restored, residual])) >= 0
-                and 0 < frac(dive.alpha_p) <= 1 and 0 < frac(dive.alpha_d) <= 1):
+                and 0 < (alpha_p := frac(dive.alpha_p)) <= 1 and 0 < (alpha_d := frac(dive.alpha_d)) <= 1):
             raise ValueError("inconsistent high/low state or damping")
         if dive.find_minimum is not True or dive.climbed or not finite_values([dive.beta]) or frac(dive.beta) != 1:
             raise ValueError("expected a finite-gap minimization step at beta=1")
-        if mode.beta_mode and frac(dive.alpha_p) != frac(dive.alpha_d):
+        if mode.beta_mode and alpha_p != alpha_d:
             raise ValueError("dual-beta proposals require shared damping")
         _check_proposals(lines, mode.beta_mode, raw, dive.alpha_d, bits)
         # Both states have the same number of PSD rows, not necessarily the same normalized gap.
-        h_min, h_max = _trace_scales(high, mode.high, frac(centering))
-        l_min, l_max = _trace_scales(low, mode.low, frac(centering))
+        tolerance = frac(centering)
+        h_min, h_max = _trace_scales(high, mode.high, tolerance)
+        l_min, l_max = _trace_scales(low, mode.low, tolerance)
         if max(h_min, l_min) > min(h_max, l_max):
             raise ValueError("reported mu values are incompatible with the two target traces")
         # The executable prints raw_dp separately, with a different digit count from the matrix.
+        alpha_radius = _rounding_radius(dive.alpha_d) if alpha_d != 1 else 0
         for dp, actual in zip(raw, dive.ext_step):
-            a, x = frac(dive.alpha_d), frac(dp)
-            error = abs(frac(actual) - a * x)
-            rounding = _rounding_radius(actual) + a * _rounding_radius(dp)
-            if a != 1:
-                rounding += abs(x) * _rounding_radius(dive.alpha_d)
-            rounding += abs(a * x) * 8 / (1 << bits)
+            x = frac(dp)
+            expected = alpha_d * x
+            error = abs(frac(actual) - expected)
+            rounding = _rounding_radius(actual) + alpha_d * _rounding_radius(dp)
+            rounding += abs(x) * alpha_radius + abs(expected) * 8 / (1 << bits)
             if error > rounding:
                 raise ValueError("external step differs from dualStepSize times raw_dp")
     except (OSError, ValueError, ZeroDivisionError) as err:
@@ -148,11 +147,12 @@ def check_hop(log: Path, dive, bits, mode, centering):
 def low_transition(log, result, mode, centering, request, handoff, seed=None):
     """Require a low-centered, pre-hop transition exactly when the low interval permits it."""
     text = log.read_text(errors="replace")
-    markers = [s for s in text.splitlines() if s.startswith("finite-mu handoff=")]
+    lines = text.splitlines()
+    markers = [s for s in lines if s.startswith("finite-mu handoff=")]
     if result.dive.verdict != "stepped" and not markers:
         return False
     if seed is not None:
-        events = [s for s in text.splitlines() if s.startswith("finite-mu seed=")]
+        events = [s for s in lines if s.startswith("finite-mu seed=")]
         if seed.loaded:
             if (len(events) != 2 or events[0] != "finite-mu seed=loaded"
                     or not re.fullmatch(r"finite-mu seed=(accepted|fallback) corrections=[0-6]", events[1])):
