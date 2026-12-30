@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import execute, inputs, pmp, skydive
 from .inputs import file_sha256
-from .numbers import Expr, Num, decimal_text, frac
+from .numbers import Expr, Num, decimal_text, dumps as dumps, frac
 from .solver_io import solver_options, solver_options_from
 from .solver_modes import DualMu, option_errors
 

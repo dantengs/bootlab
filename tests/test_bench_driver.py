@@ -69,6 +69,23 @@ class BenchDriver(unittest.TestCase):
         self.assertEqual([(r["precision"], r["N"], r["blocks"]) for r in rows["solver"]], [(1024, 274, 46)])
         self.assertEqual([(r["procs_per_node"], r["s_per_iter"]) for r in rows["solver"]], [(64, 0.5)])
 
+    def test_measure_reuses_existing_full_sdp_without_builds(self):
+        problem = SimpleNamespace(model={}, model_name="m", coords=["x"], run={"skydive": {"start": [1]}},
+                                  numerics={"lambda": 11}, wide_scalar=False, solver_precision=lambda: 768)
+        node = SimpleNamespace(cores=128, mem_mb=1000, solo=lambda: ["node"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(benchrun, "machine", return_value="test"), \
+                mock.patch.object(benchrun, "precisions", return_value=[]), \
+                mock.patch.object(benchrun.execute, "sdp_size", return_value=(274, 46)) as size, \
+                mock.patch.object(benchrun.execute, "launch") as launch:
+            launch.return_value.wait.return_value = 137
+            rows = benchrun.measure(problem, SimpleNamespace(driver_reserve_mb=10), node, Path(tmp), Path(tmp), mock.Mock())
+        sdp = Path(tmp) / "sdp-768" / "c"
+        size.assert_called_once_with(sdp)
+        self.assertEqual(rows["sdp_build"], [])
+        argv = launch.call_args.args[2]
+        self.assertEqual(argv[argv.index("--sdpDir") + 1], str(sdp))
+        self.assertEqual(argv[argv.index("--precision") + 1], "768")
+
     def test_old_rows_with_invalid_times_still_contribute_memory(self):
         row = {"problem": "test", "model": "m", "lambda": 11, "N": 274, "blocks": 46, "program": "sdpb 3.0sky",
                "nodes": 1, "procs_per_node": 32, "source": "test", "max_memused_gb": 20}

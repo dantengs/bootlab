@@ -91,6 +91,8 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
     rows = {"generator": [], "sdp_build": [], "solver": []}
     wide = problem.wide_scalar
     scratch = pmp.work_dir(scratch, wide)
+    full = problem.solver_precision()
+    sdp, size = scratch / f"sdp-{full}" / "c", None
     for bits in precisions(problem):
         out = scratch / f"pmp-{bits}"
         req = pmp.write_request(problem, model_file, {"c": x}, out, scratch / f"blocks-{bits}", node.cores, bits)
@@ -104,20 +106,21 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
         t = time.time()
         sdps, (w,) = execute.build_sdps(site, node, lists, scratch / f"sdp-{bits}", bits, work / f"sdp-{bits}", 1, per)
         wall = round(time.time() - t, 1)
-        sdp = sdps["c"]
-        n, blocks = execute.sdp_size(sdp)
-        case = {**what, "N": n, "blocks": blocks, "precision": bits}
-        rows["sdp_build"].append({**case, "program": site.pmp2sdp,
+        n, blocks = execute.sdp_size(sdps["c"])
+        if bits == full:
+            sdp, size = sdps["c"], (n, blocks)
+        rows["sdp_build"].append({**what, "N": n, "blocks": blocks, "precision": bits, "program": site.pmp2sdp,
                                   "instances": 1, "procs": per, "sdps": 1, "wall": wall, "per_sdp": wall,
                                   "peak_gb_per_instance": round(w["held_mb"] / 1024, 2), "held_mb": w["held_mb"],
                                   "cgroup_peak_mb": w["cgroup_peak_mb"], "source": source})
         log(f"{bits} bits: generator {gen_wall} s (node +{node_gb} GB); "
             f"pmp2sdp {per} processes {wall} s, held {w['held_mb']} MB; SDP N {n}, {blocks} blocks")
-    # precisions() always ends at full precision. Reuse that SDP and its measured dimensions.
+    # A solver-only benchmark can reuse a full-precision SDP already on disk.
+    n, blocks = size or execute.sdp_size(sdp)
     for p in procs_to_try(node.cores):
         d = scratch / f"sdpb-{p}"
         argv = [str(a) for a in [SDPB, "--sdpDir", sdp, "--outDir", d / "out", "--checkpointDir", d / "ck",
-                "--precision", bits, "--maxIterations", ITERATIONS, "--verbosity", "1"]]
+                "--precision", full, "--maxIterations", ITERATIONS, "--verbosity", "1"]]
         out_log = work / f"sdpb-{p}.out"
         code = execute.launch(site, node, argv, p, 1, node.mem_mb - site.driver_reserve_mb, True, out_log,
                               hosts=node.solo()).wait()
@@ -126,7 +129,7 @@ def measure(problem, site, node, work: Path, scratch: Path, log) -> dict:
         log(f"sdpb {p} processes: exit {code}, " + (f"{s:.3f} s/iter" if s is not None else "no steady time"))
         if s is None:
             continue
-        rows["solver"].append({**case, "program": "sdpb 3.0sky",
+        rows["solver"].append({**what, "N": n, "blocks": blocks, "precision": full, "program": "sdpb 3.0sky",
                                "nodes": 1, "procs_per_node": p, "s_per_iter": round(s, 3), "source": source})
     return rows
 

@@ -77,6 +77,10 @@ class Load(unittest.TestCase):
 
 
 class Request(unittest.TestCase):
+    def test_legacy_dumps_preserves_exact_numbers(self):
+        value = builtin.Num("-1.0000000000000000000000000001")
+        self.assertEqual(builtin.dumps(value), str(value))
+
     def test_request(self):
         """The bound, upstream's SimpleBoundParams, each point's spectrum with resolved spins and its objective,
         numbers as bare exact JSON numbers."""
