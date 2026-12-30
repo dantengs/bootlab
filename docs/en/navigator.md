@@ -52,7 +52,7 @@ bin/bootlab navigate verify "$card" "${common[@]}" --source ray --output ray-che
 
 | Command | Calculation |
 |---|---|
-| `point` | Calculate $N$, the physical gradient and the side. An ambiguous sign gives `unresolved`. |
+| `point` | Compute $N$, the physical gradient and the side. The side is `unresolved` if either solve has an ambiguous sign or the initial and cold solves disagree on the sign. |
 | `interior` | Start on either side and use a quasi-Newton search (BFGS) with backtracking to find a checked point with $N<0$. |
 | `slice` | Start inside and find an outward transverse crossing on $p=p_0+t d$, $t>0$, using bracketing and safeguarded Newton steps. |
 | `extremum` | Find an interior point if necessary, then locally minimize $a\cdot p$ on $N=0$. Use `--maximize` for a maximum. All free coordinates participate. |
@@ -96,7 +96,13 @@ Implement [`bootlab.navigator.Model`](../../src/bootlab/navigator.py) and call `
 
 ## Acceptance and records
 
-For each candidate the driver re-solves the center and both sides at $h_i$ and $h_i/2$. This alone takes $1+4d$ independent solves for d active coordinates. The center has to repeat within `repeat`. Both step sizes and the search derivative are compared in scaled coordinates using `gradient_abs + gradient_rel * abs(g_fine)`, with a propagated solve uncertainty check. For a boundary, $|N|+\mathrm{noise}$ must be at most both `value` and `position` times the scaled gradient norm. Probes at distance `probe` test opposite signs. An extremum must also pass orientation, relative tangential gradient (`angle`) and tangential curvature checks including mixed terms. Outer decimal precision `digits` defaults to 80. `max_evaluations` defaults to 120 search evaluations. Increase it for long arcs. Verification solves are additional.
+The original checks and `verify` both derive all displacements from the saved physical coordinates. For each candidate the driver re-solves the center and both sides at $h_i$ and $h_i/2$. This alone takes $1+4d$ independent solves for d active coordinates. The center has to repeat within `repeat`. Both step sizes and the search derivative are compared in scaled coordinates using `gradient_abs + gradient_rel * abs(g_fine)`, with a propagated solve uncertainty check. For a boundary, $|N|+\mathrm{noise}$ must be at most both `value` and `position` times the scaled gradient norm. Probes at distance `probe` test opposite signs. For a ray, the test also accounts for transverse displacement when estimating the position error along the ray.
+
+An extremum must pass orientation and relative tangential gradient (`angle`) checks. The code measures tangential curvature including mixed directions at `probe` and half that step. After a conservative shift for propagated solve noise, the two curvature matrices and their Richardson extrapolation must all be positive definite. The tangent tests cost $2d(d-1)$ additional solves. The result records the probes and the three sets of factorization pivots when $d>1$.
+
+For each trace segment the code uses the endpoint tangents to estimate the midpoint of the arc. Two additional cold solves test opposite signs across the estimated midpoint. If this fails, reduce `--step` and check the segment again. These tests help detect jumps between nearby components. Finite samples cannot establish connectivity everywhere.
+
+Outer decimal precision `digits` defaults to 80. `max_evaluations` defaults to 120 search evaluations. Increase it for long arcs. Verification solves are additional.
 
 `request.json` records input and executable digests, normalization, precision, coordinates and task. `history.jsonl` records batches of solves and cumulative time. Card-level constants are in `request.model.fixed` for scalar models. `frozen` lists the other free axes held at their seed for a trace. Numbered directories keep inputs, generator and solver logs. Allow disk space for them. On success `result.json` includes `candidates`, `verified`, frozen axes, closure status and wall time. On failure read `failure.json` and the last numbered directory. `numerically_verified` means the stated tests passed for this finite problem. Error estimates, numerical curvatures and sampled signs provide local evidence with finite precision.
 

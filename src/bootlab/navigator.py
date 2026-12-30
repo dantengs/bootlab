@@ -148,6 +148,12 @@ def stencil(point, axes, names, divisor=1):
     for k in names:
         h, v = axes[k].step/divisor, point[k]
         plus, minus = v+h, v-h
+        # Crossing a power of ten can drop the final digit of an otherwise
+        # exactly representable step. Preserve the carry, then test the step.
+        if v and max(plus.adjusted(), minus.adjusted()) == v.adjusted()+1:
+            with localcontext() as ctx:
+                ctx.prec += 1
+                plus, minus = v+h, v-h
         require(plus > v > minus and plus-v == v-minus == h, f"unresolved step in {k}")
         yield point | {k: plus}
         yield point | {k: minus}
@@ -401,8 +407,8 @@ class _Search:
             require(not self.task.close, "segment budget exhausted before closure")
         return points
 
-    def describe(self, p):
-        return dict(point=self.physical(p.x), value=p.f, noise=p.error,
+    def describe(self, p, point=None):
+        return dict(point=self.physical(p.x) if point is None else point, value=p.f, noise=p.error,
                     gradient={k: v/s for k, v, s in zip(self.names, p.g, self.scales)})
 
     def restore(self, row):
@@ -412,29 +418,26 @@ class _Search:
                 "candidate outside the selected domain or slice")
         require(set(row["gradient"]) == set(self.names), "wrong gradient axes")
         x = tuple((pt[k]-self.start[k])/s for k, s in zip(self.names, self.scales))
-        g = tuple(number(row["gradient"][k])*s for k, s in zip(self.names, self.scales))
-        return _Point(x, number(row["value"]), number(row["noise"]), g)
+        grad = {k: number(row["gradient"][k]) for k in self.names}
+        g = tuple(grad[k]*s for k, s in zip(self.names, self.scales))
+        p = _Point(x, number(row["value"]), number(row["noise"]), g)
+        return p, dict(point=pt, value=p.f, noise=p.error, gradient=grad)
 
-    def curvature(self, p, tangents, rows):
-        """Require positive definite numerical curvature including mixed tangent terms.
+    @staticmethod
+    def curvature(n, terms):
+        """Check the projected Hessian including mixed terms by shifted LDL'.
 
-        Projected second differences share the same squared step. Shift the
-        matrix by the maximum row sum of propagated solve noise before LDL'.
-        This is a local numerical test, not an error bound on Taylor terms.
+        Each directional second difference carries its propagated solve noise.
+        Subtract the maximum row sum of the error matrix before factorization.
         """
-        pairs = iter(rows)
-        def second():
-            a, b = next(pairs), next(pairs)
-            return a.value + b.value - 2*p.f, a.noise + b.noise + 2*p.error
-
-        n = len(tangents)
+        pairs = iter(terms)
         h = [[D(0)]*n for _ in range(n)]
         err = [[D(0)]*n for _ in range(n)]
         for i in range(n):
-            h[i][i], err[i][i] = second()
+            h[i][i], err[i][i] = next(pairs)
         for i in range(n):
             for j in range(i):
-                v, e = second()
+                v, e = next(pairs)
                 h[i][j] = h[j][i] = (v-h[i][i]-h[j][j])/2
                 err[i][j] = err[j][i] = (e+err[i][i]+err[j][j])/2
         shift = max(map(sum, err), default=D(0))
@@ -442,7 +445,7 @@ class _Search:
         for i in range(n):
             pivot = h[i][i]-shift
             require(pivot > 0, "unresolved or negative tangential curvature")
-            pivots.append(pivot/self.tol.probe**2)
+            pivots.append(pivot)
             for j in range(i+1, n):
                 for k in range(i+1, j+1):
                     h[j][k] -= h[j][i]*h[k][i]/pivot
@@ -461,16 +464,63 @@ class _Search:
             mixed = [(k+"+"+l, add(t, u)) for i, (k, t) in enumerate(tangents) for l, u in tangents[:i]]
             for name, t in tangents+mixed:
                 dirs += [(name+"+", t, 1), (name+"-", mul(-1, t), 1)]
-        positions = [self.physical(add(p.x, d, self.tol.probe)) for _, d, _ in dirs]
+        radius = self.tol.probe
+        positions = [self.physical(add(p.x, d, radius)) for _, d, _ in dirs]
+        positions += [self.physical(add(p.x, d, radius/2)) for _, d, _ in dirs[2:]]
         rows = self.batch(positions, cold=True, witness=True)
+        checks = self.signed(dirs, rows[:len(dirs)])
+        result = dict(probes=checks, curvature_pivots=[])
+        if tangents:
+            half = rows[len(dirs):]
+            result["half_probes"] = self.signed(dirs[2:], half)
+
+            def seconds(samples, h):
+                return [((a.value+b.value-2*p.f)/h**2, (a.noise+b.noise+2*p.error)/h**2)
+                        for a, b in zip(samples[::2], samples[1::2], strict=True)]
+
+            # Extrapolate away the leading h^2 truncation term, which can
+            # conceal the wrong curvature even at both finite probe radii.
+            full = seconds(rows[2:len(dirs)], radius)
+            fine = seconds(half, radius/2)
+            limit = [((4*f-c)/3, (4*ef+ec)/3) for (c, ec), (f, ef) in zip(full, fine, strict=True)]
+            for key, terms in (("curvature_pivots", full), ("half_curvature_pivots", fine),
+                               ("extrapolated_curvature_pivots", limit)):
+                result[key] = self.curvature(len(tangents), terms)
+        return result
+
+    @staticmethod
+    def signed(dirs, rows):
         checks = []
-        for (label, _, sign), r in zip(dirs, rows):
+        for (label, _, sign), r in zip(dirs, rows, strict=True):
             require(sign*r.value > r.noise, f"unresolved or reversed sign at {label} probe")
             checks.append(dict(label=label, point=r.point, value=r.value, noise=r.noise))
-        return checks, self.curvature(p, tangents, rows[2:])
+        return checks
 
-    def verify_point(self, p, first):
-        pos = self.physical(p.x)
+    def segment(self, predictor, prev, q):
+        d = add(q.x, prev.x, -1)
+        t0, t1 = self.tangent(prev), self.tangent(q)
+        n0, n1 = unit(prev.g), unit(q.g)
+        # The predictor chose the step using its own tangent. The cold
+        # tangent can differ slightly even for an accepted gradient.
+        length = dot(t0, d)
+        require(0 < dot(self.tangent(predictor), d) <= self.step + self.tol.position
+                and dot(self.tangent(predictor), t0) >= D("0.8") and length > 0
+                and abs(dot(n0, d)) <= length/2 + self.tol.position
+                and dot(n0, n1) >= D("0.8"), "disconnected or reversed trace")
+        # Match the exact midpoint for a circular arc. Probe across it to
+        # detect a switch between nearby components with similar normals.
+        normals = add(n0, n1)
+        mid = add(mul(D("0.5"), add(prev.x, q.x)), add(t0, t1, -1), norm(d)/(4+2*norm(normals)))
+        n = unit(normals)
+        dirs = [("midpoint inside", mul(-1, n), -1), ("midpoint outside", n, 1)]
+        pts = [self.physical(add(mid, v, self.tol.probe)) for _, v, _ in dirs]
+        rows = self.batch(pts, cold=True, witness=True)
+        try:
+            return self.signed(dirs, rows)
+        except ValueError as exc:
+            raise ValueError("disconnected or unresolved trace midpoint, reduce step") from exc
+
+    def verify_point(self, p, pos, first):
         coarse = list(stencil(pos, self.axes, self.names))
         fine = list(stencil(pos, self.axes, self.names, 2))
         r, *rows = self.batch([pos, *coarse, *fine], cold=True)
@@ -482,7 +532,7 @@ class _Search:
             limit = self.tol.gradient_abs + self.tol.gradient_rel*abs(w)
             require(abs(v-w) <= limit and abs(claimed-w) <= limit, f"cold gradient mismatch in {k}")
         q = _Point(p.x, r.value, r.noise, g2)
-        check = self.describe(q)
+        check = self.describe(q, pos)
         check["scaled_gradient_error"] = {k: abs(u-v) for k, u, v in zip(self.names, p.g, g2)}
         check["gradient_full_step"] = {k: v/s for k, v, s in zip(self.names, g, self.scales)}
         mode = self.task.mode
@@ -491,8 +541,11 @@ class _Search:
             require(dot(p.g, self.ray) > 0 and slope > 2*abs(slope-dot(g, self.ray))
                     and slope > self.tol.gradient_abs, "unresolved transverse slope")
         if mode == "point":
-            require(p.x == self.zero, "wrong point")
-            check["side"] = {-1: "inside", 0: "unresolved", 1: "outside"}[q.side()]
+            require(pos == self.start, "wrong point")
+            # Near a zero both solves can pass the repeat test yet disagree
+            # on the side. A sign must be resolved in both solves.
+            side = q.side() if p.side() == q.side() else 0
+            check["side"] = {-1: "inside", 0: "unresolved", 1: "outside"}[side]
         if mode == "interior":
             require(p.side() == q.side() == -1, "unresolved interior point")
             sign, = self.batch([pos], cold=True, witness=True)
@@ -507,10 +560,11 @@ class _Search:
                 check["relative_tangent"] = norm(add(q.g, self.a, -dot(q.g, self.a)))/norm(q.g)
             elif mode == "slice":
                 normal = self.ray
-            check["probes"], check["curvature_pivots"] = self.probes(q, normal)
+            check.update(self.probes(q, normal))
         return q, check
 
-    def verify(self, points):
+    def verify(self, records):
+        points = [p for p, _ in records]
         trace = self.task.mode == "trace"
         if trace:
             count = len(points)-1
@@ -526,20 +580,19 @@ class _Search:
             elif seed.value < -seed.noise:
                 require(dot(points[0].x, self.a) < 0, "extremum did not improve on the feasible seed")
         checked, details = [], []
-        for p in points:
-            q, row = self.verify_point(p, not checked)
+        for p, saved in records:
+            q, row = self.verify_point(p, saved["point"], not checked)
             if not checked and mode in ("slice", "trace"):
                 t = dot(q.x, self.ray)
-                require(t > 0 and norm(add(q.x, self.ray, -t)) <= self.tol.position
-                        and dot(q.g, self.ray)*self.tol.position >= abs(q.f)+q.error,
+                off = norm(add(q.x, self.ray, -t))
+                # Projecting a slightly off-ray candidate back onto a near
+                # tangent ray can amplify a tiny normal error into a large
+                # displacement of the intersection along the ray.
+                require(t > 0 and off <= self.tol.position
+                        and dot(q.g, self.ray)*self.tol.position >= abs(q.f)+q.error+norm(q.g)*off,
                         "wrong ray or non-transverse crossing")
             if checked:
-                prev = checked[-1]
-                d = add(q.x, prev.x, -1)
-                length = dot(self.tangent(prev), d)
-                require(0 < length <= self.step + self.tol.position and
-                        abs(dot(unit(prev.g), d)) <= length/2 + self.tol.position
-                        and dot(unit(prev.g), unit(q.g)) >= D("0.8"), "disconnected or reversed trace")
+                row["midpoint_probes"] = self.segment(points[len(checked)-1], checked[-1], q)
             checked.append(q)
             details.append(row)
         if self.task.close:
@@ -559,9 +612,14 @@ def run(model: Model, task: Task, tolerances=Tolerances(), *, record=None, candi
     """
     with localcontext(Context(prec=tolerances.digits)):
         search = _Search(model, task, tolerances, record)
-        points = search.search() if candidates is None else [search.restore(r) for r in candidates]
-        verified = search.verify(points)
+        # Derive all cold checks from the published physical decimals. The
+        # optimizer's internal scaled coordinates can have extra guard digits
+        # which are lost on export and would change the last digit of probes.
+        if candidates is None:
+            candidates = [search.describe(p) for p in search.search()]
+        records = [search.restore(r) for r in candidates]
+        verified = search.verify(records)
         frozen = {k: v for k, v in search.start.items() if k not in search.names}
         return dict(mode=task.mode, axes=list(search.names), frozen=frozen, search_evaluations=search.calls,
-                    candidates=[search.describe(p) for p in points], verified=verified,
+                    candidates=[row for _, row in records], verified=verified,
                     closed=task.close, status="numerically_verified")

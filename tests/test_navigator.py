@@ -53,6 +53,18 @@ class Search(unittest.TestCase):
             self.assertEqual([len(q) for q, *_ in m.history], [1 if provided else 9, 17])
             self.assertTrue(m.history[-1][2])
 
+    def test_opposite_signs_inside_repeat_tolerance_are_unresolved(self):
+        m = Ellipsoid(x=0)
+        # Search and cold center differ by less than repeat. Neither sign
+        # is reliable across solves even though each reports small noise.
+        def near_zero(p, gradient):
+            value = p["x"] + (D("1e-16") if gradient else D("-1e-16"))
+            return nav.Sample(p, value, D("1e-24"), "Solved", {"source": "fixture"},
+                              {"x": D(1)} if gradient else None)
+        m.sample = near_zero
+        result = nav.run(m, nav.Task("point"))
+        self.assertEqual(result["verified"][0]["side"], "unresolved")
+
     def test_interior_from_outside(self):
         m = Ellipsoid(d="3.25", gap="-2.5", r=1)
         ans = nav.run(m, nav.Task("interior"))
@@ -87,6 +99,18 @@ class Search(unittest.TestCase):
                 for k, ax in m.axes.items():
                     expected = (1 if maximize else -1)*D(a.get(k, 0))*ax.scale**2/den
                     self.assertLess(abs(result["point"][k]-expected), D("1e-4"))
+
+    def test_reverification_uses_identical_physical_centers_and_probes(self):
+        for m, task in ((Ellipsoid(x=".03", y=".15"), nav.Task("extremum", {"x": 1, "y": -1})),
+                        (Ellipsoid(x=".25", y="-.2"), nav.Task("trace", {"x": 1, "y": -1},
+                                                               plane=("x", "y"), step=".12", segments=2))):
+            result = nav.run(m, task)
+            first = [call for call in m.history if call[2]]
+            m.history.clear()
+            checked = nav.run(m, task, candidates=result["candidates"])
+            self.assertEqual(first, m.history)
+            self.assertEqual(checked["verified"], result["verified"])
+            self.assertEqual(checked["candidates"], result["candidates"])
 
     def test_one_dimension(self):
         m = Ellipsoid(x=0)
@@ -159,6 +183,73 @@ class Search(unittest.TestCase):
         r[0]["value"] += 1
         with self.assertRaisesRegex(ValueError, "disagrees"):
             nav.run(m, nav.Task("point"), candidates=r)
+
+    def test_curvature_near_zero_cannot_be_inferred_from_one_probe_radius(self):
+        m = Ellipsoid(x="-.5", y=0)
+        m.axes["y"] = replace(m.axes["y"], scale=1)
+        target = nav.Task("extremum", {"x": 1}, maximize=True)
+        origin = dict(point=dict(x=0, y=0), gradient=dict(x=1, y=0), value=0, noise=0)
+        # x = y^2 - c y^4 has a local minimum at zero. The quartic term
+        # conceals this at the full radius, or even at both sampled radii.
+        for c in (500000, 2000000):
+            def polynomial(p, _):
+                x, y = p.values()
+                return nav.Sample(p, x-y*y+c*y**4, D(0), "Solved", {"exact": True})
+            m.sample = polynomial
+            with self.subTest(c=c), self.assertRaisesRegex(ValueError, "curvature|sign"):
+                nav.run(m, target, candidates=[origin])
+
+    def test_nearly_tangent_ray_needs_a_position_check_along_the_ray(self):
+        m = Ellipsoid(x=0, y=0)
+        m.axes["y"] = replace(m.axes["y"], scale=1)
+        def linear(p, _):
+            f = D("1e-5")*(p["x"]-D(".9995"))+p["y"]
+            return nav.Sample(p, f, D(0), "Solved", {"exact": True})
+        m.sample = linear
+        # Only 5e-9 off the ray but 5e-4 away from the true crossing.
+        with self.assertRaisesRegex(ValueError, "ray"):
+            nav.run(m, nav.Task("slice", {"x": 1}), candidates=[
+                dict(point=dict(x=1, y="-5e-9"), gradient=dict(x="1e-5", y=1), value=0, noise=0)])
+
+    def test_trace_cannot_jump_between_nearby_concentric_components(self):
+        m = Ellipsoid(x=0, y=0)
+        m.axes["y"] = replace(m.axes["y"], scale=1)
+        b, c = D("1.01")**2, D("1.02")**2
+        def annuli(p, _):
+            u = p["x"]**2 + p["y"]**2
+            return nav.Sample(p, (u-1)*(u-b)*(u-c), D(0), "Solved", {"exact": True})
+        def root(x, y, factor):
+            return dict(point=dict(x=x, y=y), gradient=dict(x=2*x*factor, y=2*y*factor), value=0, noise=0)
+        m.sample = annuli
+        task = nav.Task("trace", {"x": 1}, plane=("x", "y"), step=".30", segments=1)
+        with self.assertRaisesRegex(ValueError, "disconnected"):
+            nav.run(m, task, candidates=[root(1, 0, (1-b)*(1-c)),
+                                         root(D(".9792"), D(".2856"), (c-1)*(c-b))])
+
+    def test_trace_step_is_measured_in_the_predictor_frame(self):
+        m = Ellipsoid(x=0, y=0)
+        m.axes["y"] = replace(m.axes["y"], scale=1)
+        sample = m.sample
+        def rotated(p, gradient):
+            r = sample(p, gradient)
+            if not gradient:
+                return r
+            x, y = p.values()
+            d = D("1e-5")
+            return replace(r, gradient=dict(x=2*(x+d*y), y=2*(y-d*x)))
+        m.sample = rotated
+        task = nav.Task("trace", {"x": 1, "y": 1}, plane=("x", "y"), step=".2", segments=1)
+        ans = nav.run(m, task)
+        self.assertEqual(len(ans["verified"][1]["midpoint_probes"]), 2)
+
+    def test_difference_across_a_power_of_ten(self):
+        m = Ellipsoid(x=0)
+        def linear(p, gradient):
+            return nav.Sample(p, 3*p["x"]-D("2.999999"), D(0), "Solved", {"exact": True},
+                              {"x": D(3)} if gradient else None)
+        m.sample = linear
+        ans = nav.run(m, nav.Task("slice", {"x": 1}))
+        self.assertEqual(ans["verified"][0]["gradient"]["x"], 3)
 
     def test_saddle_has_positive_axis_curvatures_but_is_not_a_maximum(self):
         # On x=0 the matrix [[1,-3],[-3,8]] has determinant -1. Even the

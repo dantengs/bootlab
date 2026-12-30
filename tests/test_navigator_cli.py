@@ -59,6 +59,23 @@ class Command(unittest.TestCase):
             self.assertEqual(m.identity["fixed"], {"theta": "0.96926"})
             self.assertEqual(m.identity["objective"], "navigator_gff")
 
+    def test_generator_and_effective_model_must_stay_fixed(self):
+        image = self.base/"generator.sif"
+        image.write_bytes(b"v1")
+        site = SimpleNamespace(sif=image, generator="scalar")
+        with patch.object(models.execute, "load_site", return_value=site), \
+                patch.object(cli, "here", return_value=SimpleNamespace(multi=False, cores=4)):
+            m = self.card("ising")
+            new_image = self.base/"other.sif"
+            new_image.write_bytes(b"v2")
+            new_image.replace(image)
+            with self.assertRaisesRegex(ValueError, "image changed"):
+                m.check()
+            m = self.card("ising")
+            m.backend.model_file.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "effective model changed"):
+                m.check()
+
     def test_native_card_reuses_fixed_physics_checks(self):
         m = self.card("o2-sdpx")
         self.assertEqual(m.identity["anchor"], ["0.515", "1.508"])
@@ -112,6 +129,12 @@ class Command(unittest.TestCase):
             self.assertEqual(r["search_evaluations"], 0)
             self.assertEqual(calls, [(False, 1), (True, 9), (True, 9)])
             saved = json.loads((self.output/"result.json").read_text())
+            # A missing candidate list must never let verify launch a search.
+            (self.output/"result.json").write_text(json.dumps(saved | {"candidates": None}))
+            before = len(calls)
+            with self.assertRaisesRegex(SystemExit, "candidate"):
+                cli.main(second+[str(self.base/"missing")]+self.common)
+            self.assertEqual(len(calls), before)
             saved["candidates"][0]["point"]["Delta_s"] = "1.8"
             (self.output/"result.json").write_text(json.dumps(saved))
             with self.assertRaisesRegex(SystemExit, "disagrees|wrong point"):

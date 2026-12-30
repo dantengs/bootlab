@@ -110,6 +110,7 @@ class Polynomial:
         self.settings = dict(gap=str(options["gap"]), inner_gap=str(inner), feasibility=str(options["feasibility"]),
                              max_iter=options["max_iter"], precision=p.solver_precision())
         self.site = execute.load_site(site_name)
+        self.image_stamp = self._image_stamp()
         self.node = here(p, self.site)
         require(not self.node.multi and not pmp.distribution_config(self.site),
                 "use one node and a single-node generator site")
@@ -122,6 +123,15 @@ class Polynomial:
                              generator=pmp.generator_program(self.site, False), image=file_sha256(self.site.sif),
                              effective_model=file_sha256(self.model_file))
 
+    def _image_stamp(self):
+        # Avoid hashing a multi-GB generator image for every solve.
+        st = Path(self.site.sif).stat()
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def check(self):
+        require(self._image_stamp() == self.image_stamp, "generator image changed during navigation")
+        require(file_sha256(self.model_file) == self.identity["effective_model"], "effective model changed")
+
     def contains(self, point):
         try:
             inputs.resolve_spectrum(self.problem, point)
@@ -130,7 +140,6 @@ class Polynomial:
             return False
 
     def batch(self, folder, program, threads, points, gradient, cold, witness):
-        require(file_sha256(self.model_file) == self.identity["effective_model"], "effective model changed")
         if gradient:
             points = [*points, *stencil(points[0], self.axes, gradient)]
         coords = {f"p{i}": {k: format(v, "f") for k, v in p.items()} for i, p in enumerate(points)}
@@ -306,6 +315,8 @@ class CardModel:
     def check(self):
         require(self.identity["hashes"] == self.digests() and file_sha256(self.program) == self.sha256,
                 "physics inputs or solver changed during navigation")
+        if isinstance(self.backend, Polynomial):
+            self.backend.check()
 
     def contains(self, point):
         return self.backend.contains(point)

@@ -36,6 +36,9 @@ def _request(args):
                     and data["history_sha256"] == file_sha256(args.source / "history.jsonl")
                     and data["request"] == json.loads((args.source / "request.json").read_bytes()),
                     "incomplete or modified source")
+        # None is the Python API's instruction to start a fresh search.
+        nav.require(isinstance(data.get("candidates"), list) and data["candidates"],
+                    "verify requires a nonempty list of saved candidates")
         return data["request"]["start"], nav.Task(**data["request"]["task"]), data
     nav.require(not args.source, "use --source with verify")
     nav.require(args.step is None or args.mode in ("slice", "trace"), "--step needs a ray or trace")
