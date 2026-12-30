@@ -6,12 +6,14 @@ hyperion-bootstrap、bootstrap-bounds、scalars-3d、stress-tensors-3d）。本�
 
 [English](../en/comparison.md)
 
+[独立 Navigator](navigator.md) 支持任意维命名坐标。当前完整功能见[项目首页](../../README.zh-CN.md)。下文保留初版设计时的比较。
+
 ## 一张表
 
 | | simpleboot | Hyperion 生态 | bootlab v1 |
 |---|---|---|---|
 | 驱动的语言 | Mathematica | Haskell（经 Slurm 起 master 和 worker，distributed-process） | Python，只用标准库，每次运行一个 Slurm 作业 |
-| 搜索算法 | 可行性、二分、Delaunay、OPE 扫描、Navigator、Skydive、EFM | Navigator 加 BFGS（hyperion-bootstrap）、Skydive（stress-tensors-3d）等 | **只有 Skydive** |
+| 搜索算法 | 可行性、二分、Delaunay、OPE 扫描、Navigator、Skydive、EFM | Navigator 加 BFGS（hyperion-bootstrap）、Skydive（stress-tensors-3d）等 | 初版为 Skydive，现有[独立 Navigator](navigator.md) |
 | 交叉方程 | Mathematica 里的 AutoEqu / VBlock | 每个模型一段 Haskell 代码（`ToSDP` 实例） | JSON 数据（`bt-model/2`，沿用 simpleboot 的 VBlock 约定） |
 | 谱假设 | Mathematica 设置的一部分 | bound 的 Haskell 键的一部分 | TOML 数据；值可以是点参数的精确表达式 |
 | 外部算符 | 标量（其他情形本次比较没有研究） | 标量、应力张量、守恒流（blocks_3d） | 只有 d = 3 的标量 |
@@ -71,7 +73,7 @@ task。
 **靠探测移植**。`bootlab probe` 测出节点型号、InfiniBand 端口、scratch 盘和网络；`bootlab site gen` 据此写出站点，并写明每项选择的依据。
 主机上只要 Slurm 和 Apptainer。Hyperion 程序要按每台机器配置并编译；simpleboot 提供 Docker 和 Apptainer 的工作区。
 
-## bootlab（还）没有的
+## 初版 bootlab 的功能范围
 
 - Skydive 以外的任何算法：没有 Navigator、可行性扫描、二分、Delaunay、OPE 扫描、EFM。
 - simpleboot Skydive 驱动的额外功能（GCP 扫描与贴附、爬升后的 β 覆盖、从以前的 `SDPBReturn` 起步）。

@@ -2,6 +2,11 @@
 
 [中文更新说明](CHANGELOG.zh-CN.md) · [Installation](README.md#quick-start)
 
+## Unreleased
+
+- [`bootlab navigate`](docs/en/navigator.md) supports point evaluation, interior search, rays, constrained extrema, planar traces and fresh verification. It accepts scalar BootLab cards and the compiled O(2) model. A Python interface lets new models reuse the search.
+- Added an SDPX adapter for generated polynomial matrix programs, Ising examples with Σ and GFF normalization and a four-dimensional example with known extrema. Existing `bootlab navigator` commands keep their output formats.
+
 ## 2026-12-29
 
 ### O(2) Σ-navigator experiment

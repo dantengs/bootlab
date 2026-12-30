@@ -878,7 +878,8 @@ outputs of the reference program's parameter checks (6 models, 14 cases).
 
 ## 17. Extending bootlab
 
-- **A new algorithm** (Navigator, feasibility, …): a new module next to `skydive.py` that produces points and
+- For a new Navigator model, use a scalar model card or implement the [standalone model interface](navigator.md#adding-a-model-in-python). The search works in named coordinates.
+- For a new algorithm, add a module next to `skydive.py` that produces points and
   reads results; it reuses `pmp.write_request`/`pmp.generate` (interface 1), `execute.build_sdps` and a new
   execution function for its solver (`sdpb`, `approx_objective`), writes its own record lines, and gets a
   `cli.py` subcommand. Keep the rules: check inputs in `inputs.load`, end on abnormal results, choose resources

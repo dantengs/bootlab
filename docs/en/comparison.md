@@ -8,12 +8,14 @@ about bootlab come from its specification and measurements. Nothing here is a be
 
 [中文版](../zh/comparison.md)
 
+[Standalone Navigator](navigator.md) supports any number of named coordinates. See the [project overview](../../README.md) for current features. The comparison below describes the initial release.
+
 ## In one table
 
 | | simpleboot | Hyperion ecosystem | bootlab v1 |
 |---|---|---|---|
 | Language of the driver | Mathematica | Haskell (master and workers over Slurm, distributed-process) | Python, standard library only, one Slurm job per run |
-| Search algorithms | feasibility, bisection, Delaunay, OPE scan, Navigator, Skydive, EFM | Navigator with BFGS (hyperion-bootstrap), Skydive (stress-tensors-3d), and others | **Skydive only** |
+| Search algorithms | feasibility, bisection, Delaunay, OPE scan, Navigator, Skydive, EFM | Navigator with BFGS (hyperion-bootstrap), Skydive (stress-tensors-3d), and others | Initially Skydive, now also [standalone Navigator](navigator.md) |
 | Crossing equations | AutoEqu / VBlock in Mathematica | Haskell code per model (`ToSDP` instances) | JSON data (`bt-model/2`, simpleboot's VBlock conventions) |
 | Spectrum assumptions | part of the Mathematica set-up | part of the bound's Haskell key | TOML data; values may be exact expressions of the point's parameters |
 | External operators | scalars (other cases not studied for this comparison) | scalars, stress tensors, currents (blocks_3d) | d = 3 scalars only |
@@ -89,7 +91,7 @@ network; `bootlab site gen` writes the site from it, with the basis of each choi
 and Apptainer. A Hyperion program is configured and compiled per machine; simpleboot ships Docker and
 Apptainer environments.
 
-## What bootlab does not have (yet)
+## Limitations of the initial release
 
 - Any algorithm other than Skydive: no Navigator, feasibility scans, bisection, Delaunay, OPE scans or EFM.
 - simpleboot's extra Skydive driver features (GCP scanning and sticking, β override after climbing,

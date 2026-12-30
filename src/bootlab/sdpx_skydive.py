@@ -21,11 +21,8 @@ class Problem(inputs.Problem):
         return False  # fixed 512-bit host generator, no scalar block tables
 
 
-def load(path, run, model, spectrum, objective):
-    # These parameters are in the compiled Rust model. Never silently ignore a card edit.
-    if run.get("format") != "bootlab-run/1" or any(not isinstance(run.get(k, {}), dict)
-            for k in ("skydive", "dynamical", "solver", "resources", "efm")):
-        raise SystemExit("expected bootlab-run/1 and Skydive option tables")
+def check_model_card(run, model, spectrum, objective):
+    """Shared with the standalone Navigator. These parameters are compiled into the native model."""
     expected = dict(format="bootlab-spectrum/1", default_above_unitarity="0",
                     gap=[dict(channel=c, spins=[0], delta="3") for c in ("S", "V")],
                     isolated=[dict(channel="S", spin=0, delta="Delta_s"),
@@ -35,6 +32,14 @@ def load(path, run, model, spectrum, objective):
             run.get("coords") != {"names": AXES} or run.get("numerics") != {"lambda": 11, "solver_precision": 512}):
         raise SystemExit("sdpx-o2/1 requires the fixed mixed model, spectrum, objective, coordinates and "
                          "numerics in examples/o2-sdpx")
+
+
+def load(path, run, model, spectrum, objective):
+    # These parameters are in the compiled Rust model. Never silently ignore a card edit.
+    if run.get("format") != "bootlab-run/1" or any(not isinstance(run.get(k, {}), dict)
+            for k in ("skydive", "dynamical", "solver", "resources", "efm")):
+        raise SystemExit("expected bootlab-run/1 and Skydive option tables")
+    check_model_card(run, model, spectrum, objective)
     opts = run.get("skydive", {})
     if ("scan" in run or "feasibility" in run or opts.get("dual_mu") is not False or
             opts.get("mixed_precision") or opts.get("sparse_perturbations") or
