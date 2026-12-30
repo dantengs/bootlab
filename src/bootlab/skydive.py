@@ -34,7 +34,7 @@ from .skydive_journal import (
     save_json, solve_identity, solve_inputs, solve_source,
 )
 from .skydive_state import (
-    GAP_FLOOR, GAP_RHO, TRACK_FLOOR, TRACK_KAPPA, _recover_hessian, advance_bfgs, boundary_reference, bounded_jump,
+    GAP_FLOOR, GAP_RHO, TRACK_FLOOR, TRACK_KAPPA, advance_bfgs, boundary_reference, bounded_jump,
     call_precision, call_state, ending, first_boundary_record, flat_hessian, gap_threshold, in_box, moved,
     optimal_ending, preserve_checkpoint, reached_gap, scaled, source_state, start_state, step_bfgs, tracked_gap_limit,
 )

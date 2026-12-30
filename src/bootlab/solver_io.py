@@ -42,10 +42,29 @@ def finite_values(values) -> bool:
         return False
 
 
+def solver_options(args_file: Path, bits: int = None) -> dict:
+    """The bound's sdpb options (the generator's sdpb.args.json, sdpb's command line) by flag name: a value, or
+    True for a switch. A Skydive passes them to dynamical_sdp, as upstream's runSkydive passes the bound's
+    solverParams (SDPB.getParamArgs). When given, bits is the precision requested from the generator."""
+    opts = solver_options_from(json.loads(args_file.read_text()))
+    if bits is not None and int(opts["precision"]) != bits:
+        raise StepFailed(f"generator: the bound's solver precision {opts['precision']} is not "
+                         f"{bits}, requested for the PMP")
+    return opts
+
+
+def solver_options_from(argv: list) -> dict:
+    out, i = {}, 0
+    while i < len(argv):
+        has_value = i + 1 < len(argv) and not argv[i + 1].startswith("--")
+        out[argv[i][2:]] = argv[i + 1] if has_value else True
+        i += 2 if has_value else 1
+    return out
+
+
 def solver_settings(problem, run_dir: Path, step=None) -> dict:
     """Restore the solver parameters of an archived endpoint, including generator defaults."""
     if problem.builtin:
-        from .builtin import solver_options
         if step is None:
             args = run_dir / "endpoint" / "pmp" / "sdpb.args.json"
             if not args.is_file():

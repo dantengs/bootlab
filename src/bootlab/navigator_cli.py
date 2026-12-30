@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 
 from . import navigator as nav
-from .builtin import file_sha256
+from .inputs import file_sha256
 from .navigator_models import CardModel
 
 

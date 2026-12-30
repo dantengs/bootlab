@@ -83,7 +83,7 @@ def mode_settings(opts):
                    dual_mu_profile=mode.profile if mode.profile != "legacy" else None)
 
 
-def _generator(problem, site):
+def generator_settings(problem, site):
     if problem.builtin:
         name = problem.model["generator"]
         if name not in site.generators:
@@ -103,7 +103,7 @@ def dual_program(problem, site):
         return program
     if not opts.get("dual_mu") and "freezeOnNegative" not in problem.run.get("dynamical", {}):
         return None
-    gen = _generator(problem, site)
+    gen = generator_settings(problem, site)
     optimized = uses_optimized_solver(opts)
     key = dual_mu_deploy.site_key(opts.get("dual_mu_beta_mode"), optimized=optimized)
     program = gen.get(key, getattr(site, key, None))
@@ -193,7 +193,7 @@ def preflight_program(problem, site, *, probe=False):
     dyn = problem.run.get("dynamical", {})
     if not _BETA.isdisjoint(dyn):
         if program is None:
-            program = _generator(problem, site).get("dynamical_sdp", site.dynamical_sdp)
+            program = generator_settings(problem, site).get("dynamical_sdp", site.dynamical_sdp)
         require_beta_program(site, program, dyn)
     if dual:
         opts = problem.run.get("skydive", {})

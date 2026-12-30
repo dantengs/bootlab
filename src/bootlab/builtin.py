@@ -6,7 +6,6 @@ the spectrum is a bootlab-spectrum/1 file as for bt-model/2 models, the objectiv
 with the card's objective kinds. Spectrum and objective values may refer to point parameters, worked out
 exactly at each point. Everything is checked here, once.
 """
-import json
 import os
 import re
 import shutil
@@ -16,6 +15,7 @@ from pathlib import Path
 from . import execute, inputs, pmp, skydive
 from .inputs import file_sha256
 from .numbers import Expr, Num, decimal_text, frac
+from .solver_io import solver_options, solver_options_from
 from .solver_modes import DualMu, option_errors
 
 CARD = "bootlab-builtin/1"
@@ -89,26 +89,6 @@ def check_skydive(run, objective) -> list:
         errors.append(f"run.toml [skydive] gap_upper_limit {limit} is not above [solver] "
                       f"dualityGapThreshold {t}: dynamical_sdp would stop as primal-dual optimal before taking a step")
     return errors
-
-
-def solver_options(args_file: Path, bits: int = None) -> dict:
-    """The bound's sdpb options (the generator's sdpb.args.json, sdpb's command line) by flag name: a value, or
-    True for a switch. A Skydive passes them to dynamical_sdp, as upstream's runSkydive passes the bound's
-    solverParams (SDPB.getParamArgs). When given, bits is the precision requested from the generator."""
-    opts = solver_options_from(json.loads(args_file.read_text()))
-    if bits is not None and int(opts["precision"]) != bits:
-        raise execute.StepFailed(f"generator: the bound's solver precision {opts['precision']} is not "
-                                 f"{bits}, requested for the PMP")
-    return opts
-
-
-def solver_options_from(argv: list) -> dict:
-    out, i = {}, 0
-    while i < len(argv):
-        has_value = i + 1 < len(argv) and not argv[i + 1].startswith("--")
-        out[argv[i][2:]] = argv[i + 1] if has_value else True
-        i += 2 if has_value else 1
-    return out
 
 
 def load(run_toml: Path, run: dict, card: dict, spectrum: dict, objective: dict) -> inputs.Problem:

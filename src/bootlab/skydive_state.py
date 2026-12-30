@@ -215,10 +215,9 @@ def kernel_identity(problem) -> dict:
         return {"sparse_solver_sha256": dual_mu_deploy.SPARSE_SHA256}
     if not opts.get("dual_mu") and "freezeOnNegative" not in problem.run.get("dynamical", {}):
         return {}
-    beta, optimized = opts.get("dual_mu_beta_mode"), uses_optimized_solver(opts)
-    revision, digest = dual_mu_deploy.pin(beta, optimized=optimized)
-    return {"dual_mu_kernel": dual_mu_deploy.site_key(beta, optimized=optimized),
-            "dual_mu_revision": revision, "dual_mu_sha256": digest}
+    key, (revision, digest) = dual_mu_deploy.kernel(opts.get("dual_mu_beta_mode"),
+                                                   optimized=uses_optimized_solver(opts))
+    return {"dual_mu_kernel": key, "dual_mu_revision": revision, "dual_mu_sha256": digest}
 
 
 def call_state(problem, bfgs: dict, boundary_on: bool, threshold) -> dict:

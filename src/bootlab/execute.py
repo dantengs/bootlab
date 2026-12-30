@@ -27,7 +27,7 @@ from .errors import SolverFormatError, StepFailed
 from .layout import node_type_of
 from .solver_modes import beta_option_errors, require_beta_program
 from .runtime_hosts import (
-    NET_KINDS, RUNS_NET_SCRIPT, _ADDRESSES, apply_env, choose_scratch, clear, copy_address, ib_address, net_env,
+    NET_KINDS, RUNS_NET_SCRIPT, apply_env, choose_scratch, clear, copy_address, ib_address, net_env,
     net_report, on_host, on_hosts, probe_dirs, remote_argv, runs_measured_note, runs_network, runs_network_lines,
     scratch_candidates, srun_light, ssh_argv, clear_remote, prepare_scratch, scratch_guard,
 )
@@ -42,15 +42,12 @@ from .runtime_site import (
     LAUNCHERS, RANK_ENV, Node, Site, alloc_mem_mb, job_hosts, job_mem_mb, job_seconds_left, local_mem_mb,
     physical_cpus, site_launcher, with_binds,
 )
-from .runtime_transfer import (
-    RECEIVE, _close_copy, _copy_error, _copy_process, _copy_tail, finish_streams, remote_tar, small_tar, stream,
-    tar_argv,
-)
+from .runtime_transfer import RECEIVE, finish_streams, remote_tar, small_tar, stream, tar_argv
 # The status table and all terminateReason handling live in solver_io.
 from .solver_io import (
     call_iterations, flag, read_ext_step_plus, step_stdout_fields,
     DUAL_FEASIBLE, FEASIBLE_JUMPS, OPTIMAL, PRIMAL_DUAL_OPTIMAL, PRIMAL_FEASIBLE, STALLED, STEPPED, UNFINISHED,
-    Dive, _KV, classify, finite_values, read_kv, read_matrix, sdp_size,
+    Dive, classify, finite_values, read_kv, read_matrix, sdp_size,
 )
 
 REPO = Path(__file__).resolve().parents[2]

@@ -13,7 +13,7 @@ import tempfile
 import tomllib
 
 from . import execute, inputs, pmp
-from .builtin import file_sha256
+from .inputs import file_sha256
 from .navigator import Axis, Sample, number, require, stencil
 from .runtime_process import local_env
 

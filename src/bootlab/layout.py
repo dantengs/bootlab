@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass, field, replace
 
 from .bench import precision_rows, sdpb_version, solver_rows
-from .solver_modes import dual_program
+from .solver_modes import dual_program, generator_settings
 
 
 def node_type_of(host: str, node_types: dict) -> str:
@@ -82,17 +82,12 @@ def solver_program(problem, site) -> str | None:
         return None
     if program := dual_program(problem, site):
         return program
-    if problem.builtin:
-        name = problem.model["generator"]
-        if name not in site.generators:
-            raise SystemExit(f"site has no generator {name!r}")
-        gen = site.generators[name]
-        if "scan" in problem.run:
-            if not gen.get("sdpb"):
-                raise SystemExit(f"site generator {name!r} has no sdpb for scan")
-            return gen["sdpb"]
-        return gen.get("dynamical_sdp", site.dynamical_sdp)
-    return site.dynamical_sdp
+    gen = generator_settings(problem, site)
+    if problem.builtin and "scan" in problem.run:
+        if not gen.get("sdpb"):
+            raise SystemExit(f"site generator {problem.model['generator']!r} has no sdpb for scan")
+        return gen["sdpb"]
+    return gen.get("dynamical_sdp", site.dynamical_sdp)
 
 
 def solver_times(bench: dict, key: tuple, ppn: int, transport: str = "ib",

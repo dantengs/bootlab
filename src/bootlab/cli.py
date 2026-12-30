@@ -202,10 +202,9 @@ def where(node) -> str:
 def cmd_check_dual_mu(args):
     site = execute.load_site(args.site or execute.site_name({}))
     options = dict(beta=args.beta_proposals, optimized=args.optimized, sparse=args.sparse)
-    key = dual_mu_deploy.site_key(**options)
+    key, (revision, digest) = dual_mu_deploy.kernel(**options)
     program = getattr(site, key, None)
     dual_mu_deploy.check(site, program, probe=True, **options)
-    revision, digest = dual_mu_deploy.pin(**options)
     print(f"{program}\nSDPB {revision}\nSHA256 {digest}\nimage {site.sif}")
 
 

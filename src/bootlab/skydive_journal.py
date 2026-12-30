@@ -395,8 +395,7 @@ def _check_adaptive_source(problem, run_dir, lines):
     # Changing policy after a committed solve is allowed (e.g. beta proposals
     # to legacy). Check each recorded pin against its own family, independent
     # of whether the current card has already switched back to ordinary CPU.
-    pins = {dual_mu_deploy.site_key(**options): dual_mu_deploy.pin(**options)
-            for options in ({}, {"beta": True}, {"optimized": True})}
+    pins = dict(dual_mu_deploy.kernel(**options) for options in ({}, {"beta": True}, {"optimized": True}))
     for line in lines:
         if not any(key in line for key in KERNEL_KEYS):
             continue

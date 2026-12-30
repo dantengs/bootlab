@@ -86,7 +86,7 @@ def check_available():
 
 def read_out(out_dir: Path, solver=None) -> dict:
     """An optimal solve's out.txt fields and y (strings), and its x files."""
-    from .execute import StepFailed
+    from .errors import StepFailed
     from . import solver_io
 
     res = {}

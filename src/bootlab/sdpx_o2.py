@@ -5,7 +5,7 @@ import subprocess
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 
-from .builtin import file_sha256
+from .inputs import file_sha256
 from .runtime_process import local_env
 
 AXES = ["Delta_phi", "Delta_s"]

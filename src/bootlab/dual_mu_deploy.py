@@ -17,28 +17,27 @@ FLAGS = ("dualCacheLowGap", "stableDualCentering", "freezeOnNegative",
          "dualHandoffThreshold", "dualSeedDirectory")
 
 
-def site_key(beta=False, *, optimized=False, sparse=False):
+def kernel(beta=False, *, optimized=False, sparse=False):
+    """Return the site key and its (revision, SHA256) pin together."""
     if sparse:
         if beta:
             raise SystemExit("sparse perturbations and beta proposals are mutually exclusive")
-        return "sparse_solver"
+        return "sparse_solver", (SPARSE_REVISION, SPARSE_SHA256)
     if optimized:
         if beta:
             raise SystemExit("optimized and beta proposal kernels are mutually exclusive")
-        return "dual_mu_optimized_solver"
-    return "dual_mu_beta_solver" if beta else "dual_mu_solver"
+        return "dual_mu_optimized_solver", (OPTIMIZED_REVISION, OPTIMIZED_SHA256)
+    if beta:
+        return "dual_mu_beta_solver", (BETA_REVISION, BETA_SHA256)
+    return "dual_mu_solver", (REVISION, SHA256)
+
+
+def site_key(beta=False, *, optimized=False, sparse=False):
+    return kernel(beta, optimized=optimized, sparse=sparse)[0]
 
 
 def pin(beta=False, *, optimized=False, sparse=False):
-    if sparse:
-        if beta:
-            raise SystemExit("sparse perturbations and beta proposals are mutually exclusive")
-        return SPARSE_REVISION, SPARSE_SHA256
-    if optimized:
-        if beta:
-            raise SystemExit("optimized and beta proposal kernels are mutually exclusive")
-        return OPTIMIZED_REVISION, OPTIMIZED_SHA256
-    return (BETA_REVISION, BETA_SHA256) if beta else (REVISION, SHA256)
+    return kernel(beta, optimized=optimized, sparse=sparse)[1]
 
 
 def check(site, program, beta=False, probe=False, *, optimized=False, sparse=False):
@@ -50,8 +49,7 @@ def check(site, program, beta=False, probe=False, *, optimized=False, sparse=Fal
 
 def verify_binary(site, program, *, beta=False, optimized=False, sparse=False):
     """Safe on a login node. Do not run the solver or open a checkpoint."""
-    revision, expected = pin(beta, optimized=optimized, sparse=sparse)
-    key = site_key(beta, optimized=optimized, sparse=sparse)
+    key, (revision, expected) = kernel(beta, optimized=optimized, sparse=sparse)
     _verify_file(site, program, key, revision, expected)
 
 

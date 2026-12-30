@@ -7,9 +7,9 @@ from dataclasses import fields, replace
 from pathlib import Path
 
 from . import execute
-from .builtin import solver_options_from
 from .solver_backends import launch_dynamical, read_result
 from .solver_contract import Capabilities, SolveRequest, SolveResult
+from .solver_io import solver_options_from
 from .solver_modes import MODE_OPTIONS
 
 
