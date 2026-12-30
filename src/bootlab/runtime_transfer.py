@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-from .runtime_site import Site
+from .runtime_site import Site, _image_argv
 
 # Copies with transfer srun: a light srun step on the target runs receive.py (the site's python), node 0 sends
 # its tar over a direct TCP connection. Through Slurm's own stdin forwarding a copy ran at 39 MB/s, and sbcast
@@ -28,15 +28,14 @@ def small_tar(files: list) -> bytes:
 
 def tar_argv(site: Site, *args) -> list:
     """tar in the image, with the site's binds."""
-    binds = [x for b in site.binds for x in ("--bind", b)]
-    return ["apptainer", "exec", *binds, site.sif, "tar", *map(str, args)]
+    return [*_image_argv(site), "tar", *map(str, args)]
 
 
 def remote_tar(site: Site, *args, before: str = "") -> str:
     """The same as a shell command on another node; before: shell text in front of tar in the same pipeline (a
     file list into tar -T -). Over ssh apptainer comes from multinode.remote_setup; an srun step has the
     driver's environment."""
-    tar = " ".join(shlex.quote(a) for a in tar_argv(site, *args))
+    tar = shlex.join(tar_argv(site, *args))
     setup = f"{site.multinode['remote_setup']} > /dev/null 2>&1; " if site.transfer == "ssh" else ""
     return f"{setup}{before}{tar}"
 

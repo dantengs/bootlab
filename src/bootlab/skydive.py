@@ -476,8 +476,7 @@ class Run(report.DriverLog):
     def restore_jump_checkpoint(self, record: int, procs):
         """Restore the source generation after recording the rejected call."""
         if self.ck_store is not None:
-            self.ck_store.jump_layout(record, self.node, procs)
-            return self.ck_store.restore(self.ck_store.record_path(record))
+            return self.ck_store.restore_jump(record, self.node, procs)
 
     def jump_back(self, line: dict, bfgs: dict, history: list) -> tuple:
         """The next retry's point, BFGS state and checkpoint generation, all from the same source record."""
@@ -493,25 +492,25 @@ class Run(report.DriverLog):
         removed, and the checkpoint set back to the generation kept for the record before it (none: a cold start,
         as the call was)."""
         record, exact = resume_checkpoint_record(history)
-        before = None
+        generation = None
         if self.ck_store is not None:
             if exact:
-                self.ck_store.jump_layout(record, self.node, history[-1]["procs"])
-            before = self.ck_store.kept_for(record, exact=exact)
-            if before is not None:
+                generation = self.restore_jump_checkpoint(record, history[-1]["procs"])
+            elif (before := self.ck_store.kept_for(record)) is not None:
                 generation = self.ck_store.restore(before)
+                record = before.name
         journal.archive_low_logs(self.dir, n, bits)
         self._discard_step(sdir)
         if self.ck_store is None:
             # A replay has the recorded call state but no binary generation to restore.
             self.event(n, "again at full precision from the provisional call's starting state")
             return not history[-1].get("first_call", False)
-        if before is None:
+        if generation is None:
             shutil.rmtree(self.ck, ignore_errors=True)
             self.event(n, "again at full precision from scratch (no generation before it)")
         else:
-            self.event(n, f"again at full precision from generation {generation}, kept for record {before.name}")
-        return before is not None
+            self.event(n, f"again at full precision from generation {generation}, kept for record {record}")
+        return generation is not None
 
     def keep_checkpoint(self):
         """The solver's checkpoint, for a resume to start hot (docs/en/interfaces.md section 11): the run's checkpoint/,

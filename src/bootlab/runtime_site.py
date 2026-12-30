@@ -122,6 +122,12 @@ def configured_site(name: str, d: Path, s: dict) -> Site:
     return site
 
 
+def _image_argv(site: Site) -> list:
+    """The same container and ordered bind mounts for programs, transfers and preflight."""
+    binds = [arg for path in site.binds for arg in ("--bind", path)]
+    return ["apptainer", "exec", *binds, site.sif]
+
+
 def with_binds(site: "Site", dirs: list) -> "Site":
     """The site with the run's own directories bound into the container too (a candidate like $TMPDIR is known
     only on the node)."""
@@ -130,11 +136,12 @@ def with_binds(site: "Site", dirs: list) -> "Site":
     extra = []
     for d in dirs:
         top = Path(d)
-        if any(top == b or b in top.parents for b in have):
+        if any(top.is_relative_to(b) for b in have):
             continue
         while top.parent != top.parent.parent and not top.exists():
             top = top.parent
-        if not any(top == b or b in top.parents for b in have + [Path(x) for x in extra]):
+        if not any(top.is_relative_to(b) for b in have):
+            have.append(top)
             extra.append(str(top))
     return dataclasses.replace(site, binds=site.binds + extra) if extra else site
 
@@ -148,8 +155,8 @@ def site_launcher(site: Site) -> tuple:
         return site.launcher, f"the site (or bootlab.toml) says launcher = {site.launcher}"
     if os.environ.get("SLURM_JOB_ID"):
         return "slurm", f"SLURM_JOB_ID is set ({os.environ['SLURM_JOB_ID']}): inside a Slurm job"
-    if shutil.which("sbatch"):
-        return "slurm", f"sbatch is on PATH ({shutil.which('sbatch')})"
+    if sbatch := shutil.which("sbatch"):
+        return "slurm", f"sbatch is on PATH ({sbatch})"
     return "local", "no SLURM_JOB_ID and no sbatch on PATH: a machine without Slurm"
 
 
@@ -192,18 +199,12 @@ class Node:
 
     @staticmethod
     def here(node_types: dict = None, launcher: str = "slurm", mem_gb: int = None) -> "Node":
-        if launcher == "local":    # one machine: its physical cores and the memory available now
-            host = socket.gethostname().split(".")[0]
-            cpus = physical_cpus(os.sched_getaffinity(0))
-            return Node(host, node_type_of(host, node_types or {}), len(cpus), local_mem_mb(mem_gb),
-                        launcher="local", cpus=cpus)
         host = socket.gethostname().split(".")[0]
-        cpus = os.sched_getaffinity(0)
-        cores = set()
-        for c in cpus:
-            topo = Path(f"/sys/devices/system/cpu/cpu{c}/topology")
-            cores.add(((topo / "physical_package_id").read_text().strip(), (topo / "core_id").read_text().strip()))
-        return Node(host, node_type_of(host, node_types or {}), len(cores), job_mem_mb(), job_hosts(host))
+        cpus = physical_cpus(os.sched_getaffinity(0))
+        kind = node_type_of(host, node_types or {})
+        if launcher == "local":
+            return Node(host, kind, len(cpus), local_mem_mb(mem_gb), launcher="local", cpus=cpus)
+        return Node(host, kind, len(cpus), job_mem_mb(), job_hosts(host))
 
 
 def job_hosts(here: str):

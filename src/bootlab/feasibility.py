@@ -109,22 +109,18 @@ def checkpoint_fingerprint(directory, receipt, node, procs, bits):
     """Validate the committed SDPB generation and hash its exact rank bytes."""
     try:
         directory = Path(directory)
-        if directory.is_symlink():
+        if directory.is_symlink() or (directory / "checkpoint.json").is_symlink():
             return None
-        if (directory / "checkpoint.json").is_symlink():
-            return None
-        data = json.loads((directory / "checkpoint.json").read_text())
-        generation = CheckpointStore(directory).generation()
-        if int(data["options"]["precision"]) != bits:
-            return None
-        if data["options"]["sdpDir"] != receipt["sdp_path"]:
+        data = CheckpointStore(directory).metadata()
+        generation, options = data["current"], data["options"]
+        if int(options["precision"]) != bits or options["sdpDir"] != receipt["sdp_path"]:
             return None
         lay = {"nodes": [node.host], "node_type": node.node_type, "ppn": procs, "precision": bits}
-        wanted = set(rank_files(lay, generation))
-        found = {p.name for p in directory.iterdir() if p.name.startswith(f"checkpoint_{generation}_")}
-        if found != wanted:
+        names = rank_files(lay, generation)
+        wanted = {p.name for p in directory.iterdir() if p.name.startswith(f"checkpoint_{generation}_")}
+        if wanted != set(names):
             return None
-        _rank_sizes(directory, lay, generation)
+        _rank_sizes(directory, lay, names)
         # SDPB assigns blocks to ranks using these costs. Never re-time a multi-rank checkpoint.
         if procs > 1:
             timings = directory / "block_timings"

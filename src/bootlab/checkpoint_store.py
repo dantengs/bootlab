@@ -13,6 +13,7 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from itertools import repeat
 from pathlib import Path
 
 from .errors import SolverFormatError, StepFailed
@@ -20,25 +21,26 @@ from .errors import SolverFormatError, StepFailed
 
 RANK_FILE = re.compile(r"checkpoint_\d+_\d+")
 LEGACY_RANK_FILE = re.compile(r"checkpoint\.\d+")
+_AUX_FILE = re.compile(rf"checkpoint(?:_new)?\.json|{RANK_FILE.pattern}|{LEGACY_RANK_FILE.pattern}")
 SCHUR_FILE = re.compile(r"Q_cholesky\.txt|schur_(?:complement_cholesky|off_diagonal)_\d+\.txt")
 
 
 def check_hard_links(runs: Path):
-    """At the start: the runs file system makes hard links (kept/ is made of them, SPEC 7.3). Not: stop,
-    saying why (no copy instead: each kept generation would then cost a whole copy)."""
+    """Reject filesystems that cannot retain generations as hard links (SPEC 7.3)."""
     try:
         with tempfile.TemporaryDirectory(prefix=".bootlab-link-probe-", dir=runs) as tmp:
             probe = Path(tmp) / "source"
             probe.touch(exist_ok=False)
             os.link(probe, probe.with_name("link"))
             count = probe.stat().st_nlink
-            ok, why = count == 2, f"st_nlink {count}, want 2"
+            if count == 2:
+                return
+            why = f"st_nlink {count}, want 2"
     except OSError as e:
-        ok, why = False, str(e)
-    if not ok:
-        raise SystemExit(f"the runs directory {runs} cannot make hard links ({why}): bootlab keeps the solver's "
-                         f"checkpoint generations by hard links there (docs/en/interfaces.md section 11); put runs on a file "
-                         f"system that does (sites/_template/site.toml)")
+        why = str(e)
+    raise SystemExit(f"the runs directory {runs} cannot make hard links ({why}): bootlab keeps the solver's "
+                     f"checkpoint generations by hard links there (docs/en/interfaces.md section 11); put runs on a file "
+                     f"system that does (sites/_template/site.toml)")
 
 
 def wait_present(d: Path, names: list, what: str):
@@ -79,9 +81,8 @@ def _check_blocks(path: Path, size: int, bits: int):
                 raise ValueError(f"{path}: invalid or truncated {h} x {w} block at {bits} bits")
 
 
-def _rank_sizes(directory, lay, g, checked=None, default_bits=None):
+def _rank_sizes(directory, lay, names, checked=None, default_bits=None):
     """New snapshots carry lengths in MPI rank order. Legacy ones need the block check on restore."""
-    count = _rank_count(lay)
     if not isinstance(lay["node_type"], str) or not lay["node_type"].strip():
         raise ValueError("missing checkpoint node type")
     bits = lay.get("precision", default_bits)
@@ -89,11 +90,11 @@ def _rank_sizes(directory, lay, g, checked=None, default_bits=None):
         raise ValueError("invalid checkpoint precision")
     if "rank_bytes" in lay:
         sizes = lay["rank_bytes"]
-        if not isinstance(sizes, list) or len(sizes) != count or any(type(s) is not int for s in sizes):
+        if not isinstance(sizes, list) or len(sizes) != len(names) or any(type(s) is not int for s in sizes):
             raise ValueError("invalid rank_bytes for checkpoint layout")
     actual = []
-    for r in range(count):
-        path = directory / f"checkpoint_{g}_{r}"
+    for r, name in enumerate(names):
+        path = directory / name
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -105,7 +106,7 @@ def _rank_sizes(directory, lay, g, checked=None, default_bits=None):
             raise ValueError(f"{path}: expected {sizes[r]} bytes, found {size}")
         actual.append(size)
     if bits and "rank_bytes" not in lay and checked != (bits, actual):
-        for name, size in zip(rank_files(lay, g), actual):
+        for name, size in zip(names, actual):
             _check_blocks(directory / name, size, bits)
     return actual
 
@@ -113,14 +114,14 @@ def _rank_sizes(directory, lay, g, checked=None, default_bits=None):
 def kept_layout(kept: Path, node=None, ppn=None, *, default_bits=None) -> dict:
     if kept.is_symlink() or kept.parent.is_symlink():
         raise ValueError(f"symlinked checkpoint snapshot: {kept}")
-    lay = json.loads((kept / "layout.json").read_text())
+    lay = CheckpointStore.layout(kept)
     g = CheckpointStore(kept).generation()
     if type(lay["generation"]) is not int or g != lay["generation"]:
         raise ValueError(f"checkpoint.json names generation {g}, layout.json names {lay['generation']}")
     if not (kept / "block_timings").is_file():
         raise ValueError("missing block_timings")
-    sizes = _rank_sizes(kept, lay, g, default_bits=default_bits)
-    if "rank_bytes" not in lay and len([p for p in kept.iterdir() if RANK_FILE.fullmatch(p.name)]) != len(sizes):
+    sizes = _rank_sizes(kept, lay, rank_files(lay, g), default_bits=default_bits)
+    if "rank_bytes" not in lay and sum(1 for p in kept.iterdir() if RANK_FILE.fullmatch(p.name)) != len(sizes):
         raise ValueError("unexpected ranks for checkpoint layout")
     if ppn is not None and ppn != lay["ppn"]:
         raise ValueError(f"layout needs {lay['ppn']} processes per node, requested {ppn}")
@@ -174,8 +175,18 @@ def convert_rank_file(src: Path, dst: Path, n_from: int, n_to: int):
     dst.write_bytes(out)
 
 
-def _convert(args):
-    convert_rank_file(*args)
+def _link_generation(src, dest, names):
+    """Only rank data can be shared. The solver may rewrite its metadata in place."""
+    for n in names:
+        os.link(src / n, dest / n)
+    for n in ("block_timings", "checkpoint.json"):
+        shutil.copy(src / n, dest / n)
+
+
+def _records(directory, limit):
+    entries = directory.iterdir() if directory.exists() else ()
+    numbers = (int(p.name) for p in entries if p.name.isdigit())
+    return (k for k in numbers if k <= limit)
 
 
 class CheckpointStore:
@@ -187,7 +198,7 @@ class CheckpointStore:
         self._checked = None
 
     @contextmanager
-    def _stage(self):
+    def _stage(self, files):
         # The run has one writer. A retry or restore also reclaims a killed conversion.
         stage = self.ck / ".bootlab-checkpoint.new"
         if stage.exists():
@@ -195,14 +206,22 @@ class CheckpointStore:
         stage.mkdir()
         try:
             yield stage
+            # Publish the pointer last, only after all ranks have been staged successfully.
+            self.invalidate_aux()
+            for n in (*files, "checkpoint.json"):
+                os.replace(stage / n, self.ck / n)
         finally:
             shutil.rmtree(stage)
 
-    def generation(self) -> int:
-        g = json.loads((self.ck / "checkpoint.json").read_text())["current"]
+    def metadata(self) -> dict:
+        data = json.loads((self.ck / "checkpoint.json").read_text())
+        g = data["current"]
         if type(g) is not int or g < 0:
             raise ValueError(f"{self.ck}: invalid checkpoint generation")
-        return g
+        return data
+
+    def generation(self) -> int:
+        return self.metadata()["current"]
 
     def current_generation(self):
         return self.generation() if (self.ck / "checkpoint.json").is_file() else None
@@ -233,13 +252,9 @@ class CheckpointStore:
             if folder.is_symlink():
                 folder.unlink()
             elif folder.is_dir():
+                pattern = SCHUR_FILE if name == ".schur" else _AUX_FILE
                 for f in folder.iterdir():
-                    if name == ".schur":
-                        owned = SCHUR_FILE.fullmatch(f.name)
-                    else:
-                        owned = (f.name in ("checkpoint.json", "checkpoint_new.json")
-                                 or RANK_FILE.fullmatch(f.name) or LEGACY_RANK_FILE.fullmatch(f.name))
-                    if owned:
+                    if pattern.fullmatch(f.name):
                         f.unlink()
 
     @property
@@ -262,15 +277,12 @@ class CheckpointStore:
         kept = self.record_path(record)
         names = rank_files(lay, g)
         wait_present(self.ck, names, "checkpoint")
-        sizes = _rank_sizes(self.ck, lay, g, self._checked, default_bits)
+        sizes = _rank_sizes(self.ck, lay, names, self._checked, default_bits)
         self._checked = lay.get("precision", default_bits), sizes
         new = kept.with_suffix(".new")
         shutil.rmtree(new, ignore_errors=True)
         new.mkdir(parents=True)
-        for n in names:
-            os.link(self.ck / n, new / n)
-        for n in ("block_timings", "checkpoint.json"):
-            shutil.copy(self.ck / n, new / n)
+        _link_generation(self.ck, new, names)
         (new / "layout.json").write_text(json.dumps({**lay, "generation": g, "rank_bytes": sizes}) + "\n")
         shutil.rmtree(kept, ignore_errors=True)
         new.rename(kept)
@@ -293,8 +305,8 @@ class CheckpointStore:
         if exact:
             kept = d / str(records)
             return kept if kept.is_dir() else None
-        ks = [int(p.name) for p in d.iterdir() if p.name.isdigit() and int(p.name) <= records] if d.exists() else []
-        return d / str(max(ks)) if ks else None
+        k = max(_records(d, records), default=None)
+        return d / str(k) if k is not None else None
 
     def jump_layout(self, record: int, node=None, ppn=None) -> dict:
         """Check the saved generation and MPI layout before a jump retry changes the run."""
@@ -307,8 +319,7 @@ class CheckpointStore:
     def prune(self, records: int, keep: int, *, protect: int = 0):
         """Keep the last `keep` snapshots and any source still needed for a jump rollback."""
         d = self.retained
-        ks = sorted(int(p.name) for p in d.iterdir() if p.name.isdigit() and int(p.name) <= records) if d.exists() else []
-        for k in ks[:-keep]:
+        for k in sorted(_records(d, records))[:-keep]:
             if k != protect:
                 shutil.rmtree(d / str(k))
 
@@ -317,17 +328,18 @@ class CheckpointStore:
         record = int(kept.name)
         if kept.absolute() != self.record_path(record).absolute():
             raise ValueError(f"{kept} is not a record of {self.ck}; import_kept first")
-        lay = kept_layout(kept)
-        g = lay["generation"]
+        return self._restore(kept, kept_layout(kept))
+
+    def restore_jump(self, record: int, node, ppn) -> int:
+        """Use the exact snapshot whose ranks and allocation jump_layout just validated."""
+        lay = self.jump_layout(record, node, ppn)
+        return self._restore(self.record_path(record), lay)
+
+    def _restore(self, kept, lay):
+        record, g = int(kept.name), lay["generation"]
         names = set(rank_files(lay, g))
-        with self._stage() as stage:
-            for n in names:
-                os.link(kept / n, stage / n)
-            for n in ("block_timings", "checkpoint.json"):
-                shutil.copy(kept / n, stage / n)
-            self.invalidate_aux()
-            for n in (*names, "block_timings", "checkpoint.json"):
-                os.replace(stage / n, self.ck / n)
+        with self._stage((*names, "block_timings")) as stage:
+            _link_generation(kept, stage, names)
         self._converted = None
         for f in self.ck.iterdir():
             if RANK_FILE.fullmatch(f.name) and f.name not in names:
@@ -338,9 +350,7 @@ class CheckpointStore:
             elif p.name.isdigit() and int(p.name) > record:
                 if "rank_bytes" in lay:
                     shutil.rmtree(p)
-                else:
-                    # A legacy file can end on a block boundary even after losing entire blocks.
-                    # Keep a fallback out of the record search.
+                else:  # A truncated legacy file can end on a block boundary. Keep a fallback.
                     p.rename(p.with_name(f"{p.name}.rollback-{time.time_ns()}"))
         return g
 
@@ -350,15 +360,12 @@ class CheckpointStore:
         meta = json.loads((ck / "checkpoint.json").read_text())
         g = meta["current"]
         names = rank_files(lay, g + 1)
-        with self._stage() as stage:
-            jobs = [(ck / a, stage / b, limbs(bits_from), limbs(bits_to))
-                    for a, b in zip(rank_files(lay, g), names)]
-            with ProcessPoolExecutor(max_workers=min(len(jobs), os.cpu_count() or 1, 32)) as pool:
-                list(pool.map(_convert, jobs))
+        with self._stage(names) as stage:
+            sources = (ck / n for n in rank_files(lay, g))
+            targets = (stage / n for n in names)
+            with ProcessPoolExecutor(max_workers=min(len(names), os.cpu_count() or 1, 32)) as pool:
+                list(pool.map(convert_rank_file, sources, targets, repeat(limbs(bits_from)), repeat(limbs(bits_to))))
             meta.update(current=g + 1, backup=g)
             (stage / "checkpoint.json").write_text(json.dumps(meta, indent=4) + "\n")
-            self.invalidate_aux()
-            for n in (*names, "checkpoint.json"):
-                os.replace(stage / n, ck / n)
         self._converted = (g + 1, bits_to)
         return g + 1

@@ -63,13 +63,16 @@ def on_hosts(site: Site, node: Node, script: str, hosts: list = None, stdin: byt
         if r.returncode != 0:
             raise StepFailed(f"{remote}: {script[:200]!r} exit {r.returncode}: {text[-800:]}"
                              f"{r.stderr.decode(errors='replace')[-400:]}")
-        for h in remote:
-            out[h] = "".join(line.split("\t", 1)[1] + "\n" for line in text.splitlines()
-                             if line.startswith(h + "\t") and line.split("\t", 1)[1])
+        lines = {h: [] for h in remote}
+        for line in text.splitlines():
+            host, _, value = line.partition("\t")
+            if value and host in lines:
+                lines[host].append(value + "\n")
+        out = {h: "".join(parts) for h, parts in lines.items()}
     elif remote:
         with ThreadPoolExecutor(len(remote)) as ex:
             futures = {h: ex.submit(on_host, site, node, h, script, stdin) for h in remote}
-        out.update({h: f.result() for h, f in futures.items()})
+        out = {h: f.result() for h, f in futures.items()}
     if node.host in hosts:
         out[node.host] = on_host(site, node, node.host, script, stdin)
     return out
@@ -104,9 +107,15 @@ def _legacy_scratch(run_dir, root):
                for p in root.iterdir())
 
 
+def _check_owner(marker: Path, owner: str) -> str:
+    m = shlex.quote(str(marker))
+    return f'test ! -L {m} && test -f {m} && test "$(cat -- {m})" = {owner} || exit 1'
+
+
 def prepare_scratch(site: Site, node: Node, run_dir: Path, scratch: Path):
     """Claim a run's scratch on each node before any writes, including after a resume."""
-    if node.others and site.transfer == "srun" and not getattr(site, "python", None):
+    others = node.others
+    if others and site.transfer == "srun" and not getattr(site, "python", None):
         raise SystemExit("srun transfers require site.python for the receiving nodes")
     root = scratch.absolute()
     run = run_dir.resolve()
@@ -129,13 +138,12 @@ def prepare_scratch(site: Site, node: Node, run_dir: Path, scratch: Path):
             raise SystemExit(f"refusing non-empty unowned scratch {root}")
         with marker.open("x") as stream:
             stream.write(owner + "\n")
-    if node.others:
-        d, m = shlex.quote(str(root)), shlex.quote(str(marker))
+    if others:
+        d = shlex.quote(str(root))
         script = (_no_links(root) + f"mkdir -p -- {shlex.quote(str(root.parent))} || exit 1; "
                   f"if mkdir -m 700 -- {d} 2>/dev/null; then "
-                  f"(set -C; echo {owner} > {m}) || exit 1; fi; "
-                  f'test ! -L {m} && test -f {m} && test "$(cat -- {m})" = {owner} || exit 1')
-        on_hosts(site, node, script, node.others)
+                  f"(set -C; echo {owner} > {shlex.quote(str(marker))}) || exit 1; fi; " + _check_owner(marker, owner))
+        on_hosts(site, node, script, others)
     node.scratch_claim = root, owner
 
 
@@ -148,8 +156,7 @@ def scratch_guard(node: Node, path: Path) -> str:
         root, owner = claim
         if not path.is_relative_to(root):
             raise StepFailed(f"{path} is outside scratch {root}")
-        m = shlex.quote(str(root / _OWNER))
-        script += f'test ! -L {m} && test -f {m} && test "$(cat -- {m})" = {owner} || exit 1; '
+        script += _check_owner(root / _OWNER, owner) + "; "
     return script
 
 
@@ -184,32 +191,27 @@ def clear(site: Site, node: Node, d: Path):
 _ADDRESSES = {}
 
 
-def _address(site, node, host, prefix):
-    out = on_host(site, node, host, "ip -4 -o addr")
-    for word in out.split():
+def _address(site, node, host, prefix=None):
+    key = host if prefix is None else (host, prefix)
+    if key in _ADDRESSES:
+        return _ADDRESSES[key]
+    if prefix is None:
+        prefix = site.multinode["ipoib_prefix"]
+    for word in on_host(site, node, host, "ip -4 -o addr").split():
         if word.startswith(prefix):
-            return word.split("/")[0]
+            _ADDRESSES[key] = word.split("/")[0]
+            return _ADDRESSES[key]
     raise StepFailed(f"{host}: no IPv4 address in {prefix}")
 
 
 def ib_address(site: Site, node: Node, host: str) -> str:
-    """The host's IPoIB address (site multinode.ipoib_prefix), read once."""
-    if host not in _ADDRESSES:
-        prefix = site.multinode["ipoib_prefix"]
-        _ADDRESSES[host] = _address(site, node, host, prefix)
-    return _ADDRESSES[host]
+    return _address(site, node, host)
 
 
 def copy_address(site: Site, node: Node, host: str) -> str:
-    """A node's address for copies: on multinode.copy_network (an IPv4 prefix, a fast network), or the
-    address its name resolves to."""
+    """Resolve a copy-network address by prefix, or use the node's name."""
     prefix = (site.multinode or {}).get("copy_network")
-    if not prefix:
-        return socket.gethostbyname(host)
-    key = (host, prefix)
-    if key not in _ADDRESSES:
-        _ADDRESSES[key] = _address(site, node, host, prefix)
-    return _ADDRESSES[key]
+    return _address(site, node, host, prefix) if prefix else socket.gethostbyname(host)
 
 
 def apply_env(site: Site):
@@ -333,34 +335,26 @@ def probe_dirs(site: "Site", node: "Node", candidates: list, hosts: list) -> dic
 
 
 def choose_scratch(site: "Site", node: "Node", run_dir: Path):
-    """The run's scratch directory from site.scratch (one path: as before, no probe); the generator's blocks go
-    in it (blocks on /tmp or on NFS made no measurable difference). Candidates in order: the first
-    that every node of the job resolves to the same path and can write; "shared" is <run dir>/work on the runs
-    file system, which every node sees (nothing copied between nodes, Node.shared). Returns (scratch, shared,
-    notes)."""
+    """A single local path needs no probe. Otherwise use the first path writable and
+    identical on all nodes, or the run's shared work directory at the "shared" entry."""
     cands = scratch_candidates(site.scratch)
     if len(cands) == 1 and cands[0] != "shared":
         scratch = Path(os.path.expandvars(cands[0])) / run_dir.name
-        notes = [f"scratch {scratch} (the site's one path)"]
-        shared = False
-    else:
-        found = probe_dirs(site, node, cands, node.all_hosts)
-        notes, scratch, shared, i = [], None, False, 0
-        for c in cands:
-            if c == "shared":
-                scratch, shared = run_dir / "work", True
-                notes.append(f"scratch {scratch}: shared, on the runs file system every node sees")
-                break
-            got = [found[h][i] for h in node.all_hosts]
-            i += 1
-            paths = {p for p, _, _ in got}
-            ok = len(paths) == 1 and all(w == "1" for _, w, _ in got)
-            notes.append(f"candidate {c}: " + ", ".join(f"{h} {p} {'writable' if w == '1' else 'not writable'} "
-                                                        f"{g} GB free" for h, (p, w, g) in zip(node.all_hosts, got)))
-            if ok:
-                scratch = Path(paths.pop()) / run_dir.name
-                notes.append(f"scratch {scratch}")
-                break
-        if scratch is None:
-            raise SystemExit("no scratch candidate is writable on every node:\n  " + "\n  ".join(notes))
-    return scratch, shared, notes
+        return scratch, False, [f"scratch {scratch} (the site's one path)"]
+    hosts = node.all_hosts
+    found = probe_dirs(site, node, cands, hosts)
+    notes = []
+    for i, c in enumerate(cands):
+        if c == "shared":  # later candidates are never needed, so indices before this match the probe
+            scratch = run_dir / "work"
+            notes.append(f"scratch {scratch}: shared, on the runs file system every node sees")
+            return scratch, True, notes
+        got = [found[h][i] for h in hosts]
+        notes.append(f"candidate {c}: " + ", ".join(f"{h} {p} {'writable' if w == '1' else 'not writable'} "
+                                                    f"{g} GB free" for h, (p, w, g) in zip(hosts, got)))
+        paths = {p for p, _, _ in got}
+        if len(paths) == 1 and all(w == "1" for _, w, _ in got):
+            scratch = Path(paths.pop()) / run_dir.name
+            notes.append(f"scratch {scratch}")
+            return scratch, False, notes
+    raise SystemExit("no scratch candidate is writable on every node:\n  " + "\n  ".join(notes))

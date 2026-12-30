@@ -125,11 +125,9 @@ def probe_single(site):
 
 def _probe_image(site, program, expected, revision, required):
     from .runtime_process import local_env
+    from .runtime_site import _image_argv
 
-    command = ["apptainer", "exec"]
-    for b in site.binds:
-        command.extend(["--bind", b])
-    command.append(site.sif)
+    command = _image_argv(site)
     env = local_env()
     for key in getattr(site, "env_unset", ()):
         env.pop(key, None)

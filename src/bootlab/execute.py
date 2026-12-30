@@ -18,6 +18,7 @@ import subprocess
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 
 from . import runtime_site, runtime_transfer, solver_io
@@ -420,41 +421,41 @@ def tree_size(site: Site, node: Node, host: str, d: Path) -> tuple:
 
 
 def distribute(site: Site, node: Node, src: Path) -> dict:
-    """The directory src of node 0 to the same path on every other node of the job: the directory tree first
-    in one remote call (tar streams making the same parent directories at once lost a file), then
-    copy_streams tar streams to each node (tar | ssh over IPoIB, or tar | an srun step's stdin), all nodes at
-    once, the files dealt to the streams largest first. Checked by the number of files and their bytes on each
-    node. Returns {files, bytes, seconds}."""
+    """Create all directories first to prevent tar streams racing to create parents. Deal files
+    largest first to concurrent streams (SSH or srun-launched TCP), then check counts and sizes."""
     t = time.time()
     others = node.others
     if others and site.transfer == "srun" and not getattr(site, "python", None):
         raise StepFailed("srun transfers require site.python for the receiving nodes")
-    files = sorted(((p.stat().st_size, str(p.relative_to(src))) for p in src.rglob("*") if p.is_file()), reverse=True)
-    dirs = "\n".join(str(p.relative_to(src)) for p in src.rglob("*") if p.is_dir())
+    files, dirs = [], []
+    for p in src.rglob("*"):
+        if p.is_file():
+            files.append((p.stat().st_size, str(p.relative_to(src))))
+        elif p.is_dir():
+            dirs.append(str(p.relative_to(src)))
+    files.sort(reverse=True)
     want = (len(files), sum(s for s, _ in files))
     k = site.multinode.get("copy_streams", 1)
     lists = []
     try:
-        for i in range(k):
-            names = [n for _, n in files[i::k]]
-            if names:
-                lst = src.parent / f".{src.name}.copy{i}"
-                lists.append(lst)
-                lst.write_text("\n".join(names) + "\n")
+        for i in range(min(k, len(files))):
+            lst = src.parent / f".{src.name}.copy{i}"
+            lists.append(lst)
+            with lst.open("w") as manifest:
+                manifest.writelines(files[j][1] + "\n" for j in range(i, len(files), k))
         path = shlex.quote(str(src))
         on_hosts(site, node, scratch_guard(node, src) + f"mkdir -p -- {path} && cd -- {path} && "
-                 "xargs -r -d '\\n' mkdir -p --", others, dirs.encode())
-        if not lists:
-            bad = []
-        elif site.transfer == "srun":
+                 "xargs -r -d '\\n' mkdir -p --", others, "\n".join(dirs).encode())
+        senders = [tar_argv(site, "-C", src, "-cf", "-", "-T", lst) for lst in lists] if others else []
+        pairs = product(others, senders)
+        bad = []
+        if lists and site.transfer == "srun":
             with ThreadPoolExecutor(len(others) * len(lists)) as ex:
-                bad = [b for b in ex.map(lambda hl: tcp_copy(site, node, hl[0], tar_argv(site, "-C", src, "-cf", "-", "-T", hl[1]), src),
-                                         [(h, lst) for h in others for lst in lists]) if b]
-        else:
-            pipes = (stream(tar_argv(site, "-C", src, "-cf", "-", "-T", lst),
-                            remote_argv(site, node, h, remote_tar(site, "-C", str(src), "-xf", "-"), bulk=True), h)
-                     for h in others for lst in lists)
-            bad = finish_streams(pipes)
+                bad = [b for b in ex.map(lambda pair: tcp_copy(site, node, *pair, src), pairs) if b]
+        elif senders:
+            unpack = remote_tar(site, "-C", str(src), "-xf", "-")
+            bad = finish_streams(stream(send, remote_argv(site, node, h, unpack, bulk=True), h)
+                                 for h, send in pairs)
     finally:
         for lst in lists:
             lst.unlink(missing_ok=True)
@@ -477,9 +478,14 @@ def distribute(site: Site, node: Node, src: Path) -> dict:
 def gather(site: Site, node: Node, d: Path):
     """The files the other nodes wrote under d (the solution's x_<block>.txt of the blocks their ranks hold)
     into d on node 0, keeping node 0's own (nothing to do with a shared scratch)."""
-    for h in node.others:
-        bad = finish_streams([stream(remote_argv(site, node, h, remote_tar(site, "-C", str(d), "-cf", "-", "."), bulk=True),
-                                     tar_argv(site, "-C", d, "-xf", "-", "--skip-old-files"), f"gather {d} from {h}")])
+    others = node.others
+    if not others:
+        return
+    pack = remote_tar(site, "-C", str(d), "-cf", "-", ".")
+    extract = tar_argv(site, "-C", d, "-xf", "-", "--skip-old-files")
+    for h in others:
+        sender = remote_argv(site, node, h, pack, bulk=True)
+        bad = finish_streams([stream(sender, extract, f"gather {d} from {h}")])
         if bad:
             raise StepFailed("; ".join(bad))
 

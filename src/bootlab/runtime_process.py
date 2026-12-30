@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .runtime_site import Site
+from .runtime_site import Site, _image_argv
 
 NODE_MPIRUN = Path(__file__).resolve().parent / "node_mpirun.sh"
 LOCAL_UNSET = ("SLURM_", "PMIX_", "PMI_")   # mpirun in a Slurm job would start its ranks with srun
@@ -27,31 +27,26 @@ def srun_argv(site: Site, argv: list, ntasks: int, cpus: int, mem_mb: int, mpi: 
     """One srun step. Programs of the image run in the container; bt's Hyperion executables run on the host.
     hosts: the step's nodes by name, ntasks and mem_mb then per node (Node.solo, Node.spread); None: one node,
     the step's command as in a job of one node."""
+    count = len(hosts) if hosts else 1
     where = ["--nodes=1"] if hosts is None else [f"--nodes={len(hosts)}", "-w", ",".join(hosts)]
-    if mpi and container and cpus == 1 and (not hosts or len(hosts) == 1) \
-            and getattr(site, "mpi", {}).get("one_node", "mpirun") == "mpirun":
-        # One node: one task, one container, the image's mpirun (node_mpirun.sh), shared memory only. srun
-        # --mpi=pmix with UCX took 21 s to start 256 ranks and 8.7 s to end them, this 0.4 s and 0.1 s
-        # (measured on the development cluster). [mpi] one_node = "srun" keeps a rank a task.
-        cmd = ["srun", "--exact", *where, "--ntasks=1", f"--cpus-per-task={ntasks}", f"--mem={mem_mb}M",
-               "--immediate=10", "--hint=nomultithread", "--cpu-bind=cores", "bash", str(NODE_MPIRUN),
-               "apptainer", "exec"]
-        for b in site.binds:
-            cmd += ["--bind", b]
-        return cmd + [site.sif, "mpirun", "-np", str(ntasks), "--map-by", "core", "--bind-to", "core"] + \
-            [str(a) for a in argv]
-    tasks = [f"--ntasks={ntasks}"] if not hosts or len(hosts) == 1 else \
-        [f"--ntasks={ntasks * len(hosts)}", f"--ntasks-per-node={ntasks}"]
-    cmd = ["srun", "--exact", *where, *tasks, f"--cpus-per-task={cpus}", f"--mem={mem_mb}M",
-           "--immediate=10", "--hint=nomultithread", "--cpu-bind=cores", "--kill-on-bad-exit=1"]
-    if mpi:
-        cmd += [f"--mpi={getattr(site, 'mpi', {}).get('plugin', 'pmix')}", "bash", site.rank_env]
-    if not container:
-        return cmd + [str(a) for a in argv]
-    cmd += ["apptainer", "exec"]
-    for b in site.binds:
-        cmd += ["--bind", b]
-    return cmd + [site.sif] + [str(a) for a in argv]
+    # One container running mpirun avoids PMIx startup overhead on a single node.
+    mpirun = (mpi and container and cpus == 1 and count == 1
+              and getattr(site, "mpi", {}).get("one_node", "mpirun") == "mpirun")
+    cmd = ["srun", "--exact", *where, f"--ntasks={1 if mpirun else ntasks * count}"]
+    if count > 1:
+        cmd.append(f"--ntasks-per-node={ntasks}")
+    cmd += [f"--cpus-per-task={ntasks if mpirun else cpus}", f"--mem={mem_mb}M",
+            "--immediate=10", "--hint=nomultithread", "--cpu-bind=cores"]
+    if mpirun:
+        cmd += ["bash", str(NODE_MPIRUN), *_image_argv(site), "mpirun", "-np", str(ntasks),
+                "--map-by", "core", "--bind-to", "core"]
+    else:
+        cmd.append("--kill-on-bad-exit=1")
+        if mpi:
+            cmd += [f"--mpi={getattr(site, 'mpi', {}).get('plugin', 'pmix')}", "bash", site.rank_env]
+        if container:
+            cmd += _image_argv(site)
+    return [*cmd, *map(str, argv)]
 
 
 def local_env() -> dict:
@@ -77,14 +72,13 @@ def local_argv(site: Site, argv: list, cpus: list, mpi: bool, rankfile: Path = N
     """A program of the image on these cpus: MPI through the image's mpirun with a rankfile (write_rankfile), a
     rank a core of the list; otherwise under the image's taskset (the host needs apptainer only: no host tool
     is assumed, a node had no tar)."""
-    image = ["apptainer", "exec"]
-    for b in site.binds:
-        image += ["--bind", b]
-    image += [site.sif]
+    cmd = _image_argv(site)
     if mpi:
-        return image + ["mpirun", "-np", str(len(cpus)), "--rankfile", str(rankfile),
-                        "--mca", "rmaps_rank_file_physical", "1", "--bind-to", "hwthread"] + [str(a) for a in argv]
-    return image + ["taskset", "-c", ",".join(map(str, cpus))] + [str(a) for a in argv]
+        cmd += ["mpirun", "-np", str(len(cpus)), "--rankfile", str(rankfile),
+                "--mca", "rmaps_rank_file_physical", "1", "--bind-to", "hwthread"]
+    else:
+        cmd += ["taskset", "-c", ",".join(map(str, cpus))]
+    return [*cmd, *map(str, argv)]
 
 
 def start(cmd: list, log: Path, env: dict = None) -> subprocess.Popen:

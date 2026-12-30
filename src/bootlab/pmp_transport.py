@@ -21,22 +21,25 @@ def physical_core_count(cpus, root=Path('/sys/devices/system/cpu')):
 
 def main():
     if sys.argv[1] == '--inside':
-        expected=int(sys.argv[2])
-        context=Path(sys.argv[3])
-        allowed=sorted(os.sched_getaffinity(0))
-        actual=physical_core_count(allowed)
-        record=dict(node=socket.gethostname(),pid=os.getpid(),expected_physical_cores=expected,
-                    actual_physical_cores=actual,allowed_logical_cpus=allowed,ok=actual==expected)
-        (context.parent/('affinity-'+socket.gethostname()+'.json')).write_text(json.dumps(record,indent=2)+'\n')
-        if actual!=expected:
+        expected = int(sys.argv[2])
+        context = Path(sys.argv[3])
+        allowed = sorted(os.sched_getaffinity(0))
+        actual = physical_core_count(allowed)
+        host = socket.gethostname()
+        record = dict(node=host, pid=os.getpid(), expected_physical_cores=expected,
+                      actual_physical_cores=actual, allowed_logical_cpus=allowed, ok=actual == expected)
+        (context.parent / f"affinity-{host}.json").write_text(json.dumps(record, indent=2) + "\n")
+        if actual != expected:
             raise SystemExit(f'physical CPU budget mismatch: expected {expected}, observed {actual}')
-        os.execvp(sys.argv[4],sys.argv[4:])
-    if sys.argv[1] == "--node":
-        _, _, context, host, encoded = sys.argv
-        cfg = json.loads(Path(context).read_text())
-        if host not in cfg["hosts"]:
-            raise SystemExit("worker outside required allocation")
-        worker = json.loads(base64.b64decode(encoded))
+        return os.execvp(sys.argv[4], sys.argv[4:])
+    on_node = sys.argv[1] == "--node"
+    context = sys.argv[2] if on_node else os.environ["BOOTLAB_PMP_CONTEXT"]
+    host, command = sys.argv[3:] if on_node else sys.argv[1:]
+    cfg = json.loads(Path(context).read_text())
+    if host not in cfg["hosts"]:
+        raise SystemExit("worker outside required allocation")
+    if on_node:
+        worker = json.loads(base64.b64decode(command))
         # An SSH-launched srun does not inherit the batch step's
         # SLURM_THREADS_PER_CORE=1. With explicit cpu-bind, hint alone left the
         # remote task with SMT siblings counted against cpus-per-task on 9755.
@@ -51,12 +54,7 @@ def main():
                    HYP_SITE_DIR="/opt/bootlab/site", LD_LIBRARY_PATH="/opt/bootlab/gen/lib")
         cmd += [cfg["sif"], "env", *[f"{k}={v}" for k, v in env.items()],
                 '/usr/bin/python3',cfg['transport'],'--inside',str(cfg['cores']),context,*worker]
-        os.execvp(cmd[0], cmd)
-    context = os.environ["BOOTLAB_PMP_CONTEXT"]
-    cfg = json.loads(Path(context).read_text())
-    host, command = sys.argv[1:]
-    if host not in cfg["hosts"]:
-        raise SystemExit("worker outside required allocation")
+        return os.execvp(cmd[0], cmd)
     outer = shlex.split(command)
     if outer[:2] != ["sh", "-c"] or len(outer) != 3:
         raise SystemExit("unexpected Hyperion transport command")
