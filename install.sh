@@ -7,6 +7,7 @@
 # 2. copies the image's /opt/bootlab/hostpython (r4 and later) to <root>/python and checks it against its MANIFEST
 #    ("<sha256>  <path>  <rpm>" a line); <root>/python/bin/python3 then runs the image's Python 3.12 on the host
 #    with the image's own loader and libraries, without LD_LIBRARY_PATH or PYTHONHOME;
+#    r9 also carries a relocatable SDPX runtime, installed under <root>/sdpx.
 # 3. writes <root>/bootlab.toml (image, and site and runs when given) unless it exists;
 # 4. writes <root>/bin/bootlab, the command (that Python on <root>/src, no PYTHONPATH), unless it exists;
 # 5. checks the installation quickly, a failure stopping it: every module of src/bootlab imports, bin/bootlab
@@ -40,10 +41,27 @@ py=$root/python
 [ ! -e "$py" ] || die "$py exists: the installation leaves it as it is (move it away to install anew)"
 apptainer exec "$image" test -f /opt/bootlab/hostpython/MANIFEST \
   || die "$image has no /opt/bootlab/hostpython (an image from r4 on carries the driver's Python)"
+sdpx=$root/sdpx
+has_sdpx=$(apptainer exec --cleanenv "$image" sh -ec '
+  if test -d /opt/bootlab/sdpx; then
+    test -s /opt/bootlab/sdpx/MANIFEST
+    echo yes
+  else
+    echo no
+  fi')
+if [ "$has_sdpx" = yes ]; then
+  [ ! -e "$sdpx" ] && [ ! -L "$sdpx" ] || die "$sdpx already exists"
+fi
 apptainer exec --bind "$root" "$image" cp -a /opt/bootlab/hostpython "$py"
 (cd "$py" && awk '{print $1 "  " $2}' MANIFEST | sha256sum -c --quiet -) || die "$py differs from its MANIFEST"
 echo "python: $(wc -l < "$py/MANIFEST") files from the image checked; $("$py/bin/python3" -c 'import sys; print(sys.version.split()[0])')"
 "$py/bin/python3" -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "the image's Python is older than 3.11"
+if [ "$has_sdpx" = yes ]; then
+  apptainer exec --cleanenv --bind "$root" "$image" cp -a /opt/bootlab/sdpx "$sdpx"
+  (cd "$sdpx" && sha256sum --strict --quiet -c MANIFEST) || die "$sdpx differs from its MANIFEST"
+  echo "SDPX: checked $sdpx/MANIFEST"
+  awk '$2 ~ /^bin\// {print "  " $1 "  " $2}' "$sdpx/MANIFEST"
+fi
 if [ -e "$root/bootlab.toml" ]; then
   echo "bootlab.toml exists: left as it is"
 else

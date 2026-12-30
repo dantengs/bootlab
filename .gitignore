@@ -1,6 +1,7 @@
 __pycache__/
 # made by install.sh and by use
 /python/
+/sdpx/
 /bin/
 /bootlab.toml
 /runs/
