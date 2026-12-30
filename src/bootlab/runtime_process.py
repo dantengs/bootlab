@@ -92,9 +92,8 @@ def start(cmd: list, log: Path, env: dict = None) -> subprocess.Popen:
     given, is the step's whole environment (srun passes it on)."""
     log.parent.mkdir(parents=True, exist_ok=True)
     log.with_suffix(".cmd").write_text(" ".join(map(str, cmd)) + "\n")
-    out = open(log.with_suffix(".out"), "w")
-    err = open(log.with_suffix(".err"), "w")
-    return subprocess.Popen([str(c) for c in cmd], stdout=out, stderr=err, env=env)
+    with open(log.with_suffix(".out"), "w") as out, open(log.with_suffix(".err"), "w") as err:
+        return subprocess.Popen([str(c) for c in cmd], stdout=out, stderr=err, env=env)
 
 
 def wait_all(procs: dict) -> dict:

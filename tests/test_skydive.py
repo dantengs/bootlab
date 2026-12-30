@@ -371,11 +371,9 @@ class GeneratorWatchdog(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.log = self.tmp / "steps" / "1" / "generator"
-        self.log.parent.mkdir(parents=True)
 
     def proc(self, code):
-        return subprocess.Popen([sys.executable, "-c", code], stdout=open(self.log.with_suffix(".out"), "w"),
-                                stderr=open(self.log.with_suffix(".err"), "w"))
+        return execute.start([sys.executable, "-c", code], self.log)
 
     def test_exit_wakes_watchdog_and_preserves_code(self):
         p = mock.Mock()
