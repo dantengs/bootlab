@@ -1,5 +1,7 @@
 # bootlab
 
+[r9 安装与运行](docs/zh/image-r9.md)给出了预编译 SDPX、O(2) 和通用 Navigator 的命令，无需编译 Rust。
+
 **bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
 [独立 Navigator](docs/zh/navigator.md) 支持任意维命名坐标。可以运行[三个自由坐标的 Ising 算例](examples/ising/navigate.toml)，也可以[用 Python 接入其他模型](examples/navigator/ellipsoid.py)。
 
@@ -11,7 +13,7 @@
 **首次运行**可用 [单 μ 示例](examples/ising/run-single-mu.toml)。它显式选择普通求解器。
 自适应双 μ、低 μ 多 β 提议与稀疏扰动需要另行安装并登记相应内核。
 
-单 μ 还可选用 [Skydive 的 SDPX 加速内核](tools/sdpx_skydive/README.zh-CN.md)，包含精确点积、带复核的步长选择和单节点 MPI 优化。已有站点和标准镜像的求解器保持原样。
+单 μ 还可选用 [Skydive 的 SDPX 加速内核](tools/sdpx_skydive/README.zh-CN.md)，包含精确点积、带复核的步长选择和单节点 MPI 优化。r9 已提供这个可选程序，原站点默认仍使用原求解器。
 
 **运行前请检查双 μ 内核。** 新建的标量 Navigator 最小化默认分阶段搜索，先用单 μ，再进入自适应双 μ。
 在已加载 Apptainer 的环境运行 `bootlab check-dual-mu --site <站点> --optimized`。新建适用卡默认使用统一回代、矩阵积复用和逐块筛查。[档位说明](docs/zh/hybrid-mu.md)包括批量求解、原算法对照和旧版续算。缺少指定内核时会提前报错。
@@ -60,7 +62,7 @@ Skydive 每一步算当前点 `x` 及其 `k` 个邻点 `x + ε eᵢ`，求解一
 - Linux x86-64 集群，**Slurm ≥ 21.08**（要用 `srun --exact`、`--overlap`），`srun` 的 MPI 插件能与镜像里的 Open MPI 4.1
   配合（默认 pmix）。
 - 登录节点和计算节点上有 **Apptainer ≥ 1.1**。
-- **bootlab 执行层镜像**（`bootlab-exec`，r5 或更新的版本；当前是 r8，见[获取镜像](#获取镜像)）。
+- **bootlab 执行层镜像**（`bootlab-exec`，r5 或更新的版本；当前是 r9，见[获取镜像](#获取镜像)）。
 - 一个作业的各节点都能看到的共享文件系统，放运行目录；必须支持硬链接。
 - 建议有节点本地 scratch 盘（探测会实测它是否比共享盘快）。
 - 可选：Slurm 配好的 cgroup v2（`pmp2sdp` 的内存看门狗要用；没有就关掉看门狗，并在 `driver.log` 里写明）。
@@ -72,27 +74,34 @@ Skydive 每一步算当前点 `x` 及其 `k` 个邻点 `x + ε eᵢ`，求解一
 
 ## 获取镜像
 
-执行层镜像放在 GitHub Container Registry 上（378 MB）：
+从 [GitHub Releases](https://github.com/dantengs/bootlab/releases/tag/2026.12-r9) 下载 r9。镜像内的许可文件位于 `/opt/bootlab/licenses/`。
+
+```bash
+img=bootlab-exec-2026.12-r9.sif
+base=https://github.com/dantengs/bootlab/releases/download/2026.12-r9
+curl -fL --retry 4 --limit-rate 1M -C - -o "$img" "$base/$img"
+echo "377364e214eb865d0f1ba69adbae8e967c73a00eaf29205982b94710e3b483b1  $img" | sha256sum -c -
+```
+
+复现历史计算仍可匿名获取 r8。
 
 ```bash
 apptainer pull bootlab-exec-2026.11-r8.sif oras://ghcr.io/dantengs/bootlab-exec:2026.11-r8
 sha256sum bootlab-exec-2026.11-r8.sif       # cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
 ```
 
-`install.sh` 会再核对一次 sha256。镜像里各程序的许可证在镜像内的 `/opt/bootlab/licenses`。
-
 ## 快速开始
 
 ```bash
-git clone https://github.com/dantengs/bootlab.git && cd bootlab
+git clone --depth 1 --branch 2026.12-r9 https://github.com/dantengs/bootlab.git && cd bootlab
 module load apptainer                     # 或者用你的集群自己的办法让 apptainer 进 PATH
-./install.sh --image /path/to/bootlab-exec-2026.11-r8.sif --sha256 cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
+./install.sh --image /path/to/bootlab-exec-2026.12-r9.sif --sha256 377364e214eb865d0f1ba69adbae8e967c73a00eaf29205982b94710e3b483b1
 
 # 探测拿不到的（你的 Slurm 分区、时限）；可以是空文件：这时用集群的默认分区和 48 小时时限
 touch mysite.hand.toml
 
 # 探测集群（每种节点型号一个小作业：8 核、16 GB、15 分钟），合并，生成站点
-bin/bootlab probe plan --sif /path/to/bootlab-exec-2026.11-r8.sif --out probe --submit
+bin/bootlab probe plan --sif /path/to/bootlab-exec-2026.12-r9.sif --out probe --submit
 bin/bootlab probe merge probe              # 等探测作业都结束后
 bin/bootlab site gen --probe probe/probe.json --hand mysite.hand.toml --out sites/mysite
 echo 'site = "mysite"' >> bootlab.toml
@@ -119,8 +128,8 @@ bootlab 也能在一台没有 Slurm 的 Linux 机器上跑：
 - 与集群上一样，主机上不需要 Python。
 
 ```bash
-./install.sh --image /path/to/bootlab-exec-2026.11-r8.sif --sha256 cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
-bin/bootlab probe local --sif /path/to/bootlab-exec-2026.11-r8.sif --out probe   # 在本机跑几分钟：核、内存、磁盘、全核 mpirun
+./install.sh --image /path/to/bootlab-exec-2026.12-r9.sif --sha256 377364e214eb865d0f1ba69adbae8e967c73a00eaf29205982b94710e3b483b1
+bin/bootlab probe local --sif /path/to/bootlab-exec-2026.12-r9.sif --out probe   # 在本机跑几分钟：核、内存、磁盘、全核 mpirun
 touch ws.hand.toml
 bin/bootlab site gen --probe probe/probe.json --hand ws.hand.toml --out sites/ws
 echo 'site = "ws"' >> bootlab.toml

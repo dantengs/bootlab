@@ -26,6 +26,17 @@ It also supports an explicit checkpoint interval in external steps.
 
 For arbitrary named coordinates and the scalar PMP adapter, see [Standalone Navigator](../../docs/en/navigator.md). This page describes the compiled O(2) program.
 
+## Use the prebuilt program
+
+After [installing r9](../../docs/en/image-r9.md), run the following in the checkout and skip the source build section.
+
+```bash
+export PYTHONPATH="$PWD/src"
+export PATH="$PWD/python/bin:$PATH"
+nav="$PWD/sdpx/bin/sdpx-o2"
+digest=$(awk '$2=="bin/sdpx-o2" {print $1}' sdpx/MANIFEST)
+```
+
 ## Build the host program
 
 Run from a BootLab checkout on Linux. Use Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR, and OpenBLAS development files. Set `OPENBLAS_LIB_DIR` for a nonstandard OpenBLAS location. The build and runtime libraries must be compatible with the compute host.

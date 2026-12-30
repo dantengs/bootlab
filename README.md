@@ -1,5 +1,7 @@
 # bootlab
 
+Use the [r9 installation guide](docs/en/image-r9.md) to run SDPX, O(2) and the general Navigator without building Rust programs.
+
 **bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
 [Standalone Navigator](docs/en/navigator.md) searches in any number of named coordinates. Try a [three-coordinate Ising calculation](examples/ising/navigate.toml) or [add a Python model](examples/navigator/ellipsoid.py).
 
@@ -16,7 +18,7 @@ The adaptive dual-μ, low-μ β proposal and sparse paths require separately ins
 
 For an optional single-μ build, see [SDPX kernels for Skydive](tools/sdpx_skydive/README.md).
 It includes exact dot products, guarded step selection and single-node MPI optimizations.
-Existing sites and the standard image keep their current solvers.
+The r9 image includes this optional binary. Existing sites retain their original solver settings.
 
 **Check the dual μ kernel before starting.** New scalar navigator minimizations use a single μ lead
 and adaptive dual μ by default. With Apptainer loaded, run `bootlab check-dual-mu --site <site> --optimized`.
@@ -78,8 +80,7 @@ automatically. A run is resumed by hand from the last kept solver checkpoint.
 - A Linux x86-64 cluster with **Slurm ≥ 21.08** (`srun --exact`, `--overlap`) and an `srun` MPI plugin that
   the image's Open MPI 4.1 can use (pmix by default).
 - **Apptainer ≥ 1.1** on the login and compute nodes.
-- The **bootlab execution image** (`bootlab-exec`, revision r5 or later; the current one is r8, see
-  [Getting the image](#getting-the-image)).
+- The **bootlab execution image** (`bootlab-exec`, revision r5 or later). See [Getting the image](#getting-the-image) for r9.
 - A file system shared by the nodes of a job, for the run directories. It must support hard links.
 - Node-local scratch disk recommended (the probe measures whether it is faster than the shared disk).
 - Optional: cgroup v2 as Slurm sets it up (for the `pmp2sdp` memory watchdog; without it the watchdog is off
@@ -93,29 +94,35 @@ No Python is needed on the host.
 
 ## Getting the image
 
-The execution image is on the GitHub Container Registry (378 MB):
+Download r9 from [GitHub Releases](https://github.com/dantengs/bootlab/releases/tag/2026.12-r9). The licenses are in `/opt/bootlab/licenses/` inside the image.
+
+```bash
+img=bootlab-exec-2026.12-r9.sif
+base=https://github.com/dantengs/bootlab/releases/download/2026.12-r9
+curl -fL --retry 4 --limit-rate 1M -C - -o "$img" "$base/$img"
+echo "377364e214eb865d0f1ba69adbae8e967c73a00eaf29205982b94710e3b483b1  $img" | sha256sum -c -
+```
+
+For older runs, r8 remains available anonymously.
 
 ```bash
 apptainer pull bootlab-exec-2026.11-r8.sif oras://ghcr.io/dantengs/bootlab-exec:2026.11-r8
 sha256sum bootlab-exec-2026.11-r8.sif       # cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
 ```
 
-`install.sh` checks the sha256 again. The licenses of the programs in the image are in
-`/opt/bootlab/licenses` inside it.
-
 ## Quick start
 
 ```bash
-git clone https://github.com/dantengs/bootlab.git && cd bootlab
+git clone --depth 1 --branch 2026.12-r9 https://github.com/dantengs/bootlab.git && cd bootlab
 module load apptainer                     # or however your cluster puts apptainer on PATH
-./install.sh --image /path/to/bootlab-exec-2026.11-r8.sif --sha256 cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
+./install.sh --image /path/to/bootlab-exec-2026.12-r9.sif --sha256 377364e214eb865d0f1ba69adbae8e967c73a00eaf29205982b94710e3b483b1
 
 # what the probe cannot know (your Slurm partition, time limit); it may stay empty: then the cluster's default
 # partition and a 48-hour limit are used
 touch mysite.hand.toml
 
 # probe the cluster (one small job per node type: 8 cores, 16 GB, 15 minutes), merge, generate the site
-bin/bootlab probe plan --sif /path/to/bootlab-exec-2026.11-r8.sif --out probe --submit
+bin/bootlab probe plan --sif /path/to/bootlab-exec-2026.12-r9.sif --out probe --submit
 bin/bootlab probe merge probe              # after the probe jobs have finished
 bin/bootlab site gen --probe probe/probe.json --hand mysite.hand.toml --out sites/mysite
 echo 'site = "mysite"' >> bootlab.toml
@@ -144,8 +151,8 @@ Prerequisites:
 - No Python needed on the host, as on a cluster.
 
 ```bash
-./install.sh --image /path/to/bootlab-exec-2026.11-r8.sif --sha256 cfd59e85b0aefbf1c5f4585f5bf54600158edb723ba6d679694f36a77f1ac5ac
-bin/bootlab probe local --sif /path/to/bootlab-exec-2026.11-r8.sif --out probe   # here, a few minutes: cores, memory,
+./install.sh --image /path/to/bootlab-exec-2026.12-r9.sif --sha256 377364e214eb865d0f1ba69adbae8e967c73a00eaf29205982b94710e3b483b1
+bin/bootlab probe local --sif /path/to/bootlab-exec-2026.12-r9.sif --out probe   # here, a few minutes: cores, memory,
                                                                                     # disks, mpirun on every core
 touch ws.hand.toml
 bin/bootlab site gen --probe probe/probe.json --hand ws.hand.toml --out sites/ws

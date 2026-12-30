@@ -2,7 +2,9 @@
 
 [中文更新说明](CHANGELOG.zh-CN.md) · [Installation](README.md#quick-start)
 
-## Unreleased
+## 2026.12-r9
+
+- [Execution image r9](docs/en/image-r9.md) bundles SDPX, O(2), 512-bit and 832-bit scalar adapters and an optional single-μ Skydive binary. The installer extracts and verifies SDPX and remains compatible with r8.
 
 - [`bootlab navigate`](docs/en/navigator.md) supports point evaluation, interior search, rays, constrained extrema, planar traces and fresh verification. It accepts scalar BootLab cards and the compiled O(2) model. A Python interface lets new models reuse the search.
 - Added an SDPX adapter for generated polynomial matrix programs, Ising examples with Σ and GFF normalization and a four-dimensional example with known extrema. Existing `bootlab navigator` commands keep their output formats.

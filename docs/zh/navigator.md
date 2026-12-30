@@ -13,7 +13,16 @@ PYTHONPATH="$PWD/src" python3 examples/navigator/ellipsoid.py
 
 ## 构建和运行
 
-按[快速开始](../../README.zh-CN.md#快速开始)安装 BootLab 并配置可运行标量生成器的站点。以下 Bash 命令在 Linux 的 BootLab 根目录运行。主机需要 Python 3.12+、Git、Rust/Cargo、构建 GMP 和 MPFR 的 C 工具链及 OpenBLAS 开发文件。自定义 OpenBLAS 路径时设置 `OPENBLAS_LIB_DIR` 并确保计算节点能加载对应动态库。
+使用 [r9 镜像](image-r9.md)时，先配置可运行标量生成器的站点，再在安装目录设置以下变量。可直接跳过源码编译。
+
+```bash
+solver="$PWD/sdpx/bin/bootlab-model"
+digest=$(awk '$2=="bin/bootlab-model" {print $1}' sdpx/MANIFEST)
+```
+
+**可选的源码编译**
+
+按[快速开始](../../README.zh-CN.md#快速开始)安装 BootLab 并配置可运行标量生成器的站点。以下 Bash 命令在 Linux 的 BootLab 根目录运行。从源码编译时主机需要 Python 3.12+、Git、Rust/Cargo、构建 GMP 和 MPFR 的 C 工具链及 OpenBLAS 开发文件。自定义 OpenBLAS 路径时设置 `OPENBLAS_LIB_DIR` 并确保计算节点能加载对应动态库。
 
 ```bash
 pin=7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563
@@ -32,6 +41,8 @@ digest=$(sha256sum "$solver" | cut -d' ' -f1)
 分配一个节点，使用一个驱动进程。将 `example` 换成已配置的站点名，`--threads` 设为不超过分配物理核数的值。标量生成器使用站点识别出的核数。保证站点镜像能访问输出路径，每条命令使用新的输出目录。下面的命令可各自运行，`verify` 需要先有一次成功的计算。
 
 标量生成器将并发写入的 `timing` 和 `workers` 日志放在临时目录。建议将 `TMPDIR` 指向节点本地可写空间，确保 Apptainer 允许子目录绑定，临时路径和输出路径均不含逗号和冒号。每批生成结束后，驱动将日志保存在该批次的 `generate.tar.gz`，包括生成器报错时已有的日志。物理输入、矩阵和求解记录仍保存在输出目录。
+
+**使用镜像或源码构建的程序运行**
 
 ```bash
 site=example

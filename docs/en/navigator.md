@@ -13,7 +13,16 @@ PYTHONPATH="$PWD/src" python3 examples/navigator/ellipsoid.py
 
 ## Build and run
 
-Follow the [quick start](../../README.md#quick-start) to install BootLab and configure a site with a scalar generator. Use Bash from a BootLab checkout on Linux. The host needs Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR and OpenBLAS development files. For a custom OpenBLAS installation, set `OPENBLAS_LIB_DIR` and make the matching library available on compute nodes.
+With the [r9 image](image-r9.md), set up a site with the scalar generator. Run the following in the installation directory and skip the source build.
+
+```bash
+solver="$PWD/sdpx/bin/bootlab-model"
+digest=$(awk '$2=="bin/bootlab-model" {print $1}' sdpx/MANIFEST)
+```
+
+**Optional source build**
+
+Follow the [quick start](../../README.md#quick-start) to install BootLab and configure a site with a scalar generator. Use Bash from a BootLab checkout on Linux. Building from source requires Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR and OpenBLAS development files. For a custom OpenBLAS installation, set `OPENBLAS_LIB_DIR` and make the matching library available on compute nodes.
 
 ```bash
 pin=7dc05f9fb4f3cd1e95ac3a685a994fe6be40b563
@@ -32,6 +41,8 @@ With the Git object and locked dependencies already cached, start at the build c
 Use one driver process on a single node. Replace `example` with your configured site and keep `--threads` within the allocated physical cores. The generator uses the allocation recognized by the site. Choose output paths visible to the image and a new directory per command. The commands are independent except that `verify` needs an existing successful run.
 
 The scalar generator writes concurrent `timing` and `workers` logs in a temporary directory. Set `TMPDIR` to writable node-local space. Apptainer must support subdirectory binds. Avoid commas and colons in temporary and output paths. The driver saves the logs to `generate.tar.gz` in each batch directory, including available logs if the generator returns an error. Physics inputs, matrices and solver records stay in the output directory.
+
+**Run with either installation**
 
 ```bash
 site=example

@@ -40,6 +40,17 @@ checkpoint_stride = 1
 
 默认的 `execution = "process"` 仍逐次启动。选择 `resident` 后默认每步保留检查点。设为 `checkpoint_stride = 8` 时，首步、每个 8 的倍数步和正常停止处都保存完整快照，其他步在内存中延续。中途退出后用 `bootlab resume` 从已提交位置继续，最多重算 7 个已完成的中间步。终点始终保留所请求的解矩阵。详见[计时、恢复和限制](RESIDENT.md)。
 
+## 使用镜像中的独立程序
+
+按 [r9 说明](../../docs/zh/image-r9.md)安装后，在仓库根目录运行以下命令，再跳过源码构建一节。
+
+```bash
+export PYTHONPATH="$PWD/src"
+export PATH="$PWD/python/bin:$PATH"
+nav="$PWD/sdpx/bin/sdpx-o2"
+digest=$(awk '$2=="bin/sdpx-o2" {print $1}' sdpx/MANIFEST)
+```
+
 ## 构建独立程序
 
 以下命令从 BootLab 仓库根目录执行。需要 Python 3.12 以上、Git、Rust/Cargo、C 编译工具链、GMP、MPFR 和 Linux 的 OpenBLAS 开发文件。非标准 OpenBLAS 路径可通过 `OPENBLAS_LIB_DIR` 指定。为编译和运行准备兼容的系统库。

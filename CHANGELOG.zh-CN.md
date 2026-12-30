@@ -2,7 +2,9 @@
 
 [English](CHANGELOG.md) · [快速开始](README.zh-CN.md#快速开始)
 
-## 未发布
+## 2026.12-r9
+
+- [执行镜像 r9](docs/zh/image-r9.md) 随附预编译的 SDPX、O(2)、512 位和 832 位标量适配器，以及可选单 μ Skydive 优化程序。安装脚本会提取并校验 SDPX，兼容 r8。
 
 - [`bootlab navigate`](docs/zh/navigator.md) 支持单点、找内点、射线切片、边界极值、二维追踪和独立复核。可直接用标量模型卡和编译型 O(2) 模型，其他模型可通过 Python 接口复用搜索算法。
 - 增加读取多项式矩阵规划的 SDPX 接口、Σ 与 GFF 两种归一化的 Ising 示例，以及极值已知的四维例子。原 `bootlab navigator` 命令保留结果格式。
