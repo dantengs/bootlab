@@ -1,12 +1,15 @@
 """Adapters between the model-free navigator and BootLab's existing physics inputs."""
 from collections import Counter
 from contextlib import ExitStack
+from dataclasses import replace
 from decimal import Decimal as D, localcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
+import tempfile
 import tomllib
 
 from . import execute, inputs, pmp
@@ -69,6 +72,25 @@ def _audit(row, req, manifest):
     return b, max(abs(a-b), eps, *(number(r[k]) for k in ("primal_abs", "dual_abs", "complementarity")))
 
 
+def _generate(site, node, request, log):
+    """Keep concurrent generator logs off shared storage. Preserve them even on a failed step."""
+    with tempfile.TemporaryDirectory(prefix="bootlab-nav-") as tmp:
+        binds = list(site.binds)
+        for name in ("timing", "workers"):
+            local, target = Path(tmp) / name, request.parent / name
+            require(not any(c in str(p) for p in (local, target) for c in ",:"),
+                    "use output and temporary paths without commas or colons for Apptainer binds")
+            local.mkdir()
+            target.mkdir()
+            binds.append(f"{local}:{target}")
+        try:
+            pmp.generate(replace(site, binds=binds), node, request, log)
+        finally:
+            with tarfile.open(log.with_suffix(".tar.gz"), "x:gz", compresslevel=1) as archive:
+                for folder in sorted(Path(tmp).iterdir()):
+                    archive.add(folder, arcname=folder.name)
+
+
 class Polynomial:
     """A bt-model/2 objective and spectrum. No model-specific algebra."""
 
@@ -115,11 +137,7 @@ class Polynomial:
         blocks = (folder if cold else folder.parent) / "blocks"
         data = folder / "pmp"
         path = pmp.write_request(self.problem, self.model_file, coords, data, blocks, self.node.cores)
-        # Let the driver create both log directories before the workers start
-        # opening plan and worker logs concurrently on a shared filesystem.
-        (data / "timing").mkdir()
-        (data / "workers").mkdir()
-        pmp.generate(self.site, self.node, path, folder / "generate")
+        _generate(self.site, self.node, path, folder / "generate")
         manifests = list(pmp.pmp_lists(data, coords).values())
         if gradient:
             require(len(points) == 1+2*len(gradient) and all(_layout(m) == _layout(manifests[0])

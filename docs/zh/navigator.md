@@ -31,6 +31,8 @@ digest=$(sha256sum "$solver" | cut -d' ' -f1)
 
 分配一个节点，使用一个驱动进程。将 `example` 换成已配置的站点名，`--threads` 设为不超过分配物理核数的值。标量生成器使用站点识别出的核数。保证站点镜像能访问输出路径，每条命令使用新的输出目录。下面的命令可各自运行，`verify` 需要先有一次成功的计算。
 
+标量生成器将并发写入的 `timing` 和 `workers` 日志放在临时目录。建议将 `TMPDIR` 指向节点本地可写空间，确保 Apptainer 允许子目录绑定，临时路径和输出路径均不含逗号和冒号。每批生成结束后，驱动将日志保存在该批次的 `generate.tar.gz`，包括生成器报错时已有的日志。物理输入、矩阵和求解记录仍保存在输出目录。
+
 ```bash
 site=example
 common=(--site "$site" --program "$solver" --sha256 "$digest" --threads 16)
@@ -41,6 +43,8 @@ bin/bootlab navigate interior "$card" "${common[@]}" --output inside \
 bin/bootlab navigate slice "$card" "${common[@]}" --output ray \
     --direction deltaSig=-1 deltaEps=2 theta=-4 --step 0.1
 bin/bootlab navigate extremum "$card" "${common[@]}" --output left --axis deltaSig
+bin/bootlab navigate extremum "$card" "${common[@]}" --output support --maximize \
+    --direction deltaSig=-1 deltaEps=0.05 theta=-0.012
 bin/bootlab navigate trace "$card" "${common[@]}" --output arc \
     --plane deltaSig deltaEps --direction deltaSig=-1 --segments 2 --step 0.08
 bin/bootlab navigate verify "$card" "${common[@]}" --source ray --output ray-check

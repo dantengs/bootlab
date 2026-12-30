@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -119,6 +120,46 @@ class Command(unittest.TestCase):
             (self.output/"history.jsonl").write_text("truncated")
             with self.assertRaisesRegex(SystemExit, "modified"):
                 cli.main(second+[str(self.base/"changed")]+self.common)
+
+    def test_archive_worker_logs_and_propagate_generator_failure(self):
+        site = models.execute.Site("test", "image", ["/existing"], "g", "", "", "", "", 1, self.base)
+        for failed in (False, True):
+            d = self.base/str(failed)
+            data = d/"pmp"
+            data.mkdir(parents=True)
+            req = data/"request.json"
+            req.write_text("{}")
+            mounted = []
+            def generate(used, node, request, log):
+                self.assertEqual(used.binds[0], "/existing")
+                self.assertEqual((request, log), (req, d/"generate"))
+                for bind in used.binds[1:]:
+                    src, target = map(Path, bind.split(":"))
+                    self.assertEqual(target, data/src.name)
+                    self.assertTrue(src.is_dir() and target.is_dir())
+                    mounted.append(src)
+                    (src/"sample.log").write_text(src.name)
+                if failed:
+                    raise models.execute.StepFailed("generator failed")
+            with patch.object(models.pmp, "generate", side_effect=generate) as run:
+                if failed:
+                    with self.assertRaisesRegex(models.execute.StepFailed, "generator failed"):
+                        models._generate(site, None, req, d/"generate")
+                else:
+                    models._generate(site, None, req, d/"generate")
+                run.assert_called_once()
+            self.assertEqual(site.binds, ["/existing"])
+            self.assertEqual({p.name for p in mounted}, {"timing", "workers"})
+            self.assertTrue(all(not p.exists() for p in mounted))
+            with tarfile.open(d/"generate.tar.gz") as archive:
+                for p in mounted:
+                    self.assertEqual(archive.extractfile(p.name+"/sample.log").read(), p.name.encode())
+
+    def test_generator_rejects_ambiguous_mount_paths(self):
+        site = SimpleNamespace(binds=[])
+        for name in ("a,b", "a:b"):
+            with self.assertRaisesRegex(ValueError, "Apptainer"):
+                models._generate(site, None, self.base/name/"request.json", self.base/"generate")
 
     def test_envelope_requires_identifiable_cone_order(self):
         def layout(*names):

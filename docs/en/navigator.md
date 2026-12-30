@@ -31,6 +31,8 @@ With the Git object and locked dependencies already cached, start at the build c
 
 Use one driver process on a single node. Replace `example` with your configured site and keep `--threads` within the allocated physical cores. The generator uses the allocation recognized by the site. Choose output paths visible to the image and a new directory per command. The commands are independent except that `verify` needs an existing successful run.
 
+The scalar generator writes concurrent `timing` and `workers` logs in a temporary directory. Set `TMPDIR` to writable node-local space. Apptainer must support subdirectory binds. Avoid commas and colons in temporary and output paths. The driver saves the logs to `generate.tar.gz` in each batch directory, including available logs if the generator returns an error. Physics inputs, matrices and solver records stay in the output directory.
+
 ```bash
 site=example
 common=(--site "$site" --program "$solver" --sha256 "$digest" --threads 16)
@@ -41,6 +43,8 @@ bin/bootlab navigate interior "$card" "${common[@]}" --output inside \
 bin/bootlab navigate slice "$card" "${common[@]}" --output ray \
     --direction deltaSig=-1 deltaEps=2 theta=-4 --step 0.1
 bin/bootlab navigate extremum "$card" "${common[@]}" --output left --axis deltaSig
+bin/bootlab navigate extremum "$card" "${common[@]}" --output support --maximize \
+    --direction deltaSig=-1 deltaEps=0.05 theta=-0.012
 bin/bootlab navigate trace "$card" "${common[@]}" --output arc \
     --plane deltaSig deltaEps --direction deltaSig=-1 --segments 2 --step 0.08
 bin/bootlab navigate verify "$card" "${common[@]}" --source ray --output ray-check
