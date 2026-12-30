@@ -752,6 +752,31 @@ def timezone() -> dict:
             "localtime": os.path.realpath("/etc/localtime") if os.path.exists("/etc/localtime") else None}
 
 
+def _probe_storage(rec, args, mounts, *, clock):
+    rec["shared"] = shared_fs(args.shared, mounts, rec["nics"])
+    rec["shared"]["hardlink"] = hardlink(args.shared)
+    if clock:
+        rec["shared"]["clock"] = server_clock(args.shared)
+    rec["local_extra"] = args.local
+    rec["local"] = local_candidates(mounts, rec["shared"].get("dev"), args.local)
+
+
+def _measure_throughput(rec, shared):
+    """Measure one writable directory per local device, then the shared directory."""
+    rec["throughput"] = {}
+    done = set()
+    for c in rec["local"]:
+        key = (c["block"] or {}).get("device")
+        if not (c["local_block_device"] and c["writable"] and not c["same_device_as_shared"]) or key in done:
+            continue
+        if (c["free_gb"] or 0) < MIN_FREE_GB:
+            c["not_measured"] = f"free {c['free_gb']} GB < {MIN_FREE_GB}"
+            continue
+        done.add(key)
+        rec["throughput"][c["path"]] = throughput(c["path"], "local")
+    rec["throughput"]["shared"] = throughput(shared, "shared")
+
+
 def cmd_node(args):
     out = Path(args.out)
     host = socket.gethostname().split(".")[0]
@@ -765,30 +790,14 @@ def cmd_node(args):
     rec["nics"] = nics()
     mounts = parse_mountinfo(read("/proc/self/mountinfo", ""))
     Path(args.shared).mkdir(parents=True, exist_ok=True)
-    rec["shared"] = shared_fs(args.shared, mounts, rec["nics"])
-    rec["shared"]["hardlink"] = hardlink(args.shared)
-    rec["shared"]["clock"] = server_clock(args.shared)
-    rec["local_extra"] = args.local
-    rec["local"] = local_candidates(mounts, rec["shared"].get("dev"), args.local)
+    _probe_storage(rec, args, mounts, clock=True)
     rec["apptainer"] = find_apptainer(args.setup)
     rec["image"] = image(args.sif, rec["apptainer"].get("setup") or "") if rec["apptainer"]["how"] else None
     rec["cgroup"] = cgroup()
     rec["pythons"] = pythons()
     if args.py_test:
         rec["py_test"] = py_test(args.py_test)
-    # throughput last: the longest item; one directory per distinct local device, then the shared directory
-    rec["throughput"] = {}
-    done = set()
-    for c in rec["local"]:
-        key = (c["block"] or {}).get("device")
-        if not (c["local_block_device"] and c["writable"] and not c["same_device_as_shared"]) or key in done:
-            continue
-        if (c["free_gb"] or 0) < MIN_FREE_GB:
-            c["not_measured"] = f"free {c['free_gb']} GB < {MIN_FREE_GB}"
-            continue
-        done.add(key)
-        rec["throughput"][c["path"]] = throughput(c["path"], "local")
-    rec["throughput"]["shared"] = throughput(args.shared, "shared")
+    _measure_throughput(rec, args.shared)
     rec["ib"] = {"start": ib0, "end": ib_ports()}
     rec["ib"]["chosen"] = choose_ib(ib0, rec["ib"]["end"], [rec["shared"].get("route_dev")])
     rec["end"] = now()
@@ -911,27 +920,13 @@ def cmd_local(args):
            "user": getpass.getuser(), "cpu": cpu(), "physical_cpus": cpus,
            "memory_mb": {k: mem[k] // 1024 for k in ("MemTotal", "MemAvailable", "SwapTotal") if k in mem},
            "nics": nics()}
-    rec["shared"] = shared_fs(args.shared, mounts, rec["nics"])
-    rec["shared"]["hardlink"] = hardlink(args.shared)
-    rec["local_extra"] = args.local
-    rec["local"] = local_candidates(mounts, rec["shared"].get("dev"), args.local)
+    _probe_storage(rec, args, mounts, clock=False)
     setup = apptainer_setup()
     rec["apptainer"] = find_apptainer(setup)
     rec["image"] = image(args.sif, rec["apptainer"].get("setup") or "") if rec["apptainer"]["how"] else None
     rec["mpi"] = mpi_local(args, cpus, logs)
     rec["memory_guard"] = systemd_scope()
-    rec["throughput"] = {}
-    done = set()
-    for c in rec["local"]:
-        key = (c["block"] or {}).get("device")
-        if not (c["local_block_device"] and c["writable"] and not c["same_device_as_shared"]) or key in done:
-            continue
-        if (c["free_gb"] or 0) < MIN_FREE_GB:
-            c["not_measured"] = f"free {c['free_gb']} GB < {MIN_FREE_GB}"
-            continue
-        done.add(key)
-        rec["throughput"][c["path"]] = throughput(c["path"], "local")
-    rec["throughput"]["shared"] = throughput(args.shared, "shared")
+    _measure_throughput(rec, args.shared)
     rec["ib"] = {"start": [], "end": [], "chosen": None}
     rec["end"] = now()
     (out / f"node-{host}-local.json").write_text(json.dumps(rec, indent=1) + "\n")

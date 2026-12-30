@@ -184,15 +184,19 @@ def clear(site: Site, node: Node, d: Path):
 _ADDRESSES = {}
 
 
+def _address(site, node, host, prefix):
+    out = on_host(site, node, host, "ip -4 -o addr")
+    for word in out.split():
+        if word.startswith(prefix):
+            return word.split("/")[0]
+    raise StepFailed(f"{host}: no IPv4 address in {prefix}")
+
+
 def ib_address(site: Site, node: Node, host: str) -> str:
     """The host's IPoIB address (site multinode.ipoib_prefix), read once."""
     if host not in _ADDRESSES:
         prefix = site.multinode["ipoib_prefix"]
-        out = on_host(site, node, host, "ip -4 -o addr")
-        found = [w.split("/")[0] for line in out.splitlines() for w in line.split() if w.startswith(prefix)]
-        if not found:
-            raise StepFailed(f"{host}: no IPv4 address in {prefix}")
-        _ADDRESSES[host] = found[0]
+        _ADDRESSES[host] = _address(site, node, host, prefix)
     return _ADDRESSES[host]
 
 
@@ -204,11 +208,7 @@ def copy_address(site: Site, node: Node, host: str) -> str:
         return socket.gethostbyname(host)
     key = (host, prefix)
     if key not in _ADDRESSES:
-        out = on_host(site, node, host, "ip -4 -o addr")
-        found = [w.split("/")[0] for line in out.splitlines() for w in line.split() if w.startswith(prefix)]
-        if not found:
-            raise StepFailed(f"{host}: no IPv4 address in {prefix}")
-        _ADDRESSES[key] = found[0]
+        _ADDRESSES[key] = _address(site, node, host, prefix)
     return _ADDRESSES[key]
 
 

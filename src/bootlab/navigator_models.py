@@ -96,7 +96,7 @@ class Polynomial:
 
     def __init__(self, card, site_name, options, out):
         from .cli import here
-        self.problem = p = inputs.load(card)
+        self.problem = p = card if isinstance(card, inputs.Problem) else inputs.load(card)
         require(inputs.is_navigator(p.model, p.objective["kind"]), "unsupported Navigator normalization")
         require(not (set(p.objective)-{"kind", "format", "sigma"}), "unexpected objective keys")
         require(set(options) <= {"gap", "inner_gap", "feasibility", "max_iter", "gradient"}, "unknown SDPX setting")
@@ -188,9 +188,8 @@ class Native:
 
     def __init__(self, card, run, model, options):
         from . import sdpx_o2 as o2, sdpx_skydive
-        def read(key):
-            return tomllib.loads((card.parent/run["inputs"][key]).read_text(encoding="utf-8"))
-        sdpx_skydive.check_model_card(run, model, read("spectrum"), read("objective"))
+        spectrum, objective = (_read_toml(card.parent/run["inputs"][k]) for k in ("spectrum", "objective"))
+        sdpx_skydive.check_model_card(run, model, spectrum, objective)
         require(not options, "the compiled adapter fixes its tolerances and gradient")
         gap, feas = o2.tolerances("left")
         self.cutoff = run["numerics"]["lambda"]
@@ -239,15 +238,11 @@ def _unknown(data, keys, label):
     require(isinstance(data, dict) and not set(data)-set(keys), f"unexpected {label} settings")
 
 
-def _strict(value):
-    if isinstance(value, dict):
-        for v in value.values():
-            _strict(v)
-    elif isinstance(value, list):
-        for v in value:
-            _strict(v)
-    else:
-        require(not isinstance(value, float), "write decimals as quoted strings, never binary floats")
+def _read_toml(path):
+    def reject_float(token):
+        raise ValueError("write decimals as quoted strings, never binary floats")
+
+    return tomllib.loads(path.read_text(encoding="utf-8"), parse_float=reject_float)
 
 
 class CardModel:
@@ -260,9 +255,8 @@ class CardModel:
         require(Path(program).is_absolute() and Path(program).is_file() and os.access(program, os.X_OK)
                 and file_sha256(program) == sha256, "expected a pinned absolute executable path")
         require(type(threads) is int and threads > 0, "invalid thread count")
-        run = tomllib.loads(card.read_text(encoding="utf-8"))
+        run = _read_toml(card)
         require(run["format"] == "bootlab-run/1", "expected bootlab-run/1")
-        _strict(run)
         _unknown(run, ("format", "name", "inputs", "coords", "numerics", "navigator"), "run")
         _unknown(run["inputs"], ("model", "spectrum", "objective"), "input")
         _unknown(run["coords"], ("names", "fixed"), "coordinate")
@@ -282,14 +276,14 @@ class CardModel:
         hashes = self.digests()
         model = json.loads(paths["model"].read_bytes(), parse_float=inputs._reject_float,
                            parse_constant=inputs._reject_float)
-        for name in ("spectrum", "objective"):
-            _strict(tomllib.loads(paths[name].read_text(encoding="utf-8")))
         nav = run["navigator"]
         _unknown(nav, ("axes", "sdpx", "tolerances"), "navigator")
         opts = nav.get("sdpx", {})
         if model["format"] == "bt-model/2":
+            spectrum, objective = (_read_toml(paths[k]) for k in ("spectrum", "objective"))
             require(site, "provide --site for the BootLab polynomial generator")
-            backend = Polynomial(card, site, opts, folder)
+            problem = inputs._build_problem(card, run, model, spectrum, objective)
+            backend = Polynomial(problem, site, opts, folder)
             require(threads <= backend.node.cores, "more threads than allocated physical cores")
         elif model["format"] == "sdpx-o2/1":
             require(site is None, "the compiled model does not read generator site settings")

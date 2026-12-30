@@ -182,10 +182,14 @@ def step_memory(d: Path):
     memory.current less the page cache plus shmem (memory.stat's file counts shmem), what --mem pressure cannot
     reclaim; peak = memory.peak, page cache included (an SDP written stays in it); limit = memory.max, None
     when unlimited."""
-    d = d / "user"
+    return _cgroup_memory(d / "user", require_peak=True)
+
+
+def _cgroup_memory(d: Path, *, require_peak: bool):
     stat = dict(line.split() for line in (d / "memory.stat").read_text().splitlines())
     current = int((d / "memory.current").read_text())
-    peak = int((d / "memory.peak").read_text())
+    peak_file = d / "memory.peak"
+    peak = int(peak_file.read_text()) if require_peak or peak_file.exists() else current
     limit = (d / "memory.max").read_text().strip()
     return ((current - int(stat["file"]) + int(stat["shmem"])) / 2 ** 20, peak / 2 ** 20,
             None if limit == "max" else int(limit) / 2 ** 20)
@@ -272,12 +276,7 @@ def scope_cgroup(unit: str) -> Path:
 
 def scope_memory(d: Path):
     """(held, peak, limit) of a systemd scope in MB: as step_memory, the scope's own cgroup."""
-    stat = dict(line.split() for line in (d / "memory.stat").read_text().splitlines())
-    current = int((d / "memory.current").read_text())
-    peak = int((d / "memory.peak").read_text()) if (d / "memory.peak").exists() else current
-    limit = (d / "memory.max").read_text().strip()
-    return ((current - int(stat["file"]) + int(stat["shmem"])) / 2 ** 20, peak / 2 ** 20,
-            None if limit == "max" else int(limit) / 2 ** 20)
+    return _cgroup_memory(d, require_peak=False)
 
 
 def solver_ranks(pid: int, solver: str, proc: Path = Path("/proc")) -> list:

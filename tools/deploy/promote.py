@@ -241,98 +241,7 @@ def activate(
     lock_file: Path | None = None,
 ) -> dict:
     """Atomically promote items from release into prod_root, archiving previous live items."""
-    prod_root = Path(prod_root)
-    release = Path(release)
-    archive = Path(archive)
-    public_root = Path(public_root) if public_root is not None else prod_root
-
-    with acquire_lock(lock_file):
-        if not prod_root.is_dir():
-            raise PromoteError(f"Production root is not a directory: {prod_root}")
-        if not release.is_dir():
-            raise PromoteError(f"Release directory is not a directory: {release}")
-        if not public_root.is_dir():
-            raise PromoteError(f"Public root is not a directory: {public_root}")
-
-        selected = _resolve_items(release, items, label="release")
-        if expected_commit is not None:
-            _verify_commit(release, expected_commit, selected)
-
-        expected_sig = signature(release, selected)
-        swappable = [item for item in selected if _lexists(prod_root / item)]
-        added = [item for item in selected if not _lexists(prod_root / item)]
-        old_prod_sig = signature(prod_root, swappable)
-
-        stage_dir = _make_stage_dir(prod_root, archive, prefix=".promote-stage-")
-        exchanged: list[str] = []
-        placed: list[str] = []
-        try:
-            for item in selected:
-                _copy_entry(release / item, stage_dir / item)
-            stage_sig = signature(stage_dir, selected)
-            if stage_sig != expected_sig:
-                raise PromoteError(f"Staging signature mismatch: {_diff_keys(expected_sig, stage_sig)}")
-
-            for item in swappable:
-                exchange(stage_dir / item, prod_root / item)
-                exchanged.append(item)
-            for item in added:
-                _move_entry(stage_dir / item, prod_root / item)
-                placed.append(item)
-
-            prod_after = signature(prod_root, selected)
-            if prod_after != expected_sig:
-                raise PromoteError(f"prod-root verification failed: {_diff_keys(expected_sig, prod_after)}")
-
-            stage_after = signature(stage_dir, swappable)
-            if stage_after != old_prod_sig:
-                raise PromoteError(f"Atomic swap archive check failed: {_diff_keys(old_prod_sig, stage_after)}")
-
-            public_after = signature(public_root, selected)
-            if public_after != expected_sig:
-                raise PromoteError(f"public-root verification failed: {_diff_keys(expected_sig, public_after)}")
-
-            if expected_commit is not None:
-                _verify_commit(prod_root, expected_commit, selected)
-                _verify_commit(public_root, expected_commit, selected)
-
-            if _lexists(archive):
-                _remove_entry(archive)
-            archive.mkdir(parents=True, exist_ok=True)
-            for item in swappable:
-                _move_entry(stage_dir / item, archive / item)
-
-            manifest = _manifest_path(archive)
-            if placed:
-                manifest.write_text(json.dumps({"added": placed}, indent=2) + "\n", encoding="utf-8")
-            elif manifest.exists():
-                manifest.unlink()
-
-            return {
-                "mode": "activate",
-                "items": selected,
-                "exchanged": exchanged,
-                "added": placed,
-                "signature": expected_sig,
-            }
-        except Exception as exc:
-            rollback_errors: list[str] = []
-            for item in reversed(placed):
-                try:
-                    if _lexists(prod_root / item):
-                        _move_entry(prod_root / item, stage_dir / item)
-                except Exception as rb_exc:
-                    rollback_errors.append(f"revert added {item}: {rb_exc}")
-            for item in reversed(exchanged):
-                try:
-                    exchange(prod_root / item, stage_dir / item)
-                except Exception as rb_exc:
-                    rollback_errors.append(f"revert exchange {item}: {rb_exc}")
-            if rollback_errors:
-                raise PromoteError(f"{exc}; rollback errors: {'; '.join(rollback_errors)}") from exc
-            raise
-        finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+    return _switch(prod_root, archive, public_root, expected_commit, items, lock_file, release=Path(release))
 
 
 def rollback(
@@ -345,102 +254,123 @@ def rollback(
     lock_file: Path | None = None,
 ) -> dict:
     """Atomically restore archived items back into prod_root."""
-    prod_root = Path(prod_root)
-    archive = Path(archive)
-    public_root = Path(public_root) if public_root is not None else prod_root
+    return _switch(prod_root, archive, public_root, expected_commit, items, lock_file)
 
+
+def _check_signature(root, items, expected, message):
+    actual = signature(root, items)
+    if actual != expected:
+        raise PromoteError(f"{message}: {_diff_keys(expected, actual)}")
+
+
+def _switch(prod_root, archive, public_root, expected_commit, items, lock_file, *, release=None):
+    """Activate from a staged copy or restore directly from the archive, under the same lock."""
+    prod_root, archive = Path(prod_root), Path(archive)
+    public_root = Path(public_root) if public_root is not None else prod_root
+    restoring = release is None
+    origin, label = (archive, "archive") if restoring else (release, "release")
     with acquire_lock(lock_file):
         if not prod_root.is_dir():
             raise PromoteError(f"Production root is not a directory: {prod_root}")
-        if not archive.is_dir():
-            raise PromoteError(f"Archive directory is not a directory: {archive}")
+        if not origin.is_dir():
+            raise PromoteError(f"{label.capitalize()} directory is not a directory: {origin}")
         if not public_root.is_dir():
             raise PromoteError(f"Public root is not a directory: {public_root}")
 
-        restore_items = _resolve_items(archive, items, label="archive")
+        selected = _resolve_items(origin, items, label=label)
         if expected_commit is not None:
-            _verify_commit(archive, expected_commit, restore_items)
+            _verify_commit(origin, expected_commit, selected)
 
         manifest = _manifest_path(archive)
-        manifest_added: list[str] = []
-        if items is None and manifest.is_file():
+        remove = []
+        if restoring and items is None and manifest.is_file():
             data = json.loads(manifest.read_text(encoding="utf-8"))
-            manifest_added = [
-                _validate_rel_item(x)
-                for x in data.get("added", [])
-                if _validate_rel_item(x) not in restore_items and _lexists(prod_root / _validate_rel_item(x))
-            ]
+            for item in map(_validate_rel_item, data.get("added", [])):
+                if item not in selected and _lexists(prod_root / item):
+                    remove.append(item)
 
-        archive_sig = signature(archive, restore_items)
-        swappable = [item for item in restore_items if _lexists(prod_root / item)]
-        missing_in_prod = [item for item in restore_items if not _lexists(prod_root / item)]
-        prod_sig = signature(prod_root, swappable)
+        expected = signature(origin, selected)
+        swappable, missing = [], []
+        for item in selected:
+            if _lexists(prod_root / item):
+                swappable.append(item)
+            else:
+                missing.append(item)
+        previous = signature(prod_root, swappable)
 
-        stash_dir = _make_stage_dir(prod_root, archive, prefix=".promote-rollback-")
-        exchanged: list[str] = []
-        placed: list[str] = []
-        stashed: list[str] = []
+        prefix = ".promote-rollback-" if restoring else ".promote-stage-"
+        stage = _make_stage_dir(prod_root, archive, prefix=prefix)
+        source = archive if restoring else stage
+        exchanged, placed, stashed = [], [], []
         try:
+            if not restoring:
+                for item in selected:
+                    _copy_entry(origin / item, stage / item)
+                _check_signature(stage, selected, expected, "Staging signature mismatch")
+
             for item in swappable:
-                exchange(archive / item, prod_root / item)
+                exchange(source / item, prod_root / item)
                 exchanged.append(item)
-            for item in missing_in_prod:
-                _move_entry(archive / item, prod_root / item)
+            for item in missing:
+                _move_entry(source / item, prod_root / item)
                 placed.append(item)
-            for item in manifest_added:
-                _move_entry(prod_root / item, stash_dir / item)
+            for item in remove:
+                _move_entry(prod_root / item, stage / item)
                 stashed.append(item)
 
-            prod_after = signature(prod_root, restore_items)
-            if prod_after != archive_sig:
-                raise PromoteError(f"prod-root rollback verification failed: {_diff_keys(archive_sig, prod_after)}")
-
-            archive_after = signature(archive, swappable)
-            if archive_after != prod_sig:
-                raise PromoteError(f"Atomic rollback archive check failed: {_diff_keys(prod_sig, archive_after)}")
-
-            public_after = signature(public_root, restore_items)
-            if public_after != archive_sig:
-                raise PromoteError(f"public-root rollback verification failed: {_diff_keys(archive_sig, public_after)}")
-
+            action = "rollback" if restoring else "swap"
+            verification = "rollback verification failed" if restoring else "verification failed"
+            _check_signature(prod_root, selected, expected, f"prod-root {verification}")
+            _check_signature(source, swappable, previous, f"Atomic {action} archive check failed")
+            _check_signature(public_root, selected, expected, f"public-root {verification}")
             if expected_commit is not None:
-                _verify_commit(prod_root, expected_commit, restore_items)
-                _verify_commit(public_root, expected_commit, restore_items)
+                _verify_commit(prod_root, expected_commit, selected)
+                _verify_commit(public_root, expected_commit, selected)
 
-            if manifest.exists():
+            if not restoring:
+                if _lexists(archive):
+                    _remove_entry(archive)
+                archive.mkdir(parents=True, exist_ok=True)
+                for item in swappable:
+                    _move_entry(stage / item, archive / item)
+            if not restoring and placed:
+                manifest.write_text(json.dumps({"added": placed}, indent=2) + "\n", encoding="utf-8")
+            elif manifest.exists():
                 manifest.unlink()
 
-            return {
-                "mode": "rollback",
-                "items": restore_items,
-                "exchanged": exchanged,
-                "removed": stashed,
-                "signature": archive_sig,
-            }
+            result = {"mode": "rollback" if restoring else "activate", "items": selected, "exchanged": exchanged}
+            if restoring:
+                result["removed"] = stashed
+            else:
+                result["added"] = placed
+            result["signature"] = expected
+            return result
         except Exception as exc:
-            revert_errors: list[str] = []
+            errors = []
             for item in reversed(stashed):
                 try:
-                    if _lexists(stash_dir / item):
-                        _move_entry(stash_dir / item, prod_root / item)
-                except Exception as rv_exc:
-                    revert_errors.append(f"restore stashed {item}: {rv_exc}")
+                    if _lexists(stage / item):
+                        _move_entry(stage / item, prod_root / item)
+                except Exception as error:
+                    errors.append(f"restore stashed {item}: {error}")
             for item in reversed(placed):
                 try:
                     if _lexists(prod_root / item):
-                        _move_entry(prod_root / item, archive / item)
-                except Exception as rv_exc:
-                    revert_errors.append(f"restore placed {item}: {rv_exc}")
+                        _move_entry(prod_root / item, source / item)
+                except Exception as error:
+                    what = "restore placed" if restoring else "revert added"
+                    errors.append(f"{what} {item}: {error}")
             for item in reversed(exchanged):
                 try:
-                    exchange(prod_root / item, archive / item)
-                except Exception as rv_exc:
-                    revert_errors.append(f"revert exchange {item}: {rv_exc}")
-            if revert_errors:
-                raise PromoteError(f"{exc}; rollback revert errors: {'; '.join(revert_errors)}") from exc
+                    exchange(prod_root / item, source / item)
+                except Exception as error:
+                    errors.append(f"revert exchange {item}: {error}")
+            if errors:
+                what = "rollback revert errors" if restoring else "rollback errors"
+                raise PromoteError(f"{exc}; {what}: {'; '.join(errors)}") from exc
             raise
         finally:
-            shutil.rmtree(stash_dir, ignore_errors=True)
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -463,25 +393,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--release is required when --mode is 'activate'")
 
     try:
+        options = dict(public_root=Path(args.public_root) if args.public_root else None,
+                       expected_commit=args.expected_commit, items=args.items,
+                       lock_file=Path(args.lock_file) if args.lock_file else None)
+        prod, archive = Path(args.prod_root), Path(args.archive)
         if args.mode == "activate":
-            result = activate(
-                Path(args.prod_root),
-                Path(args.release),
-                Path(args.archive),
-                public_root=Path(args.public_root) if args.public_root else None,
-                expected_commit=args.expected_commit,
-                items=args.items,
-                lock_file=Path(args.lock_file) if args.lock_file else None,
-            )
+            result = activate(prod, Path(args.release), archive, **options)
         else:
-            result = rollback(
-                Path(args.prod_root),
-                Path(args.archive),
-                public_root=Path(args.public_root) if args.public_root else None,
-                expected_commit=args.expected_commit,
-                items=args.items,
-                lock_file=Path(args.lock_file) if args.lock_file else None,
-            )
+            result = rollback(prod, archive, **options)
     except (PromoteError, OSError) as exc:
         print(f"promote error: {exc}", file=sys.stderr)
         return 1

@@ -29,11 +29,10 @@ Examples:
 import argparse
 import json
 import math
-import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 
 import matplotlib
 import matplotlib.lines as mlines
@@ -377,6 +376,42 @@ def apply_smart_formatter(ax, axis="both"):
         ax.zaxis.set_major_locator(ticker.MaxNLocator(nbins=5, prune="both"))
 
 
+def _export(fig, output_path, dpi):
+    if output_path:
+        fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+        print(f"[Exported] {output_path}")
+
+    return fig
+
+
+def _trajectory_markers(ax, data, dims, point_size):
+    """Draw sign classes, the start and the retained endpoint on a static projection."""
+    points, nvg = data["P"], data["nvg"]
+    xyz = [points[:, i] for i in dims]
+    is_3d = len(dims) == 3
+    layer = 4 if is_3d else 3
+    styles = (
+        (nvg > 0, "red", "darkred", layer, r"$N > 0$ (Excluded / 排除区)"),
+        (nvg <= 0, "black", "#222222" if is_3d else "#333333", layer + 1, r"$N \leq 0$ (Allowed / 允许区)"),
+    )
+    for mask, color, edge, zorder, label in styles:
+        if np.any(mask):
+            ax.scatter(*(x[mask] for x in xyz), color=color, s=point_size, alpha=0.9 if is_3d else 0.88,
+                       edgecolors=edge, linewidth=0.5, zorder=zorder, label=label)
+    missing = np.isnan(nvg)
+    if np.any(missing):
+        ax.scatter(*(x[missing] for x in xyz), color="gray", s=30 if is_3d else point_size * 0.8,
+                   alpha=0.6, zorder=layer, label=r"$N$ unrecorded")
+
+    ax.scatter(*(x[0] for x in xyz), marker="o", facecolors="none", edgecolors="forestgreen",
+               s=80 if is_3d else point_size * 2.2, linewidth=2.0 if is_3d else 1.8,
+               zorder=layer + 2, label=f"Start (Step {data['step_nums'][0]})")
+    end = data["endpoint_x"] if data["endpoint_x"] is not None else points[-1]
+    ax.scatter(*(end[i] for i in dims), marker="*", color="orange", s=280 if is_3d else 260,
+               edgecolors="darkorange", linewidth=1.0 if is_3d else 0.9,
+               zorder=layer + 3, label="Endpoint (终点)")
+
+
 def plot_single_projection(
     ax,
     data: dict,
@@ -388,10 +423,8 @@ def plot_single_projection(
 ):
     """Draw a 2D trajectory onto a given matplotlib axis conforming strictly to color rules."""
     P = data["P"]
-    nvg = data["nvg"]
     steps = data["step_nums"]
     coords = data["coords"]
-    endpoint_x = data["endpoint_x"]
 
     px = P[:, x_idx]
     py = P[:, y_idx]
@@ -448,83 +481,7 @@ def plot_single_projection(
                     zorder=3,
                 )
 
-    # 2. Points colored strictly by N sign
-    mask_pos = nvg > 0
-    mask_neg = (nvg <= 0) & (~np.isnan(nvg))
-    mask_nan = np.isnan(nvg)
-
-    # N > 0: Excluded region (Red)
-    if np.any(mask_pos):
-        ax.scatter(
-            px[mask_pos],
-            py[mask_pos],
-            color="red",
-            s=point_size,
-            alpha=0.88,
-            edgecolors="darkred",
-            linewidth=0.5,
-            zorder=3,
-            label=r"$N > 0$ (Excluded / 排除区)",
-        )
-
-    # N <= 0: Allowed region (Black)
-    if np.any(mask_neg):
-        ax.scatter(
-            px[mask_neg],
-            py[mask_neg],
-            color="black",
-            s=point_size,
-            alpha=0.88,
-            edgecolors="#333333",
-            linewidth=0.5,
-            zorder=4,
-            label=r"$N \leq 0$ (Allowed / 允许区)",
-        )
-
-    # Unknown / nan
-    if np.any(mask_nan):
-        ax.scatter(
-            px[mask_nan],
-            py[mask_nan],
-            color="gray",
-            s=point_size * 0.8,
-            alpha=0.6,
-            zorder=3,
-            label=r"$N$ unrecorded",
-        )
-
-    # 3. Start Point marker (subtle green diamond or circle for context)
-    ax.scatter(
-        px[0],
-        py[0],
-        marker="o",
-        facecolors="none",
-        edgecolors="forestgreen",
-        s=point_size * 2.2,
-        linewidth=1.8,
-        zorder=5,
-        label=f"Start (Step {steps[0]})",
-    )
-
-    # 4. Final Endpoint: Orange star (marker='*', color='orange')
-    if endpoint_x is not None:
-        end_x = endpoint_x[x_idx]
-        end_y = endpoint_x[y_idx]
-    else:
-        end_x = px[-1]
-        end_y = py[-1]
-
-    ax.scatter(
-        end_x,
-        end_y,
-        marker="*",
-        color="orange",
-        s=260,
-        edgecolors="darkorange",
-        linewidth=0.9,
-        zorder=6,
-        label="Endpoint (终点)",
-    )
+    _trajectory_markers(ax, data, (x_idx, y_idx), point_size)
 
     # Step annotations if requested
     if annotate_steps:
@@ -640,11 +597,7 @@ def plot_all_projections(
     fig_title = title or f"Skydive Pairwise Projections ({n_pairs} pairs, {len(data['P'])} steps)"
     fig.suptitle(fig_title, fontsize=13.5, fontweight="bold", y=0.98)
 
-    if output_path:
-        fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
-        print(f"[Exported] {output_path}")
-
-    return fig
+    return _export(fig, output_path, dpi)
 
 
 # ---------------------------------------------------------------------------
@@ -707,11 +660,7 @@ def plot_trajectory_with_nvg(
     fig_title = title or f"Skydive Search Trajectory & Convergence ({len(data['P'])} steps)"
     fig.suptitle(fig_title, fontsize=13, fontweight="bold")
 
-    if output_path:
-        fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
-        print(f"[Exported] {output_path}")
-
-    return fig
+    return _export(fig, output_path, dpi)
 
 
 # ---------------------------------------------------------------------------
@@ -749,16 +698,24 @@ def plot_trajectory_2d(
     fig_title = title or f"Skydive Search Trajectory ({len(data['P'])} steps{status_str})"
     ax.set_title(fig_title, fontsize=12, fontweight="bold", pad=10)
 
-    if output_path:
-        fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
-        print(f"[Exported] {output_path}")
-
-    return fig
+    return _export(fig, output_path, dpi)
 
 
 # ---------------------------------------------------------------------------
 # 3D interactive HTML figure (Plotly)
 # ---------------------------------------------------------------------------
+
+def _directions_3d(px, py, pz):
+    """Use the same nonzero segments and midpoints for cones and static arrows."""
+    n = len(px)
+    stride = 1 if n <= 25 else (2 if n <= 60 else n // 18)
+    for i in range(0, n - 1, stride):
+        vx, vy, vz = (a[i + 1] - a[i] for a in (px, py, pz))
+        length = math.sqrt(vx * vx + vy * vy + vz * vz)
+        if length > 0:
+            midpoint = tuple(0.5 * (a[i] + a[i + 1]) for a in (px, py, pz))
+            yield midpoint, (vx, vy, vz), length
+
 
 def plot_trajectory_3d_html(
     data: dict,
@@ -798,35 +755,21 @@ def plot_trajectory_3d_html(
     ))
 
     # 2. 3D Directional cones along line segments
-    if len(P) >= 2:
-        stride3d = 1 if len(P) <= 25 else (2 if len(P) <= 60 else max(1, len(P) // 18))
-        mid_x, mid_y, mid_z = [], [], []
-        u_arr, v_arr, w_arr = [], [], []
-
-        for i in range(0, len(P) - 1, stride3d):
-            vx = px[i + 1] - px[i]
-            vy = py[i + 1] - py[i]
-            vz = pz[i + 1] - pz[i]
-            seg_len = math.sqrt(vx * vx + vy * vy + vz * vz)
-            if seg_len > 0:
-                mid_x.append(0.5 * (px[i] + px[i + 1]))
-                mid_y.append(0.5 * (py[i] + py[i + 1]))
-                mid_z.append(0.5 * (pz[i] + pz[i + 1]))
-                u_arr.append(vx)
-                v_arr.append(vy)
-                w_arr.append(vz)
-
-        if mid_x:
-            fig.add_trace(go.Cone(
-                x=mid_x, y=mid_y, z=mid_z,
-                u=u_arr, v=v_arr, w=w_arr,
-                sizemode="scaled",
-                sizeref=0.22,
-                showscale=False,
-                colorscale=[[0, "#333333"], [1, "#333333"]],
-                name="Direction (搜索方向)",
-                hoverinfo="none",
-            ))
+    arrows = list(_directions_3d(px, py, pz))
+    if arrows:
+        midpoints, vectors, _ = zip(*arrows)
+        mid_x, mid_y, mid_z = zip(*midpoints)
+        u_arr, v_arr, w_arr = zip(*vectors)
+        fig.add_trace(go.Cone(
+            x=mid_x, y=mid_y, z=mid_z,
+            u=u_arr, v=v_arr, w=w_arr,
+            sizemode="scaled",
+            sizeref=0.22,
+            showscale=False,
+            colorscale=[[0, "#333333"], [1, "#333333"]],
+            name="Direction (搜索方向)",
+            hoverinfo="none",
+        ))
 
     # 3. Projection shadows on walls if requested
     if shadows and len(P) > 1:
@@ -834,30 +777,16 @@ def plot_trajectory_3d_html(
         y_wall = py.max() + (py.max() - py.min()) * 0.08
         x_wall = px.min() - (px.max() - px.min()) * 0.08
 
-        fig.add_trace(go.Scatter3d(
-            x=px, y=py, z=np.full_like(pz, z_floor),
-            mode="lines",
-            line=dict(color="#cccccc", width=1.8, dash="dot"),
-            name="Shadow (xy floor)",
-            hoverinfo="none",
-            showlegend=False,
-        ))
-        fig.add_trace(go.Scatter3d(
-            x=px, y=np.full_like(py, y_wall), z=pz,
-            mode="lines",
-            line=dict(color="#cccccc", width=1.8, dash="dot"),
-            name="Shadow (xz wall)",
-            hoverinfo="none",
-            showlegend=False,
-        ))
-        fig.add_trace(go.Scatter3d(
-            x=np.full_like(px, x_wall), y=py, z=pz,
-            mode="lines",
-            line=dict(color="#cccccc", width=1.8, dash="dot"),
-            name="Shadow (yz wall)",
-            hoverinfo="none",
-            showlegend=False,
-        ))
+        for x, y, z, plane in (
+            (px, py, np.full_like(pz, z_floor), "xy floor"),
+            (px, np.full_like(py, y_wall), pz, "xz wall"),
+            (np.full_like(px, x_wall), py, pz, "yz wall"),
+        ):
+            fig.add_trace(go.Scatter3d(
+                x=x, y=y, z=z, mode="lines", name=f"Shadow ({plane})",
+                line=dict(color="#cccccc", width=1.8, dash="dot"),
+                hoverinfo="none", showlegend=False,
+            ))
 
     # Build detailed hover text
     def build_hover(indices):
@@ -973,10 +902,7 @@ def plot_trajectory_3d(
     fig.subplots_adjust(left=0.05, right=0.95, bottom=0.08, top=0.92)
 
     P = data["P"]
-    nvg = data["nvg"]
     coords = data["coords"]
-    endpoint_x = data["endpoint_x"]
-    steps = data["step_nums"]
 
     px, py, pz = P[:, x_idx], P[:, y_idx], P[:, z_idx]
 
@@ -997,28 +923,18 @@ def plot_trajectory_3d(
     ax.plot(px, py, pz, linestyle="--", color="#606060", linewidth=1.2, alpha=0.75, zorder=3)
 
     # Direction arrows on line segments between points in 3D
-    if len(P) >= 2:
-        stride3d = 1 if len(P) <= 25 else (2 if len(P) <= 60 else max(1, len(P) // 18))
-        for i in range(0, len(P) - 1, stride3d):
-            vx = px[i + 1] - px[i]
-            vy = py[i + 1] - py[i]
-            vz = pz[i + 1] - pz[i]
-            seg_len = math.sqrt(vx * vx + vy * vy + vz * vz)
-            if seg_len > 0:
-                mid_x = 0.5 * (px[i] + px[i + 1])
-                mid_y = 0.5 * (py[i] + py[i + 1])
-                mid_z = 0.5 * (pz[i] + pz[i + 1])
-                ax.quiver(
-                    mid_x - 0.15 * vx, mid_y - 0.15 * vy, mid_z - 0.15 * vz,
-                    vx, vy, vz,
-                    color="#444444",
-                    length=seg_len * 0.35,
-                    normalize=True,
-                    arrow_length_ratio=0.5,
-                    linewidth=1.15,
-                    alpha=0.85,
-                    zorder=4,
-                )
+    for (mid_x, mid_y, mid_z), (vx, vy, vz), seg_len in _directions_3d(px, py, pz):
+        ax.quiver(
+            mid_x - 0.15 * vx, mid_y - 0.15 * vy, mid_z - 0.15 * vz,
+            vx, vy, vz,
+            color="#444444",
+            length=seg_len * 0.35,
+            normalize=True,
+            arrow_length_ratio=0.5,
+            linewidth=1.15,
+            alpha=0.85,
+            zorder=4,
+        )
 
     # 2. Wall projection shadows (drastically enhances 3D depth perception)
     if shadows and len(P) > 1:
@@ -1026,79 +942,7 @@ def plot_trajectory_3d(
         ax.plot(px, np.full_like(py, wall_y), pz, color="#b0b0b0", linestyle=":", linewidth=0.8, alpha=0.45, zorder=1)
         ax.plot(np.full_like(px, wall_x), py, pz, color="#b0b0b0", linestyle=":", linewidth=0.8, alpha=0.45, zorder=1)
 
-    # 3. Points colored strictly by N sign
-    mask_pos = nvg > 0
-    mask_neg = (nvg <= 0) & (~np.isnan(nvg))
-    mask_nan = np.isnan(nvg)
-
-    if np.any(mask_pos):
-        ax.scatter(
-            px[mask_pos],
-            py[mask_pos],
-            pz[mask_pos],
-            color="red",
-            s=40,
-            alpha=0.9,
-            edgecolors="darkred",
-            linewidth=0.5,
-            zorder=4,
-            label=r"$N > 0$ (Excluded / 排除区)",
-        )
-
-    if np.any(mask_neg):
-        ax.scatter(
-            px[mask_neg],
-            py[mask_neg],
-            pz[mask_neg],
-            color="black",
-            s=40,
-            alpha=0.9,
-            edgecolors="#222222",
-            linewidth=0.5,
-            zorder=5,
-            label=r"$N \leq 0$ (Allowed / 允许区)",
-        )
-
-    if np.any(mask_nan):
-        ax.scatter(
-            px[mask_nan],
-            py[mask_nan],
-            pz[mask_nan],
-            color="gray",
-            s=30,
-            alpha=0.6,
-            zorder=4,
-            label=r"$N$ unrecorded",
-        )
-
-    # 4. Start marker
-    ax.scatter(
-        px[0],
-        py[0],
-        pz[0],
-        marker="o",
-        facecolors="none",
-        edgecolors="forestgreen",
-        s=80,
-        linewidth=2.0,
-        zorder=6,
-        label=f"Start (Step {steps[0]})",
-    )
-
-    # 5. Endpoint (Orange star)
-    end_pt = endpoint_x if endpoint_x is not None else P[-1]
-    ax.scatter(
-        end_pt[x_idx],
-        end_pt[y_idx],
-        end_pt[z_idx],
-        marker="*",
-        color="orange",
-        s=280,
-        edgecolors="darkorange",
-        linewidth=1.0,
-        zorder=7,
-        label="Endpoint (终点)",
-    )
+    _trajectory_markers(ax, data, (x_idx, y_idx, z_idx), 40)
 
     # Axis limits & labels
     ax.set_xlim(wall_x, xmax + dx)
@@ -1132,11 +976,7 @@ def plot_trajectory_3d(
     fig_title = title or f"Skydive 3D Search Trajectory ({len(P)} steps{status_str})"
     ax.set_title(fig_title, fontsize=12.5, fontweight="bold", pad=16)
 
-    if output_path:
-        fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
-        print(f"[Exported] {output_path}")
-
-    return fig
+    return _export(fig, output_path, dpi)
 
 
 # ---------------------------------------------------------------------------
@@ -1260,7 +1100,7 @@ def main():
     if not out_path:
         if args.is_3d or args.z:
             default_name = "skydive_trajectory_3d.png"
-        elif args.all or custom_pairs or (selected_dims and len(selected_dims) > 2 and not args.is_3d):
+        elif args.all or custom_pairs or (selected_dims and len(selected_dims) > 2):
             default_name = "skydive_projections_panel.png"
         elif args.with_nvg:
             default_name = "skydive_trajectory_diag.png"
@@ -1268,137 +1108,40 @@ def main():
             default_name = "skydive_trajectory.png"
         out_path = str(data["run_dir"] / default_name)
 
-    # 1. Handle 3D / HTML mode
-    if args.is_3d or args.is_html or args.z or (args.output and args.output.endswith(".html")):
+    html_only = args.is_html or (args.output and args.output.endswith(".html"))
+    output = dict(output_path=out_path, dpi=args.dpi, title=args.title)
+    if args.is_3d or args.z or html_only:
         if selected_dims and len(selected_dims) >= 3:
-            x_idx, y_idx, z_idx = selected_dims[0], selected_dims[1], selected_dims[2]
+            x_idx, y_idx, z_idx = selected_dims[:3]
         else:
             x_idx = match_coord_index(args.x, coords) if args.x else 0
             y_idx = match_coord_index(args.y, coords) if args.y else (1 if dim > 1 else 0)
             z_idx = match_coord_index(args.z, coords) if args.z else (2 if dim > 2 else 0)
-
-        is_html_target = args.is_html or (args.output and args.output.endswith(".html"))
-        if is_html_target:
-            html_out = out_path if out_path.endswith(".html") else str(Path(out_path).with_suffix(".html"))
-            plot_trajectory_3d_html(
-                data,
-                x_idx,
-                y_idx,
-                z_idx,
-                output_path=html_out,
-                title=args.title,
-                shadows=args.shadows,
-            )
-        else:
-            plot_trajectory_3d(
-                data,
-                x_idx,
-                y_idx,
-                z_idx,
-                output_path=out_path,
-                dpi=args.dpi,
-                title=args.title,
-                elev=args.elev,
-                azim=args.azim,
-                shadows=args.shadows,
-            )
-            # Auto-generate companion interactive HTML file
-            html_out = str(Path(out_path).with_suffix(".html"))
-            plot_trajectory_3d_html(
-                data,
-                x_idx,
-                y_idx,
-                z_idx,
-                output_path=html_out,
-                title=args.title,
-                shadows=args.shadows,
-            )
-
-    # 2. Handle explicit pairs
+        if not html_only:
+            plot_trajectory_3d(data, x_idx, y_idx, z_idx, **output, elev=args.elev,
+                               azim=args.azim, shadows=args.shadows)
+        html_out = out_path if out_path.endswith(".html") else str(Path(out_path).with_suffix(".html"))
+        plot_trajectory_3d_html(data, x_idx, y_idx, z_idx, output_path=html_out,
+                                title=args.title, shadows=args.shadows)
     elif custom_pairs:
-        plot_all_projections(
-            data,
-            pairs=custom_pairs,
-            output_path=out_path,
-            dpi=args.dpi,
-            title=args.title,
-        )
-
-    # 3. Handle --dims subset projection panel
+        plot_all_projections(data, pairs=custom_pairs, **output)
     elif selected_dims and len(selected_dims) > 2:
-        # Pairwise combinations among the selected dimensions
-        pairs = [(selected_dims[j], selected_dims[i]) for i in range(len(selected_dims)) for j in range(i)]
-        plot_all_projections(
-            data,
-            pairs=pairs,
-            output_path=out_path,
-            dpi=args.dpi,
-            title=args.title,
-        )
-
-    # 4. Handle --dims with exactly 2 dimensions
-    elif selected_dims and len(selected_dims) == 2:
-        x_idx, y_idx = selected_dims[0], selected_dims[1]
-        if args.with_nvg:
-            plot_trajectory_with_nvg(
-                data,
-                x_idx,
-                y_idx,
-                output_path=out_path,
-                dpi=args.dpi,
-                title=args.title,
-            )
-        else:
-            plot_trajectory_2d(
-                data,
-                x_idx,
-                y_idx,
-                output_path=out_path,
-                dpi=args.dpi,
-                title=args.title,
-                show_legend=not args.no_legend,
-                annotate_steps=args.annotate_steps,
-            )
-
-    # 5. Handle full --all
-    elif args.all:
-        plot_all_projections(
-            data,
-            pairs=None,
-            output_path=out_path,
-            dpi=args.dpi,
-            title=args.title,
-        )
-
-    # 6. Handle --with-nvg
-    elif args.with_nvg:
-        def_x, def_y = select_default_axes(coords)
-        x_idx = match_coord_index(args.x, coords) if args.x else def_x
-        y_idx = match_coord_index(args.y, coords) if args.y else def_y
-        plot_trajectory_with_nvg(
-            data,
-            x_idx,
-            y_idx,
-            output_path=out_path,
-            dpi=args.dpi,
-            title=args.title,
-        )
-
-    # 7. Standard 2D projection
+        pairs = [(x, y) for i, y in enumerate(selected_dims) for x in selected_dims[:i]]
+        plot_all_projections(data, pairs=pairs, **output)
+    elif args.all and not (selected_dims and len(selected_dims) == 2):
+        plot_all_projections(data, pairs=None, **output)
     else:
-        def_x, def_y = select_default_axes(coords)
-        x_idx = match_coord_index(args.x, coords) if args.x else def_x
-        y_idx = match_coord_index(args.y, coords) if args.y else def_y
-        plot_trajectory_2d(
-            data,
-            x_idx,
-            y_idx,
-            output_path=out_path,
-            dpi=args.dpi,
-            title=args.title,
-            show_legend=not args.no_legend,
-            annotate_steps=args.annotate_steps,
-        )
+        if selected_dims and len(selected_dims) == 2:
+            x_idx, y_idx = selected_dims
+        else:
+            def_x, def_y = select_default_axes(coords)
+            x_idx = match_coord_index(args.x, coords) if args.x else def_x
+            y_idx = match_coord_index(args.y, coords) if args.y else def_y
+        if args.with_nvg:
+            plot_trajectory_with_nvg(data, x_idx, y_idx, **output)
+        else:
+            plot_trajectory_2d(data, x_idx, y_idx, **output, show_legend=not args.no_legend,
+                               annotate_steps=args.annotate_steps)
 
     if args.show:
         plt.show()

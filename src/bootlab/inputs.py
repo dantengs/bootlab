@@ -704,6 +704,11 @@ def load(run_toml, *, fresh=False) -> Problem:
         spectrum = tomllib.load(f)
     with open(base / inputs["objective"], "rb") as f:
         objective = tomllib.load(f)
+    return _build_problem(run_toml, run, model, spectrum, objective, fresh=fresh)
+
+
+def _build_problem(run_toml, run, model, spectrum, objective, *, fresh=False) -> Problem:
+    """Validate already parsed inputs, including the effective objective overrides."""
     if model.get("format") == "sdpx-o2/1":
         from . import sdpx_skydive
         return sdpx_skydive.load(run_toml, run, model, spectrum, objective)

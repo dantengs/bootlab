@@ -211,10 +211,6 @@ class _Search:
     def valid(self, point):
         return all(a.lower < point[k] < a.upper for k, a in self.axes.items()) and self.model.contains(point)
 
-    def fits(self, x):
-        p = self.physical(x)
-        return self.valid(p) and all(self.valid(q) for q in stencil(p, self.axes, self.names))
-
     def batch(self, points, *, gradient=(), cold=False, witness=False):
         require(all(self.valid(p) for p in points), "point or difference stencil outside model domain")
         rows = list(self.model.evaluate([p.copy() for p in points], gradient=gradient, cold=cold, witness=witness))
@@ -242,11 +238,15 @@ class _Search:
             out.append(v)
         return tuple(out)
 
-    def evaluate(self, x):
-        require(self.calls < self.tol.max_evaluations, "search evaluation budget exhausted")
-        self.calls += 1
+    def evaluate(self, x, *, trial=False):
+        """Backtrack an out-of-domain trial without spending a solve."""
         p = self.physical(x)
-        require(self.fits(x), "no room for the gradient stencil")
+        fits = self.valid(p) and all(self.valid(q) for q in stencil(p, self.axes, self.names))
+        if trial and not fits:
+            return None
+        require(self.calls < self.tol.max_evaluations, "search evaluation budget exhausted")
+        require(fits, "no room for the gradient stencil")
+        self.calls += 1
         if self.model.has_gradient:
             r, = self.batch([p], gradient=self.names)
             g = tuple(r.gradient[k]*s for k, s in zip(self.names, self.scales))
@@ -291,8 +291,8 @@ class _Search:
                 x = add(p.x, d, alpha)
                 require(x != p.x and self.physical(x) != self.physical(p.x),
                         "no representable progress within the domain")
-                if self.fits(x):
-                    q = self.evaluate(x)
+                q = self.evaluate(x, trial=True)
+                if q is not None:
                     ceiling = (2*abs(p.f) + self.tol.value if boundary
                                else p.f + D("0.0001")*alpha*dot(p.g, d))
                     if q.f <= ceiling:
@@ -311,12 +311,12 @@ class _Search:
         while True:
             x = mul(t, self.ray)
             require(t > lo and x != left.x, "ray leaves domain without a resolved crossing")
-            if not self.fits(x):
+            p = self.evaluate(x, trial=True)
+            if p is None:
                 shorter = (t+lo)/2
                 require(shorter < t, "ray reaches the domain edge")
                 t = shorter
                 continue
-            p = self.evaluate(x)
             slope = dot(p.g, self.ray)
             if self.root(p) and slope > 0 and abs(p.f) + p.error <= self.tol.position*slope:
                 return p
@@ -346,9 +346,9 @@ class _Search:
         while length > 4*self.tol.position:
             predicted = add(p.x, t, length)
             x = predicted
-            while self.fits(x) and norm(add(x, predicted, -1)) <= length/2:
-                q = self.evaluate(x)
-                if not norm(q.g) or dot(n, unit(q.g)) < D("0.8"):
+            while norm(add(x, predicted, -1)) <= length/2:
+                q = self.evaluate(x, trial=True)
+                if q is None or not norm(q.g) or dot(n, unit(q.g)) < D("0.8"):
                     break
                 if self.root(q):
                     return q, length
