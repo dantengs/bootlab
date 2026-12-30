@@ -49,8 +49,7 @@ def least(ds):
     for d in ds:
         if isinstance(d, str) and d != "all":     # a shape mismatch leaves this comparison without digits
             return d
-    nums = [d for d in ds if d != "all"]
-    return min(nums) if nums else "all"
+    return min((d for d in ds if d != "all"), default="all")
 
 
 def run_steps(run: Path) -> list:
@@ -95,18 +94,14 @@ def check(run: Path, reference: Path = REFERENCE, min_digits: float = MIN_DIGITS
     every = run_steps(run)
     if any("replay" in row for row in every):
         raise ValueError("a replay cannot certify a solver regression")
-    last = {}
-    for r in every:
-        last[r["step"]] = r
-    ours = [last[s] for s in sorted(last)]
+    last = {r["step"]: r for r in every}
     stopped = [r for r in every if r["verdict"] == "aborted" and r is not last[r["step"]]]
-    unknown = [r for r in every if r.get("iterations_unknown")]
     ref = json.loads(Path(reference).read_text())["steps"]
     by_step = {r["step"]: r for r in ref}
     threshold = decimal.Decimal(str(min_digits))
     if not threshold.is_finite() or threshold < 0:
         raise ValueError("min_digits must be finite and nonnegative")
-    rows = [compare(o, by_step[o["step"]], measure=raw_digits) for o in ours if o["step"] in by_step]
+    rows = [compare(last[step], by_step[step], measure=raw_digits) for step in sorted(last) if step in by_step]
     bad = []
     for row in rows:
         for key, value in row.items():
@@ -120,24 +115,24 @@ def check(run: Path, reference: Path = REFERENCE, min_digits: float = MIN_DIGITS
                 failed = value != ("same" if key in EXACT else "all")
             if failed:
                 bad.append(f"step {row['step']} {key}: {row[key]}")
-    cols = ["step", "x", "navigator", "ext_step", "gradient", "hessian", "primal", "dual", "gap", "alpha_p", "beta",
-            *EXACT]
-    lines = [f"bootlab {len(ours)} steps ({run}), reference {len(ref)} steps ({reference}); compared {len(rows)}",
+    summary = ["x", "navigator", "ext_step", "gradient", "hessian"]
+    cols = ["step", *summary, "primal", "dual", "gap", "alpha_p", "beta", *EXACT]
+    lines = [f"bootlab {len(last)} steps ({run}), reference {len(ref)} steps ({reference}); compared {len(rows)}",
              " ".join(f"{c[:9]:>9}" for c in cols)]
     lines += [" ".join(f"{str(r.get(c, '')).replace('same', '=')[:9]:>9}" for c in cols) for r in rows]
-    worst = {c: least([r[c] for r in rows if c in r]) for c in ["x", "navigator", "ext_step", "gradient", "hessian"]}
+    worst = {c: least([r[c] for r in rows if c in r]) for c in summary}
     lines.append("least digits: " + json.dumps(worst))
     lines += [f"step {r['step']}: a call ended ({r['reason']}) and the step was done again; its iterations "
               + (f"unknown: {r['iterations_unknown']}" if r.get("iterations_unknown") else f"counted: {r.get('iterations')}")
               for r in stopped]
-    if unknown:
-        first = min(r["step"] for r in unknown)
+    first = min((r["step"] for r in every if r.get("iterations_unknown")), default=None)
+    if first is not None:
         bad = [b + (f" (step {first} has a call with its iterations unknown: the counts from there leave it out)"
                     if " iterations:" in b and int(b.split()[1]) >= first else "") for b in bad]
     if len(rows) < len(ref):
         bad.append(f"{len(rows)} steps compared, the reference has {len(ref)}")
     lines.append("FAIL\n" + "\n".join(bad) if bad else f"PASS: {len(rows)} steps, every number to {min_digits} digits or more")
-    report = {"run": str(run), "reference": str(reference), "min_digits": min_digits, "ours_steps": len(ours),
+    report = {"run": str(run), "reference": str(reference), "min_digits": min_digits, "ours_steps": len(last),
               "ref_steps": len(ref), "least": worst, "steps": rows, "passed": not bad, "problems": bad}
     return not bad, lines, report
 

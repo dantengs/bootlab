@@ -25,7 +25,7 @@ def origin(history: list, before: int = None) -> tuple:
                 if not isinstance(retry, dict) or any(type(v) is not int or v < 1 for v in
                         (retry.get("m"), retry.get("step"), retry.get("record", 1))):
                     raise SystemExit(f"jump retry: invalid parameters at record {k}")
-        if accepted_step(line):
+        elif accepted_step(line):
             if retry is not None and (retry.get("record", k) != k or line.get("step") != retry["step"]):
                 break
             if retry and "jump" in line and retry["m"] != line["jump"] // (2 ** halvings):
@@ -124,7 +124,9 @@ def transition(history: list, full: int | None = None) -> Transition:
         checkpoint = len(history), retry is not None
     elif retry:
         checkpoint = source, True
-    elif selected in (Action.CONFIRM, Action.ABORT):
+    elif selected == Action.CONFIRM:
+        checkpoint = len(history) - 1, False
+    elif selected == Action.ABORT:
         # An abort with no precision_next cannot start or replace a pending confirmation.
         calls = state_records(history)
         provisional = calls and calls[-1][1].get("precision_state") == "confirm"

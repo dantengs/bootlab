@@ -34,6 +34,10 @@ class SearchTests(unittest.TestCase):
             search.read_log(path, repair=True)
             search.append(path, {'id': 2})
             self.assertEqual(search.read_log(path), [{'id': 1}, {'id': 2}])
+            path.write_bytes(b'{"id": 0}\n  \n\xff')
+            self.assertEqual(search.read_log(path, repair=True), [{'id': 0}])
+            self.assertEqual(path.read_bytes(), b'{"id": 0}\n  \n')
+            self.assertEqual(path.with_suffix('.jsonl.tail').read_bytes(), b'{"id":\n\xff\n')
             path.write_bytes(b'{bad}\n')
             with self.assertRaises(ValueError):
                 search.read_log(path, repair=True)
@@ -43,6 +47,8 @@ class SearchTests(unittest.TestCase):
         checkpoints[1]['in_use'] = True
         self.assertEqual(search.nearest(['1.5'], checkpoints, ['1'])['id'], 2)
         self.assertIsNone(search.nearest(['5'], checkpoints, ['1'], radius='1'))
+        tied = [dict(c, sequence=0) for c in checkpoints[:2]]
+        self.assertIs(search.nearest(['0.5'], tied, ['1'], radius='0.5'), tied[0])
         result = search.eviction_order(checkpoints, [['0.1']], [['3']], ['1'], 1)
         self.assertEqual([c['id'] for c in result], [2, 3])
         # Differences far beyond the default Decimal precision remain visible.

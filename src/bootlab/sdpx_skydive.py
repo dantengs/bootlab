@@ -45,7 +45,8 @@ def load(path, run, model, spectrum, objective):
             opts.get("mixed_precision") or opts.get("sparse_perturbations") or
             "freezeOnNegative" in run.get("dynamical", {})):
         raise SystemExit("sdpx-o2/1 requires single-mu Skydive at 512 bits with both perturbations")
-    if inputs.efm_options(run)["low"] or inputs.efm_options(run)["high"]:
+    efm = inputs.efm_options(run)
+    if efm["low"] or efm["high"]:
         raise SystemExit("set [efm] low = false and high = false for sampled SDPs")
     p = Problem(path, run, model, spectrum, objective, AXES.copy(), AXES.copy(), list(range(13)), [[0], [0]])
     errors = inputs.check_run_numbers(run, AXES, infinitesimal_min=inputs.WIDE_INFINITESIMAL_MIN)
@@ -102,7 +103,6 @@ class Skydive(skydive.Run):
         elif self.records():
             raise SystemExit("missing SDPX generator identity for this trajectory")
         else:
-            self.layout = None
             self._save_layout(None)
 
     def _save_layout(self, layout):
@@ -115,15 +115,18 @@ class Skydive(skydive.Run):
                     generator_sha256=self.gen["sha256"], sdpx_transport=self.transport,
                     sdpx_execution=self.execution, checkpoint_stride=self.stride)
 
+    def _start_workers(self, stack):
+        self.workers = sdpx_memory.Workers()
+        stack.callback(setattr, self, "workers", None)
+        stack.callback(self.workers.close)
+
     def loop(self, *args, **kwargs):
         if self.transport == "files":
             return super().loop(*args, **kwargs)
         self.costs = {"loop_begin_ns": time.monotonic_ns()}
         with ExitStack() as stack:
             stack.callback(self.pending.clear)
-            self.workers = sdpx_memory.Workers()
-            stack.callback(setattr, self, "workers", None)
-            stack.callback(self.workers.close)
+            self._start_workers(stack)
             self.session = sdpx_session.Session(self)
             self.backend.runner = self.session
             stack.callback(setattr, self.backend, "runner", None)
@@ -154,9 +157,7 @@ class Skydive(skydive.Run):
         with ExitStack() as stack:
             self.stack, self.panels = stack, {}
             if self.transport == "memory" and self.workers is None:  # direct calls outside loop
-                self.workers = sdpx_memory.Workers()
-                stack.callback(setattr, self, "workers", None)
-                stack.callback(self.workers.close)
+                self._start_workers(stack)
             result = super().step(n, x, state, procs)
             dive, _, _, sdir, manifest = result
             if self.panels and dive.verdict == "optimal":

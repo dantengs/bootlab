@@ -30,25 +30,15 @@ def programs(problem, site, directory=None, *, for_stop=False):
         return selected
     saved = json.loads(path.read_text())
     pair = saved.get("pmp2sdp"), saved.get("sdpb")
-    # Earlier cards inherited the site. Never execute arbitrary paths from a journal.
-    if pair not in FEASIBILITY_SDPB.values() and pair != (site.pmp2sdp, site.sdpb):
-        raise SystemExit("feasibility solver changed; start a new run")
-    # Stop targets the running ranks even if the card was edited after launch.
-    if not for_stop and "sdpb_version" in table and pair != selected:
+    # Legacy runs inherited the site. Stop still targets the running ranks after a card edit.
+    if ((pair not in FEASIBILITY_SDPB.values() and pair != (site.pmp2sdp, site.sdpb))
+            or (not for_stop and "sdpb_version" in table and pair != selected)):
         raise SystemExit("feasibility solver changed; start a new run")
     return pair
 
 
 def _input_hashes(directory):
     return {name: inputs.file_sha256(directory / name) for name in ("run.toml", *inputs.INPUT_FILES.values())}
-
-
-def _identity(problem, directory, site):
-    hashes = _input_hashes(directory)
-    hashes["image"] = inputs.file_sha256(site.sif)
-    hashes.update(generator=pmp.generator_program(site, False), pmp2sdp=site.pmp2sdp, sdpb=site.sdpb)
-    hashes["site_environment"] = _environment(site)
-    return hashes
 
 
 def _environment(site):
@@ -159,7 +149,10 @@ class Run:
                         "precision": problem.solver_precision()}
 
     def freeze_inputs(self):
-        ident = _identity(self.p, self.dir, self.template)
+        site = self.template
+        ident = dict(_input_hashes(self.dir), image=inputs.file_sha256(site.sif),
+                     generator=pmp.generator_program(site, False), pmp2sdp=site.pmp2sdp, sdpb=site.sdpb,
+                     site_environment=_environment(site))
         # The CLI loads the card before waiting for resources and claiming scratch.
         run_identity.verify_model(self.p, self.dir / "model.json")
         for key, name in inputs.INPUT_FILES.items():
@@ -208,12 +201,12 @@ class Run:
         options = row.get("solver")
         if not isinstance(options, dict):
             raise ValueError("point result lacks solver settings")
-        expected = self.options.copy()
+        expected = self.options
         if "maxRuntime" in options and self.node.launcher != "local" and options != expected:
             limit = options["maxRuntime"]
             if type(limit) is not int or not 0 < limit <= int(expected.get("maxRuntime", limit)):
                 raise ValueError("invalid point time limit")
-            expected["maxRuntime"] = limit
+            expected = {**expected, "maxRuntime": limit}
         if options != expected:
             raise ValueError("point result solver settings do not match")
         receipt = json.loads((logs / "receipt.json").read_text())
@@ -274,6 +267,9 @@ class Run:
         return result
 
     def verify_history(self, rows):
+        self._verified_attempts(rows)
+
+    def _verified_attempts(self, rows):
         attempts = {}
         for row in rows:
             if "programs" in row and row["programs"] != self.programs:
@@ -286,13 +282,12 @@ class Run:
                 self.verify_chain(history)
             except (KeyError, TypeError, OSError) as exc:
                 raise ValueError("incomplete point history") from exc
+        return attempts
 
     def resume_source(self, item, previous, procs, size):
-        if not previous:
+        if not previous or not _interrupted(previous[-1]):
             return None
         row = previous[-1]
-        if not _interrupted(row):
-            return None
         attempt = row.get("attempt")
         try:
             receipt = self.verify_chain(previous)
@@ -310,19 +305,19 @@ class Run:
             manifest = sdp_manifest(source_sdp)
             ck = self.dir / "checkpoint" / str(item["id"]) / str(attempt)
             generation = interrupted_checkpoint(ck, receipt, item, manifest, self.node, procs, self.options["precision"])
-            if generation is not None:
-                return ck, attempt, generation, source_sdp, manifest, sdp_attempt
+            if generation is None:
+                return None
+            return ck, attempt, generation, source_sdp, manifest, sdp_attempt
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return None
-        return None
 
     def solve(self, item, previous=()):
         i, x = item["id"], item["x"]
         attempts = self.dir / "points" / str(i)
         attempts.mkdir(parents=True, exist_ok=True)
-        used = [r["attempt"] for r in previous if type(r.get("attempt")) is int]
-        used.extend(int(p.name) for p in attempts.iterdir() if p.name.isdecimal())
-        n = max([0, *used]) + 1
+        recorded = (r["attempt"] for r in previous if type(r.get("attempt")) is int)
+        existing = (int(p.name) for p in attempts.iterdir() if p.name.isdecimal())
+        n = max(0, max(recorded, default=0), max(existing, default=0)) + 1
         while (self.dir / "checkpoint" / str(i) / str(n)).exists() or (self.scratch / f"point_{i}_{n}").exists():
             n += 1
         logs = attempts / str(n)
@@ -352,12 +347,13 @@ class Run:
                                            self.node.cores, size, blocks, self.site.sdpb, precision=bits)
             row.update(size={"n": size, "blocks": blocks}, procs=procs)
             source = self.resume_source(item, previous, procs, row["size"])
-            chosen_sdp = source[3] if source else sdps["p"]
-            manifest = source[4] if source else sdp_manifest(chosen_sdp)
-            sdp_attempt = source[5] if source else n
-            row["sdp_source_attempt"] = sdp_attempt
             if source:
-                row.update(start="resume", source_attempt=source[1], source_generation=source[2])
+                source_ck, attempt, generation, chosen_sdp, manifest, sdp_attempt = source
+                row.update(start="resume", source_attempt=attempt, source_generation=generation)
+            else:
+                chosen_sdp, sdp_attempt = sdps["p"], n
+                manifest = sdp_manifest(chosen_sdp)
+            row["sdp_source_attempt"] = sdp_attempt
             out = work / "out"
             out.mkdir()
             (out / "out.txt").symlink_to((logs / "out.txt").absolute())
@@ -379,7 +375,7 @@ class Run:
                            sdp_path=str(chosen_sdp), sdp_sha256=manifest,
                            request_sha256=hashlib.sha256(request.read_bytes()).hexdigest())
             (logs / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-            args = _flags(options) + (["--initialCheckpointDir", str(source[0])] if source else [])
+            args = _flags(options) + (["--initialCheckpointDir", str(source_ck)] if source else [])
             code = execute.run_sdpb(self.site, self.node, self.site.sdpb, procs, chosen_sdp, out,
                                     ck, args, logs / "sdpb")
             row["exit_code"] = code
@@ -387,10 +383,8 @@ class Run:
             decision, reason = point.assess(raw, options, self.decide, exit_code=code, warm_from=i if source else None)
             row.update(verdict=decision, reason=reason, raw=raw, output_sha256=digest)
             receipt.update(exit_code=code, output_sha256=digest)
-            if _interrupted(row):
-                fingerprint = checkpoint_fingerprint(ck, receipt, self.node, procs, bits)
-                if fingerprint:
-                    receipt["checkpoint"] = fingerprint
+            if _interrupted(row) and (fingerprint := checkpoint_fingerprint(ck, receipt, self.node, procs, bits)):
+                receipt["checkpoint"] = fingerprint
             pending = logs / "receipt.json.new"
             with pending.open("x") as f:
                 json.dump(receipt, f, indent=2)
@@ -415,13 +409,14 @@ class Run:
             search.append(queue_path, item)
         queue = expected
         known, pending = search.replay(queue, results)
-        self.verify_history(results)
+        # Pending ids are unique, so a solve only needs attempts from before this run.
+        attempts = self._verified_attempts(results)
         status, reason = "done", "point table complete"
         undecided = next((i for i, row in known.items() if row["verdict"] == "undecided"), None)
         if undecided is not None:
             status, reason, pending = "stopped", f"undecided point {undecided}", []
         for item in pending:
-            row = self.solve(item, [r for r in results if r.get("id") == item["id"]])
+            row = self.solve(item, attempts.get(item["id"], []))
             search.append(points_path, row)
             results.append(row)
             if row["verdict"] != "aborted":

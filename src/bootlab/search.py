@@ -73,12 +73,11 @@ def read_log(path, repair=False):
     records = []
     with open_journal(path, 'r+b' if repair else 'rb') as stream:
         while raw := stream.readline():
-            offset = stream.tell() - len(raw)
             if not raw.strip():
                 continue
             try:
                 item = json.loads(raw)
-            except (ValueError, UnicodeDecodeError) as exc:
+            except ValueError as exc:
                 if raw.endswith(b'\n'):
                     raise ValueError(f'{path}: invalid journal record') from exc
                 if not repair:
@@ -87,7 +86,7 @@ def read_log(path, repair=False):
                     tail.write(raw + b'\n')
                     tail.flush()
                     os.fsync(tail.fileno())
-                stream.truncate(offset)
+                stream.truncate(stream.tell() - len(raw))
                 break
             if not isinstance(item, dict):
                 raise ValueError(f'{path}: journal records must be objects')
@@ -150,12 +149,13 @@ def nearest(x, checkpoints, scale, radius=None):
     """
     if not checkpoints:
         return None
-    winner = min(checkpoints, key=lambda c: (distance2(x, c['x'], scale), -c['sequence']))
+    ranked = ((distance2(x, c['x'], scale), -c['sequence'], c) for c in checkpoints)
+    distance, _, winner = min(ranked, key=lambda entry: entry[:2])
     if radius is not None:
         r = frac(radius)
         if r <= 0:
             raise ValueError('radius must be finite and positive')
-        if distance2(x, winner['x'], scale) > r ** 2:
+        if distance > r ** 2:
             return None
     return winner
 
@@ -245,10 +245,9 @@ def prune_checkpoints(run_dir, verified_rows, *, keep=20, protected=()):
                 raise ValueError(f'checkpoint is not a directory: {path}')
             entries.append((i, attempt, path))
     protected = set(protected)
-    recent = {(i, n) for i, n, _ in entries[-keep:]}
     removed = []
-    for i, attempt, path in entries:
-        if i in protected or (i, attempt) in recent:
+    for i, attempt, path in entries[:-keep]:
+        if i in protected:
             continue
         size = _tree_bytes(path)
         record = {'kind': 'checkpoint', 'id': i, 'attempt': attempt, 'bytes': size}

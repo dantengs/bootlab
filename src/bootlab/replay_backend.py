@@ -30,10 +30,10 @@ def _check_mode_options(case, argv, start, dimension, stop):
             continue
         name = arg[2:].partition("=")[0]
         # Boost accepts prefixes and --name=value. The driver always writes --name value.
-        if not any(option.startswith(name) for option in managed):
+        if name not in managed and not any(option.startswith(name) for option in managed):
             if i >= stop or name in seen:
                 raise ValueError(f"{case}: duplicate or misplaced {name}")
-            if start <= i < stop:
+            if start <= i:
                 seen.add(name)
             continue
         valid = ((name in headers and i < start) or (name in tail and i >= stop)
@@ -68,12 +68,12 @@ def recorded_request(case: Path, *, call=None) -> SolveRequest:
     request = SolveRequest.from_skydive(
         coords=call["coords"], x=dict(zip(call["coords"], call["x"], strict=True)),
         center=Path(value("--sdpDir")), neighbors=[Path(name) for name in names[:-1]],
-        out_dir=Path(value("--outDir")), checkpoint=Path(value("--checkpointDir")), log=case / "dynamical_sdp",
+        out_dir=Path(value("--outDir")), checkpoint=Path(argv[start - 1]), log=case / "dynamical_sdp",
         procs=int(value("-np")), solver=solver, dynamical=dynamical, state=call["state"])
     request.step = call["step"]
     request.inputs = call.get("inputs")
     for key, value_in_argv in (("precision", request.precision), ("gap_threshold", request.gap_threshold),
-                               ("gap_upper_limit", value("--dualityGapUpperLimit")),
+                               ("gap_upper_limit", argv[stop + 1]),
                                ("total_iterations", int(value("--totalIterationCount")))):
         if key in call["state"] and call["state"][key] != value_in_argv:
             raise ValueError(f"{case}: receipt differs from command in {key}")
@@ -107,22 +107,23 @@ class ReplayBackend:
         recorded_pin = {k: call["state"][k] for k in self.expected_kernel if k in call["state"]}
         if recorded_pin and recorded_pin != self.expected_kernel:
             raise ValueError(f"{self.case}: replay kernel identity differs")
+        flags = recorded.dynamical
         if "dualSeedDirectory" in request.dynamical:
             # Replay the journal decision and launch flags, never open a live low iterate.
-            if not recorded.dynamical.get("dualSeedDirectory"):
+            if not flags.get("dualSeedDirectory"):
                 raise ValueError(f"{self.case}: missing recorded dualSeedDirectory")
-            recorded.dynamical["dualSeedDirectory"] = request.dynamical["dualSeedDirectory"]
+            flags["dualSeedDirectory"] = request.dynamical["dualSeedDirectory"]
         if self.disk_cache and request.step != "efm" and "dualCacheLowGap" in request.dynamical:
             # A per-call directory is deliberately unique. Never open it during replay.
-            cache = recorded.dynamical
-            if not cache.get("dualCacheDirectory"):
+            if not flags.get("dualCacheDirectory"):
                 raise ValueError(f"{self.case}: missing recorded dualCacheDirectory")
             expected_previous = next(k for k in ("dualMuProfile", "dualBetaMode", "stableDualCentering",
                                                   "dualCacheLowGap") if k in request.dynamical)
-            order = list(cache)
-            if expected_previous not in order or order.index("dualCacheDirectory") != order.index(expected_previous) + 1:
+            order = list(flags)
+            index = order.index("dualCacheDirectory")
+            if index == 0 or order[index - 1] != expected_previous:
                 raise ValueError(f"{self.case}: misplaced dualCacheDirectory")
-            del cache["dualCacheDirectory"]
+            del flags["dualCacheDirectory"]
 
         def relocate(path):
             return request.out_dir.parent / path.relative_to(recorded.out_dir.parent)
@@ -153,12 +154,12 @@ class ReplayBackend:
         if type(code) is not int:
             raise ValueError(f"{self.case}: replay requires an integer solver exit code")
         out = self.case / "out"
-        log = self.case / "dynamical_sdp"
         if self.from_receipt and code == 0:
-            for summary in ("out.txt", "skydiving_out.txt"):
-                if not (out / summary).is_file():
-                    raise FileNotFoundError(out / summary)
-        result = read_result(request, out, log, code, saved_dive=saved.get("dive"), from_receipt=self.from_receipt)
+            for summary in (out / "out.txt", out / "skydiving_out.txt"):
+                if not summary.is_file():
+                    raise FileNotFoundError(summary)
+        result = read_result(request, out, recorded.log, code, saved_dive=saved.get("dive"),
+                             from_receipt=self.from_receipt)
         result.replay = {key: call[key] for key in ("run", "record", "step", "previous", "source", "inputs") if key in call}
         if self.expected_kernel and not recorded_pin:
             result.replay["kernel_identity"] = "unverified"
@@ -167,17 +168,16 @@ class ReplayBackend:
                              record_sha256=saved.get("record_sha256"), generation=saved.get("generation"))
 
         for source in out.glob("*"):
-            if source.is_file():
-                self._copy(source, request.out_dir / source.name)
+            self._copy(source, request.out_dir / source.name)
         for suffix in (".out", ".err"):
-            source = log.with_suffix(suffix)
-            if source.is_file():
-                self._copy(source, request.log.with_suffix(suffix))
+            self._copy(recorded.log.with_suffix(suffix), request.log.with_suffix(suffix))
         if self._cases is not None:
             self.case = next(self._cases, None)
         return result
 
     def _copy(self, source: Path, target: Path):
+        if not source.is_file():
+            return
         target = target.resolve()
         if target == source.resolve():
             return

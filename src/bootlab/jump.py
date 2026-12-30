@@ -86,10 +86,8 @@ def decide(line: dict, history: list, sign_cooldown: int | None = None, *, profi
     solves.jsonl, step is its step number, and m is the multiplier for the retry. sign_cooldown: the calls at
     m = 1 after N changed sign following a large step (FOREVER: no more large steps). An explicit legacy
     sign_cooldown overrides the profile's setting."""
-    if profile is None:
-        profile = _DEFAULT
-    if sign_cooldown is None:
-        sign_cooldown = profile.sign_cooldown
+    profile = _DEFAULT if profile is None else profile
+    sign_cooldown = profile.sign_cooldown if sign_cooldown is None else sign_cooldown
     k, _, m_prev = incoming(history)
     if not k:
         return {"jump": 1, "jump_cooldown": 0, "jump_note": "first step"}
@@ -98,17 +96,16 @@ def decide(line: dict, history: list, sign_cooldown: int | None = None, *, profi
         return back
 
     current, previous = full_step(line), full_step(prev)
-    valid = any(current) and any(previous) and len(current) == len(previous)
+    valid = len(current) == len(previous) > 0  # full_step returns [] for zero or unusable directions.
     c = cosine(current, previous) if valid else 0.0
     cool = max(prev.get("jump_cooldown", 0) - 1, 0)
     note = f"cos {c:.8f}"
     if m_prev > 1:
         it = line.get("call_iterations")
         base = profile.iteration_base
-        if profile.use_previous_iterations and not prev.get("first_call"):
-            baseline = prev.get("call_iterations")
-            if type(baseline) is int:
-                base = max(base, baseline)
+        baseline = prev.get("call_iterations")
+        if profile.use_previous_iterations and not prev.get("first_call") and type(baseline) is int:
+            base = max(base, baseline)
         budget = base + profile.iterations_per_extra_step * (m_prev - 1)
         if prev.get("find_minimum") is True and line.get("find_minimum") is False:
             # entering the allowed region, the usual path of a run started outside; N changes sign

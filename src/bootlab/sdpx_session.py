@@ -110,11 +110,9 @@ class Session:
             # non-terminal result may remain volatile until the next batch.
             if dive.verdict == "aborted" and dive.reason.startswith("failed:"):
                 raise StepFailed(f"resident output rejected: {dive.reason}")
-            self.durable = must_save(self.run.opts, self.run.stride, step, x, dive)
-            # A periodic save during this call advances the on-disk generation.
-            # Finish that generation at the external step and bind the journal.
-            if not self.durable and self.run.ck_store.current_generation() != self.before:
-                self.durable = True
+            # A periodic save has already advanced the on-disk generation.
+            self.durable = (must_save(self.run.opts, self.run.stride, step, x, dive)
+                            or self.run.ck_store.current_generation() != self.before)
             self.run.times["decision_ns"] = time.monotonic_ns()
             try:
                 self.channel.sendall(b"D" if self.durable else b"M")

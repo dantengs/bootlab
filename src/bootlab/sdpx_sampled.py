@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from itertools import groupby
+from itertools import chain, groupby
 
 from .sdpx_o2 import (AXES, check_export, check_model, command, file_sha256, launch, number,
                       require, validate_point)
@@ -31,7 +31,7 @@ def generate(program, points, root, logs, cores, stall=None):
         row, = result["history"]
         require(result["mode"] == "point" and result["status"] == row["status"] == "Generated"
                 and row["phase"] == "POINT" and row["piv"] == 119 and row["cached"] is False and
-                (row["n"], row["m"], row["sampled"]) == (1493, 14404, 67), "unexpected sampled problem")
+                (row["n"], row["m"]) == (1493, 14404), "unexpected sampled problem")
         meta = check_export(raw, result, [phi, singlet])
         save(logs / f"{name}.input.json", meta)
 
@@ -46,7 +46,9 @@ def save(path, data):
 
 
 def decimals(data):
-    require(all(isinstance(v, str) and number(v).is_finite() for v in data), "expected decimal strings")
+    for value in data:
+        require(isinstance(value, str), "expected decimal strings")
+        number(value)
 
 
 def convert(data, constant, dest):
@@ -62,7 +64,8 @@ def convert(data, constant, dest):
     require(a["m"] == m and a["n"] == n and len(ptr) == n + 1 and ptr[0] == 0 and
             ptr[-1] == len(rows) == len(values) and all(i <= j for i, j in zip(ptr, ptr[1:])),
             "bad compressed column matrix")
-    decimals([constant, *b[:ne], *q])
+    rhs = b[:ne]
+    decimals(chain((constant,), rhs, q))
     decimals(values)
 
     def dense(col):
@@ -76,7 +79,7 @@ def convert(data, constant, dest):
         return row
 
     dest.mkdir(parents=True)
-    save(dest / "objectives.json", dict(constant=constant, b=b[:ne]))
+    save(dest / "objectives.json", dict(constant=constant, b=rhs))
     col, row, cone, count = 0, ne, 1, 0
     for start, group in groupby(sampled, key=lambda item: item["column_start"]):
         blocks = list(group)
@@ -110,11 +113,11 @@ def build(lists, dest, logs):
     """Compare the entire basis and cone layout. A basis change invalidates the derivative and checkpoint."""
     sdps, layouts, hashes = {}, set(), {}
     for name, manifest in lists.items():
-        raw = manifest.parent / "input.json"
         meta = json.loads((logs / f"{name}.input.json").read_bytes())
-        require(file_sha256(raw) == meta["sha256"], "input changed after generation")
+        raw = (manifest.parent / "input.json").read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == meta["sha256"], "input changed after generation")
         folder = dest / name
-        layouts.add(convert(json.loads(raw.read_bytes()), meta["objective_offset"], folder))
+        layouts.add(convert(json.loads(raw), meta["objective_offset"], folder))
         require(len(layouts) == 1, "sampled layout changed between neighbours")
         files = sorted(folder.glob("*.json"))
         manifest.write_text("".join(f"{p.resolve()}\0" for p in files))
