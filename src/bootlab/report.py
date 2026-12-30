@@ -20,7 +20,9 @@ X_DIGITS = 12                       # a coordinate's significant digits in the l
 CLOCK = len("11-15 20:41:55 ")      # the line prefix: month-day and time
 LONG_NUMBER = re.compile(r"[-+]?\d+\.\d{12,}(?:[eE][-+]?\d+)?")
 VERDICT = {"stepped": "step", "optimal": "OPT", "aborted": "ABORT"}
-PROGRAMS = (("dive", "solver"), ("pmp", "generator"), ("sdp", "pmp2sdp"))
+_BUILD_PHASES = (("pmp", "generator"), ("sdp", "pmp2sdp"))
+PROGRAMS = (("dive", "solver"), *_BUILD_PHASES)
+_SCAN_PHASES = (*_BUILD_PHASES, ("solve", "solver"))
 
 
 # ------------------------------------------------------------ lines
@@ -476,7 +478,7 @@ def scan_row(line: dict) -> str:
     s = line.get("seconds", {})
     return (f"{line['point']:>5} {line['verdict']:<8} {num(line.get('primal'), sign=True):>11} "
             f"{num(line.get('dual'), sign=True):>11} {num(line.get('gap')):>10}  {short_numbers(' '.join(map(str, line['x'])))}"
-            + (f"  ({' + '.join(str(round(s[k])) for k in ('pmp', 'sdp', 'solve') if k in s)} s)" if s else ""))
+            + (f"  ({' + '.join(str(round(s[k])) for k, _ in _SCAN_PHASES if k in s)} s)" if s else ""))
 
 
 def scan_event(line: dict) -> str | None:
@@ -493,16 +495,13 @@ def scan_ending(status: str, reason: str) -> str:
 
 def scan_time(records: list) -> str:
     """Recorded phase time across all attempts, not just the points that completed."""
-    programs = (("pmp", "generator"), ("sdp", "pmp2sdp"), ("solve", "solver"))
     totals = Counter()
     for line in records:
         seconds = line.get("seconds")
         if isinstance(seconds, dict):
-            for key, _ in programs:
-                value = seconds.get(key)
-                if isinstance(value, (int, float, Decimal)):
-                    totals[key] += float(value)
+            totals.update({k: float(seconds[k]) for k, _ in _SCAN_PHASES
+                           if isinstance(seconds.get(k), (int, float, Decimal))})
     if not totals:
         return "no phase times recorded"
     return f"recorded phases {sum(totals.values()):.1f} s: " + ", ".join(
-        f"{name} {totals[key]:.1f} s" if key in totals else f"{name} not timed" for key, name in programs)
+        f"{name} {totals[key]:.1f} s" if key in totals else f"{name} not timed" for key, name in _SCAN_PHASES)

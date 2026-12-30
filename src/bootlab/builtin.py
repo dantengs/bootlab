@@ -249,20 +249,9 @@ def _strip_inline_comment(text: str) -> str:
 
 
 def _expand_script_vars(text: str, env: dict) -> str | None:
-    missing = False
-
-    def replace(match):
-        nonlocal missing
-        name = match.group(1) or match.group(2)
-        if name not in env:
-            missing = True
-            return match.group(0)
-        return env[name]
-
-    out = _VAR_REF.sub(replace, text)
-    if missing or "$" in out or "`" in out:
-        return None
-    return out
+    # Leave unknown references intact so they fail the same check as nested expansion.
+    out = _VAR_REF.sub(lambda m: env.get(m[1] or m[2], m[0]), text)
+    return None if "$" in out or "`" in out else out
 
 
 def _eval_script_rhs(rhs: str, script_dir: str, env: dict) -> str | None:
@@ -272,20 +261,15 @@ def _eval_script_rhs(rhs: str, script_dir: str, env: dict) -> str | None:
     inner, quote = _strip_outer_quotes(rhs)
     if quote == "'":
         return None if "'" in inner else inner
-    candidate = inner if quote == '"' else rhs
-    if _SCRIPT_DIR_EXPR.match(candidate):
+    if _SCRIPT_DIR_EXPR.match(inner):
         return script_dir
-    if m := _CD_PWD_EXPR.match(candidate):
+    if m := _CD_PWD_EXPR.match(inner):
         target_raw, target_quote = _strip_outer_quotes(m.group(1).strip())
         expanded = target_raw if target_quote == "'" else _expand_script_vars(target_raw, env)
-        if not expanded:
-            return None
-        return os.path.normpath(expanded)
-    if quote is None and any(ch in rhs for ch in (" ", "\t", ";", "|", "&", "`", "$(")):
+        return os.path.normpath(expanded) if expanded else None
+    if quote is None and any(ch in rhs for ch in " \t;|&"):
         return None
-    if "$(" in candidate or "`" in candidate:
-        return None
-    return _expand_script_vars(candidate, env)
+    return _expand_script_vars(inner, env)
 
 
 def _split_exec_tokens(rest: str) -> list[tuple[str, bool]]:
@@ -302,13 +286,9 @@ def _split_exec_tokens(rest: str) -> list[tuple[str, bool]]:
             m = _SHELL_TOKEN.match(rest, pos)
             if not m:
                 return []
-            if m.group(1) is not None:
-                parts.append(m.group(1))
-            elif m.group(2) is not None:
-                parts.append(m.group(2))
-                single_only = True
-            else:
-                parts.append(m.group(3))
+            # Exactly one alternative matched: double-quoted, single-quoted or bare.
+            parts.append(m[m.lastindex])
+            single_only |= m.lastindex == 2
             pos = m.end()
         tokens.append(("".join(parts), single_only))
     return tokens
@@ -349,13 +329,11 @@ def _resolve_script_binary(program: Path, raw: bytes) -> str | None:
     target_path = Path(exec_targets[0])
     if not target_path.is_absolute():
         return None
-    norm = Path(os.path.normpath(str(target_path)))
+    norm = Path(os.path.normpath(target_path))
     if norm.is_file():
         return str(norm)
     resolved = target_path.resolve()
-    if resolved.is_file():
-        return str(resolved)
-    return None
+    return str(resolved) if resolved.is_file() else None
 
 
 def generator_versions(gen: dict) -> dict:
@@ -369,10 +347,8 @@ def generator_versions(gen: dict) -> dict:
     binary = gen.get("binary")
     if binary:
         bp = Path(binary)
-        if not bp.is_file() and not bp.is_absolute():
-            rel = Path(program).parent / bp
-            if rel.is_file():
-                bp = rel
+        if not bp.is_absolute() and not bp.is_file():
+            bp = Path(program).parent / bp
         v["generator_binary"] = str(binary)
         if bp.is_file():
             v["generator_binary_sha256"] = file_sha256(bp)

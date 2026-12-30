@@ -80,7 +80,9 @@ def compact_generator_stderr(err: Path):
     omitted = len(lines) - len(kept)
     if omitted:
         pending = err.with_suffix(".err.new")
-        pending.write_bytes(f"pmp: {omitted} routine worker messages omitted\n".encode() + b"".join(kept))
+        with pending.open("wb") as out:
+            out.write(f"pmp: {omitted} routine worker messages omitted\n".encode())
+            out.writelines(kept)
         pending.replace(err)
 
 
@@ -108,8 +110,8 @@ def distribution_config(site) -> dict:
 
 
 def generator_program(site, wide: bool) -> str:
-    if distribution_config(site) and not wide:
-        return distribution_config(site)["program"]
+    if not wide and (cfg := distribution_config(site)):
+        return cfg["program"]
     return site.generator_wide if wide else site.generator
 
 
@@ -159,7 +161,7 @@ def generate_distributed(site, node, request, log, stall_s, *, wide=False):
         known_hosts=cfg.get("known_hosts", os.path.expanduser("~/.ssh/known_hosts")),
         mem_mb=node.mem_mb-site.driver_reserve_mb), indent=2) + "\n")
     context.chmod(0o600)
-    argv = ["env", *[f"{k}={v}" for k, v in env.items()], '/usr/bin/python3', transport,
+    argv = ["env", *(f"{k}={v}" for k, v in env.items()), '/usr/bin/python3', transport,
             '--inside', str(cores), context, program, "pmp", request]
     t = time.time()
     proc = execute.launch(site, node, argv, 1, cores,
@@ -172,8 +174,7 @@ def pmp_lists(out: Path, names) -> dict:
     lists = {}
     for name in names:
         nsv = out / name / "pmp.nsv"
-        parts = [p for p in nsv.read_text().split("\0") if p]
-        missing = [p for p in parts if not Path(p).exists()]
+        missing = [p for p in nsv.read_text().split("\0") if p and not Path(p).exists()]
         if missing:
             raise execute.StepFailed(f"generator: {len(missing)} parts of {name} missing, e.g. {missing[0]}")
         lists[name] = nsv
@@ -184,10 +185,10 @@ def labels(nsv: Path) -> list:
     """The constraint labels bt writes into part names (continuum_<channel>_l<spin>_<u|d><gap>_mat_...)."""
     out = []
     for p in nsv.read_text().split("\0"):
-        m = _LABEL.match(Path(p).name)
-        if m:
+        name = Path(p).name
+        if m := _LABEL.match(name):
             kind, channel, spin, rel, delta = m.groups()
-            out.append({"part": Path(p).name, "kind": kind, "channel": channel, "spin": int(spin),
+            out.append({"part": name, "kind": kind, "channel": channel, "spin": int(spin),
                         "delta": delta, "relative_to_unitarity": rel == "u"})
     return out
 

@@ -1,6 +1,7 @@
 """Skydive solve records, v1 receipts, replay identity and interrupted-run recovery."""
 import hashlib
 import json
+import stat
 from pathlib import Path
 
 from . import adaptive_mu, dual_mu_deploy, inputs, report, solver_io, trajectory
@@ -23,14 +24,16 @@ def archive_low_logs(run_dir: Path, step: int, bits: int):
     """Idempotent across interruptions on either side of the rename."""
     logs = run_dir / "steps" / str(step)
     saved = logs.with_name(f"{step}-{bits}bits")
-    if logs.is_dir() and saved.exists():
+    if not logs.is_dir():
+        return
+    if saved.exists():
         # A failed full solve can cause another confirmation at this same logical step.
         history = read_records(run_dir)
         if any(row["step"] == step and row.get("precision") == bits and
                (row.get("precision_state") == "confirm" or row["verdict"] == "optimal")
                for row in history[:-1]):
             saved = saved.with_name(f"{saved.name}-record{len(history)}")
-    if logs.is_dir() and not saved.exists():
+    if not saved.exists():
         logs.rename(saved)
 
 
@@ -111,14 +114,15 @@ def optimal_assets(center: Path, out: Path):
     try:
         parts = [Path(name) for name in center.read_text().split("\0") if name]
         control = out.parent / "sdp" / "c" / "control.json"
-        blocks = json.loads(control.read_text())["num_blocks"] if control.exists() else len(list(out.glob("x_*.txt")))
+        blocks = json.loads(control.read_text())["num_blocks"] if control.exists() else sum(1 for _ in out.glob("x_*.txt"))
         if not parts or type(blocks) is not int or blocks < 1:
             return None
-        files = [*parts, out / "y.txt", *(out / f"x_{index}.txt" for index in range(blocks))]
+        parts.append(out / "y.txt")
+        parts.extend(out / f"x_{index}.txt" for index in range(blocks))
         inventory = []
-        for path in files:
+        for path in parts:
             st = path.stat()
-            if not path.is_file() or not st.st_size:
+            if not stat.S_ISREG(st.st_mode) or not st.st_size:
                 return None
             inventory.append((path.name, st.st_size, st.st_mtime_ns))
         return hashlib.sha256(json.dumps(inventory).encode()).hexdigest()
@@ -342,15 +346,29 @@ def resume_iterations(lines: list) -> tuple:
 
 
 def physical_record(line: dict, problem) -> bool:
+    return _physical_record(line, problem, None)
+
+
+def _physical_record(line, problem, run_dir):
+    """In a resume, distinguish a torn tail from incompatible history before any repair."""
     if "replay" in line:
+        if run_dir is not None:
+            raise SystemExit(f"{run_dir}: cannot resume from replay records")
         return False
     dimension = len(problem.coords)
     point = line.get("x")
-    if type(line.get("step")) is not int or line["step"] < 1:
+    if (type(line.get("step")) is not int or not line.get("reason") or not line.get("node")
+            or not isinstance(point, list) or not point and dimension):
         return False
-    if not isinstance(point, list) or len(point) != dimension or not finite_values(point):
+    if len(point) != dimension:
+        if run_dir is not None:
+            raise SystemExit(f"{run_dir}: physical coordinate count differs from the recorded solve")
         return False
-    if not line.get("node") or not line.get("reason"):
+    if run_dir is not None and problem.wide_scalar and type(line.get("wide_scalar")) is not bool:
+        raise SystemExit(f"{run_dir}: cannot resume wide scalar Skydive: solve records lack generator provenance. "
+                         "Keep the old run intact. Copy its inputs, set [skydive].start to the chosen record's "
+                         "exact x in coordinate order, and start a new run without the old checkpoint.")
+    if line["step"] < 1 or not finite_values(point):
         return False
     if line.get("verdict") == "aborted":
         return line.get("iterations") is None or (type(line["iterations"]) is int and line["iterations"] >= 0)
@@ -446,21 +464,8 @@ def _check_adaptive_source(problem, run_dir, lines):
 
 def read_records(run_dir: Path, *, repair_tail: bool = False, allow_torn: bool = True, problem=None, keep=None,
                  before_truncate=None) -> list:
-    wide = problem is not None and problem.wide_scalar
-
     def complete(line):
-        if "replay" in line:
-            raise SystemExit(f"{run_dir}: cannot resume from replay records")
-        if (type(line.get("step")) is not int or not line.get("reason") or not line.get("node")
-                or not isinstance(line.get("x"), list) or not line["x"] and problem.coords):
-            return False
-        if len(line["x"]) != len(problem.coords):
-            raise SystemExit(f"{run_dir}: physical coordinate count differs from the recorded solve")
-        if wide and type(line.get("wide_scalar")) is not bool:
-            raise SystemExit(f"{run_dir}: cannot resume wide scalar Skydive: solve records lack generator provenance. "
-                             "Keep the old run intact. Copy its inputs, set [skydive].start to the chosen record's "
-                             "exact x in coordinate order, and start a new run without the old checkpoint.")
-        return physical_record(line, problem)
+        return _physical_record(line, problem, run_dir)
 
     lines = report.read_journal(run_dir, repair_tail, allow_torn=allow_torn,
                                 complete=complete if problem is not None else None, keep=keep, terminate_last=False,

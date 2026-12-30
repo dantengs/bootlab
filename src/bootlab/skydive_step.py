@@ -3,7 +3,6 @@
 The driver owns measured memory and the generator cache across steps. Use its
 hooks for logging, timing and observing changes even when conversion fails.
 """
-import json
 import re
 import shutil
 import time
@@ -97,7 +96,7 @@ def make_pmps(run, n: int, x: dict, bits: int):
     run_identity.verify_model(run.p, run.model_file)
     req = pmp.write_request(run.p, run.model_file, pts, sdir / "pmp", run.blocks / f"p{bits}", run.node.cores,
                             bits)
-    if "blockPrecision" in json.loads(req.read_text())["model"] and bits < run.p.solver_precision():
+    if bits is not None and bits < run.p.solver_precision():  # model_section sets blockPrecision
         run.detail_changed("generator", n, f"the generator at {bits} bits too")
     else:
         run.said.pop("generator", None)
@@ -109,30 +108,20 @@ def make_pmps(run, n: int, x: dict, bits: int):
 
 
 def prune_blocks(run, n: int, before: dict, keep_calls: int):
-    """After a generator call: the block tables under run.blocks that neither of the last BLOCK_CALLS_KEPT
-    calls made and that depend on x removed, and the directory's size logged. The generator builds a table only
-    when its file is missing (scalar-blocks Build.checkCreated), so a removed table that is needed again is
-    built again: nothing but time is at stake. A table's key has Delta12 and Delta34 (file name
-    zzbDerivTable-d3-delta12-<r>-delta34-<r>-L...) but not the precision: make_pmps gives each precision its own
-    directory, blocks/p<bits>, or a call at full precision after one at 512 bits at the same point would read
-    the 512-bit tables (so it did in an earlier version). The
-    Deltas change with the external dimensions, so the tables of one step are of no use to the next, except
-    those with both 0 (pairs of one operator), which every step uses and which are kept. Kept: the last call's
-    (a call at the same point and precision again; OPE neighbours share the centre's within a call) and the one
-    before (the full precision solve after an optimal call builds its own in its precision's directory). Tables
-    there at the run's start (a resume's scratch from an earlier job) are no call's: gone after the first call.
-    Without pruning, a larger problem (Lambda 23) had filled a 402 GB local disk in about 60 steps. A built-in model's generator keeps its blocks between steps on purpose (builtin.Skydive.make_pmps):
-    not here."""
+    """Keep x-independent tables and the tables created by the last keep_calls generations.
+    Precision is in the directory, not the filename. Do not share tables across precisions.
+    The scalar generator rebuilds evicted tables on demand. Built-in generators manage their own.
+    """
     now = block_tables(run.blocks)
-    run.build.block_calls = (run.build.block_calls + [set(now) - set(before)])[-keep_calls:]
-    keep = set().union(*run.build.block_calls)
-    gone = [f for f in now if f not in keep and not x_independent(f)]
-    for f in gone:
-        (run.blocks / f).unlink()
-    gb = lambda fs: round(sum(now[f] for f in fs) / 2 ** 30, 2)
-    left = [f for f in now if f not in gone]
-    run.detail_changed("blocks", n, f"block tables {len(left)} files, {gb(left)} GB kept ({len(run.build.block_calls[-1])} "
-                                     f"made by this call); {len(gone)} files, {gb(gone)} GB removed")
+    calls = run.build.block_calls = (run.build.block_calls + [now.keys() - before])[-keep_calls:]
+    keep = set().union(*calls)
+    gone = [name for name in now if name not in keep and not x_independent(name)]
+    for name in gone:
+        (run.blocks / name).unlink()
+    removed = sum(now[name] for name in gone)
+    kept = sum(now.values()) - removed
+    run.detail_changed("blocks", n, f"block tables {len(now) - len(gone)} files, {round(kept / 2 ** 30, 2)} GB kept "
+                       f"({len(calls[-1])} made by this call); {len(gone)} files, {round(removed / 2 ** 30, 2)} GB removed")
 
 
 def build_sdps(run, n: int, lists: dict, sdp_root: Path, logs: Path, prec: int) -> dict:
@@ -148,32 +137,21 @@ def build_sdps(run, n: int, lists: dict, sdp_root: Path, logs: Path, prec: int) 
 
 
 def _build_sdps(run, n: int, lists: dict, sdp_root: Path, logs: Path, prec: int) -> dict:
-    """pmp2sdp for the step's PMPs, limited by both allocated cores and memory (docs/en/interfaces.md section 9).
-
-    The run's first step, or the first after a resume on another node type or with other processes,
-    converts the central point's SDP alone and measures it: its held memory (execute.build_sdps) is the
-    peak, and k = bench.pmp2sdp_at_once of it; the other points follow k at a time. Later steps convert k
-    at a time without measuring. run.build.sdp_mem keeps the node type, the processes, the peak, k and the step
-    it was measured at, and the precision (a mixed precision run measures again when it rises; a record
-    without one: the problem's); solves.jsonl records it with each step and a resume takes it from there.
-    A row of bootlab bench for this model, Lambda, precision and processes on this node type
-    (bench.sdp_build_row) stands for the measurement: k from its held memory, all points k at a time."""
+    """Use a compatible peak from the journal or bench, otherwise measure the centre alone.
+    Recheck capacity on resume, including when only the allocation size has changed.
+    """
     per = bench.pmp2sdp_procs(run.node.cores, len(lists))
     cpu_limit = run.node.cores // per
     mem = run.node.mem_mb - run.site.driver_reserve_mb
     if mem <= 0:
         raise execute.StepFailed("pmp2sdp: no memory left after the driver reserve")
-    here = (run.node.node_type, per, prec)
+
+    def convert(batch, count):
+        return execute.build_sdps(run.site, run.node, batch, sdp_root, prec, logs, count, per, program=run.pmp2sdp)
+
+    node_type = run.node.node_type
     m = run.build.sdp_mem
-    if not (m and (m["node_type"], m["procs"], m.get("precision", run.p.solver_precision())) == here):
-        row = bench.sdp_build_row(bench.load_bench(run.site.bench_dir, run.node.node_type),
-                                  run.p.model_name, run.p.numerics["lambda"], prec, per)
-        if row and bench.pmp2sdp_at_once(mem, row["held_mb"]) >= 1:
-            m = run.build.sdp_mem = {"node_type": run.node.node_type, "procs": per, "precision": prec,
-                                "peak_mb": row["held_mb"], "k": bench.pmp2sdp_at_once(mem, row["held_mb"]),
-                                "bench": row["source"]}
-    if m and (m["node_type"], m["procs"], m.get("precision", run.p.solver_precision())) == here:
-        # A resume can have a smaller allocation even on the same node type.
+    if m and (m["node_type"], m["procs"], m.get("precision", run.p.solver_precision())) == (node_type, per, prec):
         capacity = bench.pmp2sdp_at_once(mem, m["peak_mb"])
         # A failed measurement can leave k=0. It remains unusable until the peak fits.
         k = min(m["k"], capacity) if m["k"] else capacity
@@ -182,15 +160,22 @@ def _build_sdps(run, n: int, lists: dict, sdp_root: Path, logs: Path, prec: int)
                                      f"{bench.SDP_MEMORY_MARGIN} exceeds the current {mem} MB")
         if k != m["k"]:
             m = run.build.sdp_mem = {**m, "k": k}
-        at_once = min(k, cpu_limit, len(lists))
+    else:
+        row = bench.sdp_build_row(bench.load_bench(run.site.bench_dir, node_type),
+                                  run.p.model_name, run.p.numerics["lambda"], prec, per)
+        m = None
+        if row and (k := bench.pmp2sdp_at_once(mem, row["held_mb"])) >= 1:
+            m = run.build.sdp_mem = {"node_type": node_type, "procs": per, "precision": prec,
+                                     "peak_mb": row["held_mb"], "k": k, "bench": row["source"]}
+    if m:
+        at_once = min(m["k"], cpu_limit, len(lists))
         how = f"measured at step {m['measured_at_step']}" if "measured_at_step" in m else f"bench: {m['bench']}"
         run.detail_changed("pmp2sdp", n, f"pmp2sdp {len(lists)} SDPs, {at_once} at a time with {per} processes "
                                           f"each (k = {m['k']}: {m['peak_mb']} MB an instance, {how})")
-        return execute.build_sdps(run.site, run.node, lists, sdp_root, prec, logs, at_once, per,
-                                  program=run.pmp2sdp)[0]
+        return convert(lists, at_once)[0]
+
     run.detail(f"step {n}: pmp2sdp the central point's SDP alone with {per} processes, to measure its memory")
-    sdps, (w,) = execute.build_sdps(run.site, run.node, {"c": lists["c"]}, sdp_root, prec, logs, 1, per,
-                                    program=run.pmp2sdp)
+    sdps, (w,) = convert({"c": lists["c"]}, 1)
     if w.get("measure"):         # local mode: what the watchdog read
         run.detail(f"step {n}: pmp2sdp's memory measured as {w['measure']}"
                  + (": no smaps_rollup here, RssAnon leaves the shared memory out" if w["measure"] == "rss_anon"
@@ -199,8 +184,8 @@ def _build_sdps(run, n: int, lists: dict, sdp_root: Path, logs: Path, prec: int)
         run.detail(f"step {n}: the steps' cgroups cannot be read here: no memory watchdog for pmp2sdp, and its "
                     f"memory is the node's MemTotal - MemAvailable rise")
     k = bench.pmp2sdp_at_once(mem, w["held_mb"])
-    run.build.sdp_mem = {"node_type": run.node.node_type, "procs": per, "precision": prec, "peak_mb": w["held_mb"], "k": k,
-                    "measured_at_step": n, "cgroup_peak_mb": w["cgroup_peak_mb"], "node_mb": w["node_mb"]}
+    run.build.sdp_mem = {"node_type": node_type, "procs": per, "precision": prec, "peak_mb": w["held_mb"],
+                         "k": k, "measured_at_step": n, "cgroup_peak_mb": w["cgroup_peak_mb"], "node_mb": w["node_mb"]}
     if w["held_mb"] > 0:
         run.detail(f"step {n}: the SDP held {w['held_mb']} MB that --mem pressure cannot reclaim (memory.peak "
                     f"{w['cgroup_peak_mb']} MB, the node's MemTotal - MemAvailable +{w['node_mb']} MB); {mem} MB / "
@@ -214,8 +199,7 @@ def _build_sdps(run, n: int, lists: dict, sdp_root: Path, logs: Path, prec: int)
     if rest:
         at_once = min(k, cpu_limit, len(rest))
         run.detail(f"step {n}: pmp2sdp the other {len(rest)} SDPs, {at_once} at a time with {per} processes each")
-        sdps.update(execute.build_sdps(run.site, run.node, rest, sdp_root, prec, logs, at_once, per,
-                                       program=run.pmp2sdp)[0])
+        sdps.update(convert(rest, at_once)[0])
     return sdps
 
 

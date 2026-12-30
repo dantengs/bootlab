@@ -100,8 +100,14 @@ def log_run_toml(r, run_dir: Path):
     text = (run_dir / "run.toml").read_text()
     sha = hashlib.sha256(text.encode()).hexdigest()[:12]
     log = run_dir / "driver.log"
-    before = re.findall(r"run\.toml sha256 ([0-9a-f]{12})", log.read_text()) if log.exists() else []
-    if before and before[-1] == sha:
+    before = None
+    if log.exists():
+        pattern = re.compile(r"run\.toml sha256 ([0-9a-f]{12})")
+        with log.open() as stream:
+            for line in stream:
+                if "run.toml sha256" in line and (matches := pattern.findall(line)):
+                    before = matches[-1]
+    if before == sha:
         r.log(report.item("run.toml", f"unchanged since the last start (sha256 {sha})"))
         return
     r.log(report.item("run.toml", ("changed since the last start: " if before else "") + f"sha256 {sha}, in driver.log"))
@@ -143,6 +149,12 @@ def _bound_scratch(site, node, run_dir):
     return site, scratch, shared, notes
 
 
+def _log_start(driver, kind):
+    driver.log(report.header(kind, driver.dir.name))
+    driver.log(report.item("node", where(driver.node)))
+    driver.log(report.item("scratch", str(driver.scratch)))
+
+
 def make_run(problem, site, node, run_dir: Path, kind: str = "run"):
     """The Run with its scratch chosen (execute.choose_scratch) and those directories bound into the container;
     first the run directory's file system checked for hard links (execute.check_hard_links). Its start block
@@ -156,9 +168,7 @@ def make_run(problem, site, node, run_dir: Path, kind: str = "run"):
     r = runner(problem, site, node, run_dir, scratch)
     r.scratch_info = {"dir": str(scratch), "shared": shared, "transfer":
                       site.transfer if node.multi and not node.shared else "none"}
-    r.log(report.header(kind, run_dir.name))
-    r.log(report.item("node", where(node)))
-    r.log(report.item("scratch", str(scratch)))
+    _log_start(r, kind)
     r.detail(f"site {site.name} ({site.site_dir}); runs {site.runs}; driver python {site.python or 'none'}")
     for n in notes:
         r.detail(n)
@@ -420,13 +430,9 @@ def run_scan(problem, site, node, run_dir: Path, how: str):
     """A scan's run or resume: one node; its scratch chosen as a Skydive's (execute.choose_scratch)."""
     if node.multi:
         raise SystemExit(f"a scan runs on one node; this job has {len(node.hosts)}")
-    scratch, _, notes = execute.choose_scratch(site, node, run_dir)
-    execute.prepare_scratch(site, node, run_dir, scratch)
-    site = execute.with_binds(site, [scratch, run_dir])
+    site, scratch, _, notes = _bound_scratch(site, node, run_dir)
     s = scan.Scan(problem, site, node, run_dir, scratch)
-    s.log(report.header(how, run_dir.name))
-    s.log(report.item("node", where(node)))
-    s.log(report.item("scratch", str(scratch)))
+    _log_start(s, how)
     for line in [f"launcher {node.launcher}: {node.launcher_why}", *notes]:
         s.detail(line)
     log_run_toml(s, run_dir)

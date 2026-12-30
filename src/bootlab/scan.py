@@ -31,6 +31,7 @@ FEASIBLE = (PRIMAL_FEASIBLE, DUAL_FEASIBLE)
 OBJECTIVES = {"primal": "primalObjective", "dual": "dualObjective", "gap": "dualityGap"}
 ERRORS = {"primal_error": "primalError", "dual_error": "dualError"}
 INPUT_FILES = inputs.INPUT_FILES.copy()
+_INVALID_EVIDENCE = (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, execute.StepFailed)
 
 
 def read_records(run_dir: Path, repair_tail: bool = False) -> tuple:
@@ -94,29 +95,36 @@ def solve_limits(problem, logs: Path | None):
             "dual_error_threshold": opts.get("dualErrorThreshold")}
 
 
-def verified(line, problem, logs: Path | None) -> bool:
-    """A later attempt at points/i cannot relax the limits recorded for this solve."""
-    try:
-        saved = line.get("limits", {})
-        if not isinstance(saved, dict):
+def _within_limits(line, problem, defaults):
+    """Use the stricter of the saved and currently applicable limits for each quantity."""
+    saved = line.get("limits", {})
+    if not isinstance(saved, dict):
+        return False
+    limits = defaults.copy()
+    for key, value in saved.items():
+        if value is not None and (limits.get(key) is None or frac(value) < frac(limits[key])):
+            limits[key] = value
+    if "solve_key" in line or "limits" in line:
+        # The built-in bound sets its own gap. Never assume Skydive's scalar default.
+        if line.get("reason") == OPTIMUM and limits["gap_threshold"] is None:
             return False
+        for side in ("primal", "dual"):
+            key = side + "_error_threshold"
+            if limits.get(key) is None:
+                limits[key] = SOLVER_COMMON[side + "ErrorThreshold"]
+    return complete(line, problem.objective["kind"], **limits)
+
+
+def verified(line, problem, logs: Path | None) -> bool:
+    """Only compare a journal row with logs that still belong to the same attempt."""
+    if line.get("verdict") != "optimal" or not successful_exit(line):
+        return False
+    try:
         if logs is not None and (logs / "solve.json").is_file():
             info = json.loads((logs / "solve.json").read_text())
             if (not isinstance(info, dict) or not matches(info, line["point"], line["x"])
                     or "solve_key" in line and line["solve_key"] != info.get("solve_key")):
-                logs = None  # points/i now refers to a different call
-        limits = solve_limits(problem, logs)
-        for key, value in saved.items():
-            if value is not None and (limits.get(key) is None or frac(value) < frac(limits[key])):
-                limits[key] = value
-        if "solve_key" in line or "limits" in line:
-            # The built-in bound sets its own gap. Never assume Skydive's scalar default.
-            if line.get("reason") == OPTIMUM and limits["gap_threshold"] is None:
-                return False
-            for side in ("primal", "dual"):
-                key = side + "_error_threshold"
-                if limits.get(key) is None:
-                    limits[key] = SOLVER_COMMON[side + "ErrorThreshold"]
+                logs = None
         if logs is not None and (logs / "out.txt").is_file():
             raw, _ = read_output(logs / "out.txt")
             if any(line.get(k) != raw.get(k) for k in ("reason", *OBJECTIVES)):
@@ -124,8 +132,8 @@ def verified(line, problem, logs: Path | None) -> bool:
             if any(line.get(k) is not None and line[k] != raw.get(k) for k in ERRORS):
                 return False
             line = {**line, **{k: raw.get(k) for k in ERRORS}}
-        return complete(line, problem.objective["kind"], **limits)
-    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, execute.StepFailed):
+        return _within_limits(line, problem, solve_limits(problem, logs))
+    except _INVALID_EVIDENCE:
         return False
 
 
@@ -171,6 +179,11 @@ def logged_settings(run_dir, run):
         elif cards and (point := re.match(r"    point (\d+) at ", first)):
             points.setdefault(int(point[1]), []).append(cards[-1])
     return cards, points
+
+
+def _scan_setup(run_dir):
+    path = run_dir / "scan-setup.json"
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
 def _previous_result(run_dir):
@@ -279,14 +292,11 @@ def read_output(path: Path) -> tuple:
     """SDPB writes Solver runtime after the objectives and errors. Use the solver's own termination test."""
     try:
         o = point.parse_output(path.read_text())
+        reason = o["terminateReason"]
+        verdict, category = execute.classify(reason)
     except FileNotFoundError:
         raise execute.StepFailed("no out.txt") from None
-    except ValueError as e:
-        raise execute.StepFailed(str(e)) from None
-    reason = o["terminateReason"]
-    try:
-        verdict, category = execute.classify(reason)
-    except execute.SolverFormatError as e:
+    except (ValueError, execute.SolverFormatError) as e:
         raise execute.StepFailed(str(e)) from None
     line = {"verdict": verdict, "reason": f"{category}: {reason}" if category else reason,
             **{k: o.get(v) for k, v in {**OBJECTIVES, **ERRORS}.items()}}
@@ -360,8 +370,7 @@ class Scan(report.DriverLog):
         physical = solve_inputs(problem)
         self.key = {"inputs": digest(physical), "programs": digest([self.gen, versions])}
         self.old_key = digest([*physical, self.gen, versions])
-        setup = run_dir / "scan-setup.json"
-        self.setup = json.loads(setup.read_text()) if setup.exists() else {}
+        self.setup = _scan_setup(run_dir)
         self.scratch = scratch or Path(site.scratch) / run_dir.name
         generation = self.scratch / digest([*physical[:-1], self.key["programs"]])
         self.blocks = generation / "blocks"
@@ -375,12 +384,14 @@ class Scan(report.DriverLog):
         with open(self.dir / "solves.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
 
+    def _legacy(self, lines):
+        return legacy_check(self.dir, self.p, lines, self.key, self.setup, self.old_key, self.finish_versions)
+
     def done(self, lines: list = None) -> int:
         """Points with a completed result for their place in the plan."""
         if lines is None:
             lines, _ = read_records(self.dir)
-        legacy = legacy_check(self.dir, self.p, lines, self.key, self.setup, self.old_key, self.finish_versions)
-        return len(completed_points(lines, self.p, self.key, legacy, self.dir))
+        return len(completed_points(lines, self.p, self.key, self._legacy(lines), self.dir))
 
     def recover(self, i: int, x: list):
         """Check the previous call's small output before generating the point again."""
@@ -389,22 +400,24 @@ class Scan(report.DriverLog):
             line = json.loads((logs / "solve.json").read_text())
         except (FileNotFoundError, ValueError):
             return None
-        if not isinstance(line, dict) or not matches(line, i, x):
-            return None
-        if not any(same_solve(line, key, self.p.solver_precision()) for key in (self.key, self.old_key)):
+        if (not isinstance(line, dict) or not matches(line, i, x) or line.get("solve_key") not in (self.key, self.old_key)
+                or line.get("precision") != self.p.solver_precision()):
             return None
         try:
             result, runtime = read_output(logs / "out.txt")
         except execute.StepFailed:
             return None
-        if not verified({**line, **result}, self.p, logs):
+        # Both the receipt and raw result are already in hand. Verify before upgrading a legacy key.
+        try:
+            limits = solve_limits(self.p, logs)
+            if not _within_limits({**line, **result}, self.p, limits):
+                return None
+        except _INVALID_EVIDENCE:
             return None
-        seconds = line.get("seconds")
-        line["seconds"] = seconds if isinstance(seconds, dict) else {}
+        if not isinstance(line.get("seconds"), dict):
+            line["seconds"] = {}
         line["seconds"].setdefault("solve", runtime)
-        # Upgrade the old key only after matching the actual call's receipt and limits.
-        if "limits" not in line:
-            line["limits"] = solve_limits(self.p, logs)
+        line.setdefault("limits", limits)
         return {**line, **result, "solve_key": self.key, "recovered": True}
 
     def prepare(self, i: int):
@@ -431,7 +444,7 @@ class Scan(report.DriverLog):
         lines, torn = read_records(self.dir, repair_tail=True)
         if torn:
             self.warn("partial last record saved to solves.jsonl.tail")
-        legacy = legacy_check(self.dir, self.p, lines, self.key, self.setup, self.old_key, self.finish_versions)
+        legacy = self._legacy(lines)
         current = {"programs": self.key["programs"], "legacy": legacy}
         result = self.dir / "result.json"
         if current != self.setup:
@@ -447,18 +460,18 @@ class Scan(report.DriverLog):
         for i, point in enumerate(self.points):
             if i in done:
                 continue
-            x = dict(zip(self.p.coords, map(str, point)))
             self.detail(f"point {i} at {point}")
-            line = self.recover(i, list(x.values()))
+            coords = list(map(str, point))
+            line = self.recover(i, coords)
             status = "unfinished"
             if line is None:
                 self.prepare(i)
                 seconds = {}
                 try:
-                    line, procs = self.point(i, x, procs, seconds)
+                    line, procs = self.point(i, dict(zip(self.p.coords, coords)), procs, seconds)
                 except execute.StepFailed as e:
                     status = "failed"
-                    line = {"point": i, "x": list(x.values()), "verdict": "aborted", "reason": f"failed: {e}",
+                    line = {"point": i, "x": coords, "verdict": "aborted", "reason": f"failed: {e}",
                             "node": self.node.host, "precision": self.p.solver_precision(), "solve_key": self.key,
                             "seconds": seconds}
             if line["verdict"] != "aborted" and not (matches(line, i, point)
@@ -483,10 +496,10 @@ class Scan(report.DriverLog):
             req = builtin.write_request(self.p, {"p": x}, self.pmp_dir, self.blocks, self.node.cores)
             builtin.generate(self.site, self.gen, self.node, req, self.scratch / "local", logs / "generator")
             lists = pmp.pmp_lists(self.pmp_dir, ["p"])
+            point_dir = self.pmp_dir / "p"
             for f in ("sdpb.args.json", "bound.json"):
-                shutil.copy(self.pmp_dir / "p" / f, logs / f)
+                shutil.copy(point_dir / f, logs / f)
 
-        args_file = self.pmp_dir / "p" / "sdpb.args.json"
         with phase_time(seconds, "sdp"):
             sdps, _ = execute.build_sdps(self.site, self.node, lists, d / "sdp", bits, logs, 1,
                                          bench.pmp2sdp_procs(self.node.cores, 1), program=self.gen["pmp2sdp"])
@@ -501,9 +514,10 @@ class Scan(report.DriverLog):
                 "limits": solve_limits(self.p, logs)}
         saved = logs / "solve.json"
         with phase_time(seconds, "solve"):
-            args = solver_args(args_file, self.p.run.get("solver", {}), execute.job_seconds_left() - 900, bits)
+            args = solver_args(point_dir / "sdpb.args.json", self.p.run.get("solver", {}),
+                               execute.job_seconds_left() - 900, bits)
             out = d / "out"
-            saved.write_text(json.dumps(line) + "\n")
+            report.save_json(saved, line)
             # Keep only out.txt on the run's filesystem, even if the driver is killed while SDPB is writing its output.
             out.mkdir()
             (out / "out.txt").symlink_to((logs / "out.txt").absolute())
@@ -550,8 +564,7 @@ class Scan(report.DriverLog):
 def write_summary(run_dir: Path, run: dict) -> str:
     lines, torn = read_records(run_dir)
     problem = inputs.load(run_dir / "run.toml")
-    path = run_dir / "scan-setup.json"
-    setup = json.loads(path.read_text()) if path.exists() else {}
+    setup = _scan_setup(run_dir)
     programs = setup.get("programs") or next((line["solve_key"]["programs"] for line in reversed(lines)
                                           if isinstance(line.get("solve_key"), dict)), None)
     key = {"inputs": digest(solve_inputs(problem)), "programs": programs}
