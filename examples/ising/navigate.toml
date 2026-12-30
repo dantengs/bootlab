@@ -1,0 +1,41 @@
+# Public mixed sigma-epsilon example. Both scalar gaps and the Sigma objective
+# are the same as in run-single-mu.toml. The standalone solve uses 512 bits.
+format = "bootlab-run/1"
+name = "ising-l11-navigator"
+
+[inputs]
+model = "model.json"
+spectrum = "spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda = 11
+block_preset = "simpleboot"
+block_precision = 1024
+solver_precision = 512
+
+[coords]
+names = ["deltaSig", "deltaEps", "theta"]
+
+[navigator.axes]
+deltaSig = { start = "0.5181489", lower = "0.501", upper = "0.56", scale = "0.0003", step = "1e-9" }
+deltaEps = { start = "1.412625", lower = "1.2", upper = "1.6", scale = "0.003", step = "1e-8" }
+theta = { start = "0.96926", lower = "0.8", upper = "1.1", scale = "0.005", step = "1e-8" }
+
+[navigator.sdpx]
+gradient = "envelope"
+gap = "1e-23"
+# SDPX stops on scaled quantities. Request a tighter inner gap to avoid
+# repeated solves when auditing absolute complementarity after unscaling.
+inner_gap = "1e-31"
+feasibility = "1e-36"
+max_iter = 1000
+
+[navigator.tolerances]
+value = "1e-17"
+position = "1e-6"
+angle = "1e-4"
+gradient_abs = "5e-17"
+gradient_rel = "1e-4"
+repeat = "1e-21"
+probe = "0.003"

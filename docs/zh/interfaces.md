@@ -738,7 +738,8 @@ TCP 用 `tcp,self,sm`）。
 
 ## 17. 扩展 bootlab
 
-- **新算法**（Navigator、可行性……）：在 `skydive.py` 旁边加一个模块，由它产生点、读取结果；复用 `pmp.write_request`/`pmp.generate`（接口一）、
+- 通过标量模型卡或[独立 Navigator 的模型接口](navigator.md#用-python-接入其他模型)接入新模型，搜索器按命名坐标工作。
+- 要接入新算法，可在 `skydive.py` 旁增加模块，由它产生点、读取结果。复用 `pmp.write_request`/`pmp.generate`（接口一）、
   `execute.build_sdps`，再为它的求解器（`sdpb`、`approx_objective`）写一个执行函数；写自己的记录行；在 `cli.py` 里加子命令。规矩照旧：输入在
   `inputs.load` 里检查，遇到异常结果就结束，资源按 bench 数据选，投入使用前与参考结果对照。
 - **新生成器**（带自旋的算符）：任何能读第 6 节那样的请求、写出第 7 节那样 PMP 的程序，都可以经站点的 `generator` 接进来；自带模型和 PMP

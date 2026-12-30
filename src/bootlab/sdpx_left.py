@@ -6,6 +6,7 @@ Use the reported decimal gradients, never an interpolated trace or a saved extre
 import json
 import subprocess
 import time
+from contextlib import contextmanager
 from decimal import Context, Decimal as D, localcontext
 
 from . import sdpx_navigator as nav, sdpx_o2 as o2
@@ -153,37 +154,50 @@ def checked(row, index, point, first):
         return number(row["dual_objective"]), tuple(map(number, row["gradient"]))
 
 
-def optimize(folder, program, settings):
-    args = o2.command(program, settings["threads"], settings["cutoff"], mode="left")
+@contextmanager
+def oracle(folder, program, threads, cutoff):
+    """Stream exact coordinates and optional sign requests to one native process."""
+    args = o2.command(program, threads, cutoff, mode="left")
     args += ["--mode", "oracle", "--result", str(folder / "result.json")]
     nav.write(folder / "argv.json", args)
     with (folder / "sdpx.err").open("wb") as err, (folder / "sdpx.out").open("wb") as out, \
             subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                              env=o2.generator_env()) as proc:
-        count = 0
+        replies = []
 
-        def evaluate(point, first):
-            nonlocal count
-            request = [list(map(str, point)), first]
+        def query(point, witness):
+            request = [list(map(str, point)), witness]
             proc.stdin.write(json.dumps(request).encode() + b"\n")
             proc.stdin.flush()
             line = proc.stdout.readline()
             require(line, f"oracle stopped, see {err.name}")
             out.write(line)
             out.flush()
-            pair = checked(json.loads(line), count, point, first)
-            count += 1
-            return pair
+            row = json.loads(line)
+            replies.append(row)
+            return len(replies)-1, row
 
         try:
-            path = search(settings["point"], settings["cutoff"], evaluate)
+            yield query
             tail, _ = proc.communicate(b"null\n")
             require(proc.returncode == 0 and json.loads(tail) == read(folder / "result.json"),
                     "incomplete oracle report")
-            return path
+            report = json.loads(tail)
+            o2.check_model(report, cutoff, False)
+            require(report["history"] == replies and report["accepted"] is True and report["mode"] == "oracle"
+                    and report["status"] == "Evaluated" and report["threads"] == threads
+                    and report["iterations"] == sum(r["iterations"] for r in replies), "wrong oracle history")
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def optimize(folder, program, settings):
+    with oracle(folder, program, settings["threads"], settings["cutoff"]) as query:
+        def evaluate(point, first):
+            index, row = query(point, first)
+            return checked(row, index, point, first)
+        return search(settings["point"], settings["cutoff"], evaluate)
 
 
 def read(path):

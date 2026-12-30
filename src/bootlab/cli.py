@@ -1104,10 +1104,11 @@ def cmd_efm(args):
 
 
 def main(argv=None):
-    from . import sdpx_navigator
+    from . import navigator_cli, sdpx_navigator
     ap = argparse.ArgumentParser(prog="bootlab")
     sub = ap.add_subparsers(required=True)
     sdpx_navigator.add_parser(sub)
+    navigator_cli.add_parser(sub)
     p = sub.add_parser("check-dual-mu", help="verify the pinned solver and its flags inside the site image")
     p.add_argument("--site")
     kernels = p.add_mutually_exclusive_group()

@@ -1,6 +1,8 @@
 # bootlab
 
 **bootlab** runs numerical conformal bootstrap calculations on Slurm clusters and Linux workstations.
+[Standalone Navigator](docs/en/navigator.md) searches in any number of named coordinates. Try a [three-coordinate Ising calculation](examples/ising/navigate.toml) or [add a Python model](examples/navigator/ellipsoid.py).
+
 The three-dimensional Ising examples cover [Skydive](https://arxiv.org/abs/2307.13046) searches and feasibility point tables.
 For the mixed O(2) model, [`bootlab navigator left`](tools/sdpx_navigator/README.md#minimize-delta-phi-from-one-interior-point)
 starts from one interior point, minimizes Δφ with Δs free and checks the result in four independent solves.

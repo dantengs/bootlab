@@ -1,0 +1,28 @@
+# Same compiled mixed model as the legacy left command.
+format = "bootlab-run/1"
+name = "o2-mixed-l11-navigator"
+
+[inputs]
+model = "model.json"
+spectrum = "spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda = 11
+solver_precision = 512
+
+[coords]
+names = ["Delta_phi", "Delta_s"]
+
+[navigator.axes]
+Delta_phi = { start = "0.519088", lower = "0.5000001", upper = "1", scale = "0.002", step = "1e-10" }
+Delta_s = { start = "1.51136", lower = "0.9", upper = "2.5", scale = "0.02", step = "1e-10" }
+
+[navigator.tolerances]
+value = "1e-16"
+position = "1e-10"
+angle = "1e-7"
+gradient_abs = "1e-13"
+gradient_rel = "1e-5"
+repeat = "1e-18"
+probe = "0.0005"

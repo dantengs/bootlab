@@ -1,6 +1,8 @@
 # bootlab
 
 **bootlab** 是适用于 Slurm 集群和 Linux 工作站的数值共形自举框架。
+[独立 Navigator](docs/zh/navigator.md) 支持任意维命名坐标。可以运行[三个自由坐标的 Ising 算例](examples/ising/navigate.toml)，也可以[用 Python 接入其他模型](examples/navigator/ellipsoid.py)。
+
 三维 Ising 示例包含 [Skydive](https://arxiv.org/abs/2307.13046) 搜索和可行性点表。
 对 O(2) 混合模型，[`bootlab navigator left`](tools/sdpx_navigator/README.zh-CN.md#从一个内点最小化-δφ) 直接调用 SDPX，从一个内点出发，在 Δs 自由时最小化 Δφ，并用四次独立求解复核终点。另可按需使用[单点和切片求解](tools/sdpx_navigator/README.zh-CN.md)、[边界追踪](tools/sdpx_navigator/README.zh-CN.md#追踪边界并复核)或单 μ Skydive。
 

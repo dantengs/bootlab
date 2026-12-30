@@ -1,0 +1,30 @@
+# Small two-coordinate difference check with fixed OPE angle. This has a
+# different cutoff and a different normalization than examples/ising.
+format = "bootlab-run/1"
+name = "ising-l5-gff-check"
+
+[inputs]
+model = "model.json"
+spectrum = "../ising/spectrum.toml"
+objective = "objective.toml"
+
+[numerics]
+lambda = 5
+block_preset = "simpleboot"
+block_precision = 1024
+solver_precision = 512
+
+[coords]
+names = ["deltaSig", "deltaEps"]
+fixed = { theta = "0.96926" }
+
+[navigator.axes]
+deltaSig = { start = "0.5181489", lower = "0.501", upper = "0.56", scale = "0.005", step = "1e-7" }
+deltaEps = { start = "1.412625", lower = "1.2", upper = "1.6", scale = "0.05", step = "1e-6" }
+
+[navigator.sdpx]
+gradient = "difference"
+gap = "1e-22"
+inner_gap = "1e-30"
+feasibility = "1e-32"
+max_iter = 1000

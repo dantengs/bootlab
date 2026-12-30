@@ -1,5 +1,7 @@
 # 三维 O(2) 的 Σ-Navigator 实验
 
+其他模型、任意维命名坐标和标量 PMP 接口见[独立 Navigator](../../docs/zh/navigator.md)。本页介绍编译型 O(2) 程序。
+
 [English](README.md) · [数值复核](VALIDATION.md) · [单 μ Skydive](../sdpx_skydive/README.zh-CN.md)
 
 **特别感谢 Yongjun Xu** 撰写论文

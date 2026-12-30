@@ -24,6 +24,8 @@ For the sampled Skydive path, [one MPI session per Run](RESIDENT.md) can keep
 the solver processes alive and reuse the interior-point variables between calls.
 It also supports an explicit checkpoint interval in external steps.
 
+For arbitrary named coordinates and the scalar PMP adapter, see [Standalone Navigator](../../docs/en/navigator.md). This page describes the compiled O(2) program.
+
 ## Build the host program
 
 Run from a BootLab checkout on Linux. Use Python 3.12+, Git, Rust/Cargo, a C toolchain for GMP and MPFR, and OpenBLAS development files. Set `OPENBLAS_LIB_DIR` for a nonstandard OpenBLAS location. The build and runtime libraries must be compatible with the compute host.
