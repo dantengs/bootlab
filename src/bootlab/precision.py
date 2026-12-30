@@ -32,29 +32,30 @@ RETURN_MARGIN = 10     # digits above MARGIN a return asks for at the gap of the
 RECENT = 5             # a failed check within this many calls after a return locks at full at once
 
 
-def _digits_kept(bits: int, gap) -> Decimal:
-    """Evaluate the ladder criterion before rounding the estimate for display."""
+def _estimates(precisions, gap):
+    """Compute the gap term once, keeping the ladder comparison in the original decimal context."""
+    if not precisions:
+        return {}
     try:
         value = Decimal(str(gap))
     except (InvalidOperation, ValueError):
-        return Decimal("-Infinity")
+        value = Decimal("NaN")
     if not value.is_finite() or value <= 0:
-        return Decimal("-Infinity")
+        return dict.fromkeys(precisions, Decimal("-Infinity"))
     with localcontext(prec=max(32, len(value.as_tuple().digits) + 16)):
-        return Decimal("0.30103") * bits - LOSS + Decimal("0.6") * value.log10()
+        correction = Decimal("0.6") * value.log10()
+        return {p: Decimal("0.30103") * p - LOSS + correction for p in precisions}
 
 
 def digits_kept(bits: int, gap) -> float:
     """Approximate digits for reports. An unusable gap cannot justify lowering precision."""
-    return float(_digits_kept(bits, gap))
+    return float(_estimates([bits], gap)[bits])
 
 
 def choose(full: int, gap, margin: float = MARGIN) -> int:
     """The lowest precision of the ladder (below full) that keeps `margin` digits at this gap, else full."""
-    for p in LADDER:
-        if p < full and _digits_kept(p, gap) >= margin:
-            return p
-    return full
+    estimates = _estimates([p for p in LADDER if p < full], gap)
+    return next((p for p, kept in estimates.items() if kept >= margin), full)
 
 
 def health(line: dict, history: list):
@@ -204,7 +205,8 @@ def decide(line: dict, history: list, full: int, opts: dict = None, *, sizing_ga
     if to >= full:
         return out("locked", full, f"gap {gap}: no lower precision keeps {MARGIN} + {extra} digits: locked at full "
                                    f"precision")
-    count = healthy_in_a_row(history, calls + [(len(history), line)], full)
+    calls.append((len(history), line))
+    count = healthy_in_a_row(history, calls, full)
     if count >= after:
         return out("low", to, f"{count} healthy calls at full precision in a row; gap {gap}: {to} bits keep "
                               f"{digits_kept(to, gap):.0f} digits, at least {MARGIN} + {extra}: back to {to} bits "

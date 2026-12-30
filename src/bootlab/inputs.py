@@ -90,15 +90,12 @@ def resolve_spins(spins, ch, rule, problem_spins):
     """The spins of channel ch an entry sets, as bt resolves them: "all" is the run's spins that the channel
     allows, a range the allowed spins in it (also beyond the run's spins); a list must name allowed spins
     only. A ValueError says what is wrong."""
-    if spins[0] == "all":
-        ls = [l for l in problem_spins if allows(rule, l)]
-    elif spins[0] == "range":
-        _, a, b, s = spins
-        ls = [l for l in range(a, b + 1, s) if allows(rule, l)]
+    if spins[0] in ("all", "range"):
+        candidates = problem_spins if spins[0] == "all" else range(spins[1], spins[2] + 1, spins[3])
+        ls = [l for l in candidates if allows(rule, l)]
     else:
         ls = spins[1]
-        bad = [l for l in ls if not allows(rule, l)]
-        if bad:
+        if bad := [l for l in ls if not allows(rule, l)]:
             raise ValueError(f"{ch} has {RULE[rule]}, not spin {', '.join(map(str, bad))}")
     if not ls:
         raise ValueError(f"no spin of {ch} ({RULE[rule]}) is in it")
@@ -113,17 +110,16 @@ def rule_of(ch, channels):
     return channels[ch]
 
 
-def _value(where, key, v, errors):
-    """A spectrum value as an expression. A TOML float has already lost the decimal written, so it is an error."""
+def _collect_names(where, key, v, errors, names):
+    """Check a spectrum or objective expression and keep parameter names in first-use order."""
     if isinstance(v, bool) or not isinstance(v, (str, int)):
         errors.append(f"{where}: write {key} as a string, such as \"0.518149\" or \"deltaSig + 2\", not {v!r}; "
                       "a TOML float is not the exact decimal written")
-        return None
+        return
     try:
-        return Expr(v)
+        names.extend(n for n in Expr(v).names if n not in names)
     except ValueError as e:
         errors.append(f"{where}: {key}: {e}")
-        return None
 
 
 def _unknown_keys(where, entry, allowed):
@@ -138,12 +134,7 @@ def check_spectrum(spectrum, channels, problem_spins):
     errors = _unknown_keys("spectrum", spectrum, SPECTRUM_KEYS)
     warnings, gap_spins, names = [], [], []
 
-    def expr(where, key, v):
-        e = _value(where, key, v, errors)
-        if e is not None:
-            names.extend(n for n in e.names if n not in names)
-
-    expr("spectrum", "default_above_unitarity", spectrum.get("default_above_unitarity", "0"))
+    _collect_names("spectrum", "default_above_unitarity", spectrum.get("default_above_unitarity", "0"), errors, names)
     set_by = {}
     for i, g in enumerate(spectrum.get("gap", [])):
         at = f"spectrum gap[{i}]"
@@ -152,18 +143,18 @@ def check_spectrum(spectrum, channels, problem_spins):
         if len(values) != 1:
             errors.append(f"{at}: the gap for {g.get('channel')} needs exactly one of delta and above_unitarity")
         else:
-            expr(at, values[0], g[values[0]])
-        ls = []
+            _collect_names(at, values[0], g[values[0]], errors, names)
         try:
             spins = read_spins(g["spins"])
             ls = resolve_spins(spins, g["channel"], rule_of(g["channel"], channels), problem_spins)
         except ValueError as e:
             errors.append(f"{at}: {e}")
+            gap_spins.append([])
+            continue
         gap_spins.append(ls)
         for l in ls:
             set_by.setdefault((g["channel"], l), []).append(i)
-        outside = [l for l in ls if l not in problem_spins] if ls and spins[0] == "list" else []
-        if outside:
+        if spins[0] == "list" and (outside := [l for l in ls if l not in problem_spins]):
             warnings.append(f"{at}: spin {', '.join(map(str, outside))} is not among the spins of this run, "
                             "so the gap does nothing there")
     for (ch, l), idx in sorted(set_by.items(), key=lambda kv: kv[1]):
@@ -172,7 +163,7 @@ def check_spectrum(spectrum, channels, problem_spins):
     for i, o in enumerate(spectrum.get("isolated", [])):
         at = f"spectrum isolated[{i}]"
         errors += _unknown_keys(at, o, ISOLATED_KEYS)
-        expr(at, "delta", o["delta"])
+        _collect_names(at, "delta", o["delta"], errors, names)
         try:
             resolve_spins(read_spins([o["spin"]]), o["channel"], rule_of(o["channel"], channels), problem_spins)
         except ValueError as e:
@@ -367,7 +358,8 @@ def check_feasibility(run, coords, kind, model=None):
             errors += _sigma_navigator_errors(target)
     if point.get("warm_start", "cold") != "cold":
         errors.append('run.toml [point] warm_start currently supports only "cold"')
-    if type(slots.get("count", 1)) is not int or slots.get("count", 1) != 1:
+    count = slots.get("count", 1)
+    if type(count) is not int or count != 1:
         errors.append("run.toml [slots] count currently must be 1")
     if "files" in run:
         errors.append("run.toml [files] is not supported by the single-slot point table yet")
@@ -494,10 +486,10 @@ def check_solver_precision(run) -> list:
         if key not in run.get(sec, {}):
             continue
         v = run[sec][key]
-        if not str(v).removeprefix("+").isdecimal() or int(v) < 1:
-            errors.append(f"run.toml [{sec}] {key} = {v!r} needs a positive whole number of bits")
+        if str(v).removeprefix("+").isdecimal() and (value := int(v)) > 0:
+            bits[key] = value
         else:
-            bits[key] = int(v)
+            errors.append(f"run.toml [{sec}] {key} = {v!r} needs a positive whole number of bits")
     if len(set(bits.values())) > 1:
         errors.append(f"run.toml [numerics] solver_precision = {bits['solver_precision']} and [solver] precision = "
                       f"{bits['precision']} disagree. Give one full solver precision or the same value in both.")
@@ -521,7 +513,8 @@ def block_precision(numerics: dict) -> int:
 
 def efm_options(run) -> dict:
     o = {**EFM_DEFAULTS, **run.get("efm", {})}
-    return {**o, "gap": str(o["gap"]), "z": [str(v) for v in o["z"]], "rank_factor": str(o["rank_factor"])}
+    o.update(gap=str(o["gap"]), z=list(map(str, o["z"])), rank_factor=str(o["rank_factor"]))
+    return o
 
 
 def check_efm(run) -> list:
@@ -706,17 +699,18 @@ def execution_errors(run):
 
 def load(run_toml, *, fresh=False) -> Problem:
     """Read a literal card for recovery and replay. Request fresh=True for new live searches."""
+    def read_toml(path):
+        with path.open("rb") as f:
+            return tomllib.load(f)
+
     run_toml = Path(run_toml).resolve()
     base = run_toml.parent
-    with open(run_toml, "rb") as f:
-        run = tomllib.load(f)
+    run = read_toml(run_toml)
     inputs = run["inputs"]
     exact = dict(parse_float=_reject_float, parse_constant=_reject_float) if "feasibility" in run else {}
     model = json.loads((base / inputs["model"]).read_text(encoding="utf-8"), **exact)
-    with open(base / inputs["spectrum"], "rb") as f:
-        spectrum = tomllib.load(f)
-    with open(base / inputs["objective"], "rb") as f:
-        objective = tomllib.load(f)
+    spectrum = read_toml(base / inputs["spectrum"])
+    objective = read_toml(base / inputs["objective"])
     return _build_problem(run_toml, run, model, spectrum, objective, fresh=fresh)
 
 
@@ -845,10 +839,11 @@ def resolve_spectrum(problem: Problem, point: dict) -> dict:
     twist, gaps, isolated = _values(problem, point)
     seen = set()
     for o, d in zip(s.get("isolated", []), isolated):
-        if (o["channel"], o["spin"], d) in seen:
+        key = o["channel"], o["spin"], d
+        if key in seen:
             raise SystemExit(f"spectrum isolated has {o['channel']} spin {o['spin']} at {decimal_text(d)} twice "
                              f"at the point {point}")
-        seen.add((o["channel"], o["spin"], d))
+        seen.add(key)
     out = {"twistGap": Num(decimal_text(twist)), "gaps": [], "isolated": []}
     for g, x in zip(s.get("gap", []), gaps):
         key = "gap" if "delta" in g else "aboveUnitarity"
@@ -867,13 +862,15 @@ def spectrum_warnings(problem: Problem, point: dict) -> list:
     out = ["spectrum default_above_unitarity is negative, below the unitarity bound"] if twist < 0 else []
     start = {}
     for i, (g, x, ls) in enumerate(zip(s.get("gap", []), gaps, problem.gap_spins)):
-        for l in ls:
-            start[(g["channel"], l)] = x if "delta" in g else unitarity(l) + x
-        if "delta" not in g and x < 0:
+        absolute = "delta" in g
+        if not absolute and x < 0:
             out.append(f"spectrum gap[{i}]: above_unitarity is negative, below the unitarity bound")
-        if "delta" in g:
-            out += [f"spectrum gap[{i}]: delta {decimal_text(x)} of {g['channel']} spin {l} is below the unitarity "
-                    f"bound {decimal_text(unitarity(l))}" for l in ls if x < unitarity(l)]
+        for l in ls:
+            u = unitarity(l)
+            start[g["channel"], l] = x if absolute else u + x
+            if absolute and x < u:
+                out.append(f"spectrum gap[{i}]: delta {decimal_text(x)} of {g['channel']} spin {l} is below the unitarity "
+                           f"bound {decimal_text(u)}")
     for i, (o, d) in enumerate(zip(s.get("isolated", []), isolated)):
         ch, l = o["channel"], o["spin"]
         u = unitarity(l)

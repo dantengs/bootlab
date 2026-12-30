@@ -43,9 +43,7 @@ def check_objective(objective, card) -> tuple:
             errors.append(f"objective: lambda needs {card['lambda']} entries, not {lam!r}")
         else:
             for i, v in enumerate(lam):
-                e = inputs._value("objective", f"lambda[{i}]", v, errors)
-                if e is not None:
-                    names.extend(n for n in e.names if n not in names)
+                inputs._collect_names("objective", f"lambda[{i}]", v, errors, names)
     d = objective.get("direction")
     if kind == "ope_bound" and d not in DIRECTIONS:
         errors.append(f"objective: ope_bound needs direction {' or '.join(DIRECTIONS)}, not {d!r}")
@@ -86,7 +84,8 @@ def check_skydive(run, objective) -> list:
         errors.append("run.toml [skydive] stop_on_negative: with an ope_bound objective the sign of N is the bound's")
     t = run.get("solver", {}).get("dualityGapThreshold")
     limit = inputs.skydive_gap_limit(o)
-    if t is not None and inputs._exact(t) and inputs._exact(limit) and 0 < frac(limit) <= frac(t):
+    if (t is not None and (threshold := inputs._number(t)) is not None
+            and (cap := inputs._number(limit)) is not None and 0 < cap <= threshold):
         errors.append(f"run.toml [skydive] gap_upper_limit {limit} is not above [solver] "
                       f"dualityGapThreshold {t}: dynamical_sdp would stop as primal-dual optimal before taking a step")
     return errors

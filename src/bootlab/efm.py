@@ -41,6 +41,7 @@ import math
 import multiprocessing
 import sys
 import time
+from copy import deepcopy
 from pathlib import Path
 
 # mpmath (pure Python) is the only package outside the standard library: the driver's Python may have it, else
@@ -106,10 +107,9 @@ def read_out(out_dir: Path, solver=None) -> dict:
                                               strict_upper=True):
         raise StepFailed("EFM: missing, inconsistent or excessive objective gap")
     res["y"] = read_column(out_dir / "y.txt")
-    xs, j = [], 0
-    while (out_dir / f"x_{j}.txt").exists():
-        xs.append(out_dir / f"x_{j}.txt")
-        j += 1
+    xs = []
+    while (path := out_dir / f"x_{len(xs)}.txt").exists():
+        xs.append(path)
     res["x_files"] = xs
     return res
 
@@ -210,11 +210,7 @@ def damped(dr: dict):
 
 def take_out(n: list) -> int:
     """SDPB's choice of the normalization's component: the largest |n_i| (the first of equals)."""
-    best = 0
-    for i, v in enumerate(n):
-        if abs(v) > abs(n[best]):
-            best = i
-    return best
+    return max(range(len(n)), key=lambda i: abs(n[i]), default=0)
 
 
 def reshuffled(v: list, n: list, i0: int) -> list:
@@ -263,9 +259,10 @@ def det(m: list) -> list:
 
 
 def trim(a: list) -> list:
-    while a and a[-1] == 0:
-        a = a[:-1]
-    return a
+    end = len(a)
+    while end and a[end - 1] == 0:
+        end -= 1
+    return a if end == len(a) else a[:end]
 
 
 def c1_factor(d, spin: int):
@@ -293,7 +290,7 @@ def lagrange_at(points: list, zeros: list):
 
 def pseudo_inverse(a):
     U, S, V = mp.svd_r(a)
-    top = max(S) if len(S) else 0
+    top = max(S, default=0)
     cutoff = top * mpf(10) ** min(-1, 10 - mp.dps)
     inv = [1 / s if s > cutoff else 0 for s in S]
     return V.T * mp.diag(inv) * U.T
@@ -303,12 +300,13 @@ def components(m) -> tuple:
     """Eigenvalues of the symmetric m, largest first, and sqrt(e) v of the positive ones in that order."""
     e, q = mp.eigsy(m)
     order = sorted(range(len(e)), key=lambda i: e[i], reverse=True)
-    evals = [e[i] for i in order]
-    comps = [[mp.sqrt(e[i]) * q[r, i] for r in range(m.rows)] for i in order if e[i] > 0]
-    for c in comps:   # a fixed sign: the largest entry positive
-        if c[max(range(len(c)), key=lambda r: abs(c[r]))] < 0:
-            c[:] = [-v for v in c]
-    return evals, comps
+    comps = []
+    for i in order:
+        if e[i] > 0:
+            scale = mp.sqrt(e[i])
+            c = [scale * q[r, i] for r in range(m.rows)]
+            comps.append([-v for v in c] if c[take_out(c)] < 0 else c)  # largest entry positive
+    return [e[i] for i in order], comps
 
 
 # ------------------------------------------------------------------ one block
@@ -332,16 +330,16 @@ def analyse_block(job: tuple) -> dict:
     if len(xs) != len(pairs) * K:
         raise ValueError(f"block {j}: x_{j}.txt has {len(xs)} values, expected {len(pairs) * K}")
     scaled = [[scal[k] * xs[p * K + k] for k in range(K)] for p in range(len(pairs))]
-    moments = [[sum(v * pts[k] ** c for k, v in enumerate(row)) for c in range(K)] for row in scaled]
+    moments = [[] for _ in pairs]
+    for c in range(K):
+        powers = [x ** c for x in pts]
+        for row, mom in zip(scaled, moments):
+            mom.append(sum(v * power for v, power in zip(row, powers)))
     y, nvec, i0 = shared["y"], shared["n"], shared["i0"]
     N = len(nvec)
     # alpha . P' = P_i0 (1 - sum_{i != i0} y_i n_i) / n_i0 + sum_{i != i0} y_i P_i, with y in P''s order
-    w = [mpf(0)] * N
-    yi = 0
-    for i in range(N):
-        if i != i0:
-            w[i] = y[yi]
-            yi += 1
+    w = list(y)
+    w.insert(i0, mpf(0))
     w[i0] = (1 - sum(w[i] * nvec[i] for i in range(N))) / nvec[i0]
     M = [[None] * rows for _ in range(rows)]
     primal = [mpf(0)] * N          # sum over the block's (pair, k) of x s P_i(x_k), per component i
@@ -361,13 +359,17 @@ def analyse_block(job: tuple) -> dict:
             primal[i] += tot
         M[r][s] = M[s][r] = trim(acc)
     d = trim(det(M))
-    d1, d2 = poly_der(d), poly_der(poly_der(d))
     constant = len(d) <= 1
     label = block["label"]
     fixed = K == 1 if label is None else label["kind"] == "isolated"
     unlocalized = not fixed and not d
-    cands = []
+    cands, zero_ratio, boundary = [], None, False
     if not fixed and not constant:
+        d1 = poly_der(d)
+        d2 = poly_der(d1)
+        boundary = d[0] == 0
+        if d1[0] > 0:
+            zero_ratio = d[0] / d1[0]
         for x0 in cand:
             x = mpf(x0)
             if x <= 0:
@@ -383,26 +385,23 @@ def analyse_block(job: tuple) -> dict:
         cands.sort(key=lambda t: t[0])
         tol = mpf(10) ** (-(mp.dps // 2))
         cands = [c for i, c in enumerate(cands) if i == 0 or abs(c[0] - cands[i - 1][0]) > tol * (1 + abs(c[0]))]
-    zero_ratio = None
-    boundary = False
-    if not fixed and not constant:
-        boundary = d[0] == 0
-        if d1[0] > 0:
-            zero_ratio = d[0] / d1[0]
     fixed_dual = ([[p[0] if p else 0 for p in row] for row in M], shared["objective_gap"]) if fixed else None
     xs_norm = mp.sqrt(sum(v ** 2 for row in scaled for v in row))
-    results = {}
+    norm = mpmath.nstr(xs_norm, mp.dps + 5)
+    results, fitted = {}, {}
     for z in shared["z"]:
         zf = mpf(z)
-        if fixed or constant:
-            zeros = [mpf(0)]
-        else:
-            zeros = [x for x, ratio in cands if ratio < zf]
-            if boundary or (zero_ratio is not None and abs(zero_ratio) < zf):
-                zeros = [mpf(0)] + zeros
+        zeros = [x for x, ratio in cands if ratio < zf]
+        if fixed or constant or boundary or (zero_ratio is not None and abs(zero_ratio) < zf):
+            zeros.insert(0, mpf(0))
+        # The fit depends on the whole ordered support, before rounding any roots for display.
+        support = tuple(zeros)
+        if support in fitted:
+            results[z] = deepcopy(fitted[support])
+            continue
         f = fit(zeros, pts, scaled, rows, pairs, xs_norm, mpf(shared["rank_factor"]), fixed_dual)
         if not fixed and constant:
-            f["err_spectrum"] = mpmath.nstr(xs_norm, mp.dps + 5)
+            f["err_spectrum"] = norm
         for r in f["roots"]:
             if not fixed and constant:
                 r["trial_x"], r["x"] = r["x"], None
@@ -411,14 +410,14 @@ def analyse_block(job: tuple) -> dict:
                 r["status"] = "operator"
             else:
                 r["status"] = "incompatible dual slack" if r.get("dual_pairings") else "no positive amplitude"
-        results[z] = f
+        results[z] = fitted[support] = f
+    candidates = [(mpmath.nstr(x, 40), mpmath.nstr(r, 6)) for x, r in cands]
     return {"j": j, "rows": rows, "K": K, "degree": len(d) - 1, "constant": constant,
-            "fixed": fixed, "unlocalized": unlocalized, "xs_norm": mpmath.nstr(xs_norm, mp.dps + 5),
-            "candidates": [(mpmath.nstr(x, 40), mpmath.nstr(r, 6)) for x, r in cands],
+            "fixed": fixed, "unlocalized": unlocalized, "xs_norm": norm, "candidates": candidates,
             "zero_ratio": mpmath.nstr(zero_ratio, 6) if zero_ratio is not None else None,
             "primal": primal,
             "chi_at": {mpmath.nstr(x, 40): mpmath.nstr(chi(x), 40) for z in results for x in results[z]["x"]},
-            "ratios": {mpmath.nstr(x, 40): mpmath.nstr(r, 6) for x, r in cands},
+            "ratios": dict(candidates),
             "fits": {z: {k: v for k, v in f.items() if k != "x"} for z, f in results.items()},
             "seconds": round(time.time() - t0, 1)}
 
@@ -506,9 +505,7 @@ def reliability(ratio) -> tuple:
 
 def root_class(ratio, gap, x) -> str:
     """real | spurious | uncertain from the determinant ratio against the gap."""
-    if ratio is None:
-        return "real"
-    if ratio <= mpf(TRUE_RATIO) * gap:
+    if ratio is None or ratio <= mpf(TRUE_RATIO) * gap:
         return "real"
     if ratio >= mpf(SPURIOUS_RATIO):
         return "spurious"
@@ -635,9 +632,10 @@ def tables(result: dict, model: dict, x: dict, z=Z_DEFAULT) -> dict:
     rows = rows_by_z[main]
     same = all(roots[main].keys() == roots[zz].keys() for roots in operators for zz in z)
     hist = {}
-    for b in result["blocks"]:          # d/d'' of every positive minimum, by decade: where true and spurious part
+    for b in blocks:          # positive minima by decade
         for _, r in b["candidates"]:
-            k = math.floor(math.log10(float(r))) if float(r) > 0 else -99
+            ratio = float(r)
+            k = math.floor(math.log10(ratio)) if ratio > 0 else -99
             hist[k] = hist.get(k, 0) + 1
     cls = gap_class(gap)
     if cls == "final" and not same:     # the gap's rule is from runs where the thresholds then agreed

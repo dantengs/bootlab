@@ -255,6 +255,16 @@ class OneBlock(unittest.TestCase):
             saved = json.loads((d / "efm" / "spectrum.json").read_text())
             self.assertEqual(saved["rows"], t["rows"])
             self.assertTrue((d / "efm" / "spectrum.md").is_file())
+
+            # Identical supports share the fit, but each threshold owns its reported components.
+            block = efm.read_pmp(d / "pmp")["blocks"][0]
+            shared = dict(dps=80, n=[1, 0], i0=0, y=[y], z=efm.Z_DEFAULT, rank_factor=efm.RANK_FACTOR)
+            with mock.patch.object(efm, "fit", wraps=efm.fit) as fit:
+                fits = efm.analyse_block((0, block, d / "out/x_0.txt", [a], shared))["fits"]
+            fit.assert_called_once()
+            first, second, _ = fits.values()
+            self.assertEqual(first, second)
+            self.assertIsNot(first["roots"][0]["components"], second["roots"][0]["components"])
         rows = t["rows"]
         self.assertEqual(len(rows), 1)
         self.assertLess(abs(mpf(rows[0]["delta"]) - (1 + a)), mpf(10) ** -15)

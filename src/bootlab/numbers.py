@@ -6,6 +6,7 @@ Python float: `dumps` writes a `Num` as a bare JSON number.
 """
 import json
 import re
+from collections import deque
 from fractions import Fraction
 from operator import add, mul, sub, truediv
 
@@ -39,15 +40,18 @@ class Num(str):
     """A decimal string to be written as a JSON number."""
 
 
+_MARKER = re.compile(r'"\\u0000(num[0-9]+)\\u0000"')
+
+
 def dumps(obj, indent=1) -> str:
     """json.dumps that writes each Num as a bare number with all its digits."""
     raw = {}
 
     def mark(x):
         if isinstance(x, Num):
-            key = f"\u0000num{len(raw)}\u0000"
+            key = f"num{len(raw)}"
             raw[key] = str(x)
-            return key
+            return f"\0{key}\0"
         if isinstance(x, dict):
             return {k: mark(v) for k, v in x.items()}
         if isinstance(x, (list, tuple)):
@@ -55,9 +59,7 @@ def dumps(obj, indent=1) -> str:
         return x
 
     text = json.dumps(mark(obj), indent=indent, ensure_ascii=False)
-    for key, digits in raw.items():
-        text = text.replace(json.dumps(key), digits)
-    return text
+    return _MARKER.sub(lambda m: raw.get(m[1], m[0]), text) if raw else text
 
 
 # ---------------------------------------------------------------- expressions
@@ -73,64 +75,52 @@ class Expr:
         self.text = str(text)
         self.names = []
         self._tokens = self._tokenize(self.text)
-        self._pos = 0
+        self._tokens.append((None, None))
         self._tree = self._sum()
-        if self._pos != len(self._tokens):
+        if len(self._tokens) != 1:
             raise ValueError(f"cannot read {self.text!r}")
         del self._tokens
 
     @staticmethod
     def _tokenize(text):
-        tokens, i = [], 0
+        tokens, i = deque(), 0
         while i < len(text):
-            if text[i:].strip() == "":
-                break
             m = _TOKEN.match(text, i)
             if not m:
+                if text[i:].isspace():
+                    break
                 raise ValueError(f"cannot read {text!r} at {text[i:]!r}")
             tokens.append((m.lastgroup, m.group(m.lastgroup)))
             i = m.end()
         return tokens
 
-    def _peek(self):
-        return self._tokens[self._pos] if self._pos < len(self._tokens) else (None, None)
-
-    def _take(self):
-        t = self._peek()
-        self._pos += 1
-        return t
-
     def _sum(self):
         node = self._product()
-        while self._peek() in (("op", "+"), ("op", "-")):
-            op = self._take()[1]
-            node = (op, node, self._product())
+        while self._tokens[0][1] in ("+", "-"):
+            node = (self._tokens.popleft()[1], node, self._product())
         return node
 
     def _product(self):
         node = self._unary()
-        while self._peek() in (("op", "*"), ("op", "/")):
-            op = self._take()[1]
-            node = (op, node, self._unary())
+        while self._tokens[0][1] in ("*", "/"):
+            node = (self._tokens.popleft()[1], node, self._unary())
         return node
 
     def _unary(self):
-        if self._peek() == ("op", "-"):
-            self._take()
+        kind, value = self._tokens.popleft()
+        if value == "-":
             return ("neg", self._unary())
-        if self._peek() == ("op", "+"):
-            self._take()
+        if value == "+":
             return self._unary()
-        kind, value = self._take()
         if kind == "num":
             return ("num", Fraction(value))
         if kind == "name":
             if value not in self.names:
                 self.names.append(value)
             return ("name", value)
-        if (kind, value) == ("op", "("):
+        if value == "(":
             node = self._sum()
-            if self._take() != ("op", ")"):
+            if self._tokens.popleft()[1] != ")":
                 raise ValueError(f"unbalanced brackets in {self.text!r}")
             return node
         raise ValueError(f"cannot read {self.text!r}")
