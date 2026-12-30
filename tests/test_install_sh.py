@@ -14,13 +14,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 FAKE_APPTAINER = """#!/bin/bash
-# apptainer exec [--bind X] <image> <command...>: the command here, the image's hostpython a local tree
+# Map only the image paths used by install.sh to the fixture.
 [ "$1" = exec ] || exit 9
 shift
-while [ "${1#--}" != "$1" ]; do shift 2; done
+while [ "${1#--}" != "$1" ]; do
+    case "$1" in
+        --cleanenv) shift ;;
+        --bind) shift 2 ;;
+        *) exit 9 ;;
+    esac
+done
 shift
 args=()
-for a in "$@"; do args+=("${a//\\/opt\\/bootlab\\/hostpython/$FAKE_HOSTPYTHON}"); done
+for a in "$@"; do
+    a="${a//\\/opt\\/bootlab\\/hostpython/$FAKE_HOSTPYTHON}"
+    args+=("${a//\\/opt\\/bootlab\\/sdpx/$FAKE_SDPX}")
+done
 exec "${args[@]}"
 """
 
@@ -56,6 +65,8 @@ class InstallSh(unittest.TestCase):
         self.image = self.tmp / "r4.sif"
         self.image.write_bytes(b"image")
         self.env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_HOSTPYTHON": str(hp)}
+        self.sdpx = self.tmp / "sdpx"
+        self.env["FAKE_SDPX"] = str(self.sdpx)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -76,6 +87,39 @@ class InstallSh(unittest.TestCase):
         self.assertIn("selftest: every unit test passed", r.stdout)
         self.assertTrue(os.access(self.root / "bin" / "bootlab", os.X_OK))
         self.assertIn(f"wrote {self.root}/bin/bootlab", r.stdout)
+        self.assertFalse((self.root / "sdpx").exists())
+
+    def make_sdpx(self):
+        (self.sdpx / "bin").mkdir(parents=True)
+        program = self.sdpx / "bin" / "sdpx-o2"
+        program.write_bytes(b"fixture")
+        program.chmod(0o755)
+        digest = hashlib.sha256(program.read_bytes()).hexdigest()
+        (self.sdpx / "MANIFEST").write_text(f"{digest}  bin/sdpx-o2\n")
+        return program
+
+    def test_sdpx_install(self):
+        self.make_sdpx()
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.access(self.root / "sdpx/bin/sdpx-o2", os.X_OK))
+        self.assertIn("SDPX: checked", r.stdout)
+
+    def test_sdpx_bad_digest(self):
+        self.make_sdpx().write_bytes(b"changed")
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("sdpx differs from its MANIFEST", r.stderr)
+        self.assertFalse((self.root / "bin/bootlab").exists())
+
+    def test_sdpx_existing_directory(self):
+        self.make_sdpx()
+        (self.root / "sdpx").mkdir()
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("sdpx already exists", r.stderr)
+        self.assertFalse((self.root / "python").exists())
+        self.assertEqual(list((self.root / "sdpx").iterdir()), [])
 
     def test_selftest_warns_only(self):
         """A failing unit test outside the quick ones: a warning, the installation in place; a quick one: a stop."""
