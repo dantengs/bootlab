@@ -1,9 +1,8 @@
 # Design: feasibility, and bisection, Delaunay search and the navigator on top of it
 
-**Status: a design, not implemented yet.** It is written for whoever implements it: after this document and
-[interfaces.md](interfaces.md) you should be able to start on the first phase. The "today" section describes
-existing code; the rest is the design. The questions in it that were for the project lead were decided on
-2026-11-15; the text follows the decisions, and section 10 lists each of them.
+This document records the proposed algorithms and the decisions of 2026-11-15 (section 10).
+For the implemented features, see [bt-model/2 point tables](interfaces.md#21-bt-model2-point-tables-current-scope)
+and [`bootlab navigate`](navigator.md). The proposed interfaces, examples and phases below describe the original design.
 
 [中文版](../zh/design-search-algorithms.md)
 
@@ -63,81 +62,28 @@ only and do not carry over to real problems as they are.
 
 ### 1.1 Three layers, two fixed interfaces
 
-| Layer | Does | Code |
-|---|---|---|
-| physics | the model (`bt-model/2` JSON), the spectrum (`spectrum.toml`), the objective (`objective.toml`), all data | `examples/*/` |
-| translation | reads and checks the inputs; evaluates the spectrum exactly at each point; writes the generator's input; the outer loop (today only Skydive and the scan); records | `src/bootlab/*.py`, Python standard library |
-| execution | the generator writes the PMP, `pmp2sdp` the SDP, `dynamical_sdp` or `sdpb` solves | programs in one Apptainer image, started through `srun` (or `mpirun` in local mode) |
-
-The two fixed interfaces (interfaces 6 and 7). Every new algorithm attaches here and **does not change them**:
-
-1. **The generator's input `request.json`**: the model file plus each point's coordinates and evaluated
-   spectrum. `pmp.write_request(problem, model_file, points, out, blocks, cores, bits)` writes it,
-   `pmp.generate(site, node, request, log)` runs the generator. `points` maps point names to points; one request
-   may hold any number of points, and identical block tables are computed once. The objective is chosen by
-   `objective.toml`'s `kind` (the model's `objectives` have variants such as `feasibility` and `navigator`), one
-   for the whole run.
-2. **The PMP**: SDPB 3's standard PMP JSON parts, one list per point, `<out>/<point>/pmp.nsv`;
-   `pmp.pmp_lists(out, names)` returns the lists.
+See section 1 of the [interfaces guide](interfaces.md) for the physics, translation and execution layers.
+The polynomial matrix program (PMP) path reuses the two interfaces in sections 6 and 7. The generator
+reads a batch in `request.json` and returns one `pmp.nsv` manifest per point.
 
 ### 1.2 The Skydive outer loop
 
-`skydive.Run` is the only complete algorithm today; the new ones take their skeleton from it.
-
-- **A step** (`Run.step`): `Run.points` makes the centre `c` and k neighbours `plus_i` (x + ε eᵢ, exact decimals)
-  from the current point x; the generator writes the PMP of all k+1 points at once; `Run.build_sdps` runs
-  `pmp2sdp` in waves (at the first step the centre alone, measuring its memory; then `bench.pmp2sdp_at_once` at a
-  time, with a watchdog cancelling a wave at 95 %); `execute.run_dynamical_sdp` solves; `execute.read_dive`
-  reads a `Dive`.
-- **Decisions** (`Run.loop`): `aborted` → end (`unfinished` or `failed`); `optimal` → `skydive.optimal_ending`
-  checks whether the primal and dual objectives have the same sign, and only then decides `converged:
-  allowed/excluded`, else `stopped: N undecided at optimal`; leaving the box, running out of steps, stopping on
-  negative N each have their own ending. Nothing is retried.
-- **Records**: one line per solve in `solves.jsonl` (`Run.record`), full-precision strings and no times of day,
-  so two runs with the same layout compare byte for byte; `result.json` has the ending, the inputs' sha256 and the
-  program versions (`Run.finish`); `bootlab summary` writes `summary.md`.
-- **Checkpoints**: the solver writes `<run>/checkpoint/`; before each record, `execute.keep_generation` keeps that
-  generation as `checkpoint/kept/<k>/` by hard links (with `layout.json`: nodes, node type, processes per node,
-  precision); `execute.prune_kept` removes older ones once the record is written.
-- **Resume** (`cli.cmd_resume`): `cli.place_checkpoint` takes the newest generation at or below the number of
-  records and restores it when the layout is the same (`execute.restore_generation`), else starts cold;
-  `skydive.resume_state` takes the point and BFGS state from the last record. A resume is started by hand,
-  never automatically.
-- **Default solver options**: `skydive.solver_defaults(nmax)`, the values the reference program passes at that
-  nmax (pinned by unit tests).
+The [Skydive loop](interfaces.md#skydive-loop) generates neighbours, converts the programs and runs the solver.
+See sections 11 and 12 of the interfaces guide for checkpoint recovery and `solves.jsonl` records.
 
 ### 1.3 Resources and layout
 
-- **Sites** (interfaces 13): `sites/<name>/site.toml`, generated from measurements by `bootlab probe` +
-  `bootlab site gen`; read by `execute.load_site`.
-- **Bench** (interfaces 9): `sites/<site>/bench/<node type>.json`, written by `bootlab bench`.
-  `bench.solver_procs(bench, cores, n, blocks, program)` takes, among the `solver` rows of the same SDPB version,
-  the problem nearest in size (distance |ln N/Nᵢ| + |ln blocks/blocksᵢ|) and its fastest process count, among
-  non-degenerate grids only (`bench.grid_ok`); with no data, all physical cores. The count is fixed for a run,
-  because the binary checkpoint is stored per rank and cannot be read with another count.
-- **pmp2sdp**: `bench.pmp2sdp_procs`, `bench.pmp2sdp_at_once`, `bench.sdp_build_row`, or the first-step
-  measurement.
-- **Nodes**: `layout.choose_nodes` decides how many nodes one solve uses from the bench's multi-node
-  efficiency; `layout.resume_plan` keeps the checkpoint's layout on a resume. One solve uses one node type.
-- **Local mode** (interfaces 18): without Slurm `execute.launch` uses the image's `mpirun` with a rankfile;
-  concurrent programs get disjoint physical cores (`execute.local_argv`). Physics, records and resume are the
-  same as on a cluster.
+[Benchmarks](interfaces.md#bench-files) guide process counts and concurrency. Recovery from binary checkpoints
+requires a matching layout. See [multi-node solves](interfaces.md#multi-node-solves) and [local mode](interfaces.md#local-mode).
 
 ### 1.4 The existing per-point scan
 
-`scan.Scan` (interfaces 19) is today the only "one `sdpb` per point" path, but only for built-in models
-(`bootlab-builtin/1`, spinning external operators):
-
-- Per point: `builtin.write_request` → `builtin.generate` → `execute.build_sdps` → `execute.run_sdpb` (options
-  from the generator's `sdpb.args.json` with `[solver]` on top, `scan.solver_args`) → `execute.classify` → one
-  line in `solves.jsonl`.
-- A failure ends it; `resume` goes on from the first point without a line.
-- One point at a time, whole node, cold starts, no checkpoints kept.
-- The record's `N` is the **size of the SDP** (`execute.sdp_size`), not a navigator value. The new record format
-  avoids this clash of names (section 2.5).
-- The `feasibility` objective has **not been verified** on built-in models.
+Built-in models retain [`[scan]`](interfaces.md#current-bootstrap). Here `N` denotes the size of the semidefinite
+program (SDP). A Navigator value has a different meaning. The `feasibility` objective remains unverified for built-in models.
 
 ### 1.5 What the new algorithms reuse directly
+
+The table lists the proposed reuse of existing interfaces. See the [earlier implementation notes](https://github.com/dantengs/bootlab/blob/1ac18907ed6464c5c9147759355bb029a65bd015/docs/en/design-search-algorithms.md).
 
 | Existing | Use in the new algorithms | Change |
 |---|---|---|

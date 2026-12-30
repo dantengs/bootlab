@@ -1,6 +1,6 @@
 # 设计稿：可行性判定，以及在它之上的二分、Delaunay 与 navigator
 
-**状态：设计稿，尚未实现。** 本文写给接手实现的人：读完本文和 [interfaces.md](interfaces.md)，应当能动手写第一阶段。文中“现状”一节描述的是已有代码；其余各节是设计。设计里要项目负责人定的事，已在 2026-11-15 定下，正文按决定写，第 10 节列出每一项的决定。
+本文记录搜索算法的设计和 2026-11-15 的决策（第 10 节）。按点判定已支持 [bt-model/2 点表](interfaces.md#21-bt-model2-点表当前实现范围)，通用搜索已提供 [`bootlab navigate`](navigator.md)。下文的接口草案、示例和实施阶段保留原设计，运行时请以这两份说明为准。
 
 [English](../en/design-search-algorithms.md)
 
@@ -46,47 +46,23 @@
 
 ### 1.1 三层，两个固定接口
 
-| 层 | 做什么 | 代码 |
-|---|---|---|
-| 物理层 | 模型（`bt-model/2` JSON）、谱假设（`spectrum.toml`）、目标函数（`objective.toml`），都是数据 | `examples/*/` |
-| 转换层 | 读入并检查输入；在每个点把谱算成精确数；写生成器的输入；外层循环（现在只有 Skydive 和 scan）；记录 | `src/bootlab/*.py`，Python 标准库 |
-| 执行层 | 生成器写 PMP，`pmp2sdp` 转 SDP，`dynamical_sdp` 或 `sdpb` 求解 | 一个 Apptainer 镜像里的程序，由 `srun`（或本机模式的 `mpirun`）启动 |
-
-两个固定接口（interfaces 6、7），新算法都接在这里，**不改它们**：
-
-1. **生成器输入 `request.json`**：模型文件加上每个点的坐标和算好的谱。`pmp.write_request(problem, model_file, points, out, blocks, cores, bits)` 写它，`pmp.generate(site, node, request, log)` 调用生成器。`points` 是“点名 → 点”的字典，一次请求可以有任意多个点，相同的 block 表只算一次。目标函数由 `objective.toml` 的 `kind` 选（模型的 `objectives` 里有 `feasibility`、`navigator` 等变体），整个运行用同一个。
-2. **PMP**：SDPB 3 标准的 PMP JSON 部件，每个点一个清单 `<out>/<点名>/pmp.nsv`。`pmp.pmp_lists(out, names)` 取清单。
+物理层、转换层和执行层的分工见 [接口文档](interfaces.md) 第 1 节。多项式矩阵程序（PMP）路径复用第 6、7 节的两个接口。生成器读取批量 `request.json`，每个点返回一份 `pmp.nsv` 清单。
 
 ### 1.2 Skydive 的外层循环
 
-`skydive.Run` 是现在唯一的完整算法，新算法的骨架照它来。
-
-- **一步**（`Run.step`）：`Run.points` 由当前点 x 造出中心 `c` 和 k 个邻点 `plus_i`（x + ε eᵢ，精确十进制）；生成器一次写出这 k+1 个点的 PMP；`Run.build_sdps` 分批跑 `pmp2sdp`（第一步单独转中心点、测内存，之后按 `bench.pmp2sdp_at_once` 并发，看门狗在 95 % 时取消整批）；`execute.run_dynamical_sdp` 求解；`execute.read_dive` 读出 `Dive`。
-- **判断**（`Run.loop`）：`aborted` → 结束（`unfinished` 或 `failed`）；`optimal` → `skydive.optimal_ending` 看原始、对偶目标是否同号，同号才判 `converged: allowed/excluded`，否则 `stopped: N undecided at optimal`；出盒子、步数用完、N<0 即停等各有自己的结局。没有任何重试。
-- **记录**：每次求解在 `solves.jsonl` 写一行（`Run.record`），全是全精度字符串，不带钟点，所以两个相同布局的运行逐字节可比；`result.json` 写结局、输入的 sha256、程序版本（`Run.finish`）；`bootlab summary` 生成 `summary.md`。
-- **检查点**：求解器直接写 `<run>/checkpoint/`；每条记录之前，`execute.keep_generation` 用硬链接把这一代保留为 `checkpoint/kept/<k>/`（带 `layout.json`：节点、机型、每节点进程数、精度）；`execute.prune_kept` 在记录写完后删旧的。
-- **续算**（`cli.cmd_resume`）：`cli.place_checkpoint` 取不超过记录数的最新一代，布局相同就恢复（`execute.restore_generation`），否则冷启动；`skydive.resume_state` 从最后一条记录恢复点和 BFGS 状态。续算要手动发起，不自动重来。
-- **默认求解器参数**：`skydive.solver_defaults(nmax)`，与参考程序在同一 nmax 下传的值一致（单测固定）。
+[Skydive 循环](interfaces.md#skydive-loop)负责生成邻点、转换和求解。检查点、断点续算及 `solves.jsonl` 的格式见接口文档第 11、12 节。
 
 ### 1.3 资源与布局
 
-- **站点**（interfaces 13）：`sites/<name>/site.toml`，由 `bootlab probe` + `bootlab site gen` 从实测生成；`execute.load_site` 读入。
-- **bench**（interfaces 9）：`sites/<site>/bench/<机型>.json`，`bootlab bench` 写入。`bench.solver_procs(bench, cores, n, blocks, program)` 在同一 SDPB 版本的 `solver` 行里找规模最接近的问题（距离 |ln N/Nᵢ| + |ln 块数/块数ᵢ|），取最快的进程数，只取网格不退化的（`bench.grid_ok`）；没有数据就用全部物理核。进程数在一次运行里固定，因为二进制检查点按秩存，换进程数就读不了。
-- **pmp2sdp**：`bench.pmp2sdp_procs`、`bench.pmp2sdp_at_once`、`bench.sdp_build_row`；或者首步实测。
-- **节点**：`layout.choose_nodes` 按 bench 的多节点效率决定一个求解用几台；`layout.resume_plan` 续算时保持检查点的布局。一个求解只用同一机型。
-- **本机模式**（interfaces 18）：没有 Slurm 时 `execute.launch` 用镜像里的 `mpirun` 和 rankfile；并发的程序拿到互不重叠的物理核（`execute.local_argv`）。物理、记录、续算与集群上相同。
+并发度与进程数由[实测数据](interfaces.md#bench-files)决定。恢复二进制检查点时须匹配原布局。参见[多节点](interfaces.md#multi-node-solves)和[单机模式](interfaces.md#local-mode)。
 
 ### 1.4 已有的逐点 scan
 
-`scan.Scan`（interfaces 19）是现在唯一“一个点一次 `sdpb`”的路径，但只给内置模型（`bootlab-builtin/1`，自旋外算符）用：
-
-- 每个点：`builtin.write_request` → `builtin.generate` → `execute.build_sdps` → `execute.run_sdpb`（参数取生成器写的 `sdpb.args.json`，再叠 `[solver]`，`scan.solver_args`）→ `execute.classify` → 一行 `solves.jsonl`。
-- 失败就结束；`resume` 从第一个没有记录的点接着算。
-- 一次一个点，整节点，冷启动，不保留检查点。
-- 记录里的 `N` 是 **SDP 的规模**（`execute.sdp_size`），不是 navigator 值。新记录格式要避开这个名字冲突（第 2.5 节）。
-- `feasibility` 目标在内置模型上**没有验证过**。
+内置模型沿用 [`[scan]`](interfaces.md#current-bootstrap)。这里的 `N` 表示半正定规划（SDP）的规模，和 Navigator 函数值含义不同。内置模型的 `feasibility` 目标尚未验证。
 
 ### 1.5 新算法能直接复用的
+
+原设计拟复用的接口如下。历史实现的细节见[初版说明](https://github.com/dantengs/bootlab/blob/1ac18907ed6464c5c9147759355bb029a65bd015/docs/zh/design-search-algorithms.md)。
 
 | 已有 | 新算法里的用途 | 要不要改 |
 |---|---|---|
