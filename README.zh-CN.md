@@ -145,6 +145,7 @@ bootlab 怎样选择：
 | | English | 中文 |
 |---|---|---|
 | 快速基准与解析解校验 | [docs/en/quick-bench.md](docs/en/quick-bench.md) | [docs/zh/quick-bench.md](docs/zh/quick-bench.md) |
+| L2 真实求解与零件基准 | [English](docs/en/l2-bench.md) | [中文](docs/zh/l2-bench.md) |
 | 用户教程：安装、探测、站点、运行、续算、读结果、回归 | [docs/en/tutorial.md](docs/en/tutorial.md) | [docs/zh/tutorial.md](docs/zh/tutorial.md) |
 | 开发者接口：每一层、每种文件格式、每个配置项 | [docs/en/interfaces.md](docs/en/interfaces.md) | [docs/zh/interfaces.md](docs/zh/interfaces.md) |
 | Skydive 驱动、执行模块和兼容入口 | — | [docs/zh/runtime-modules.md](docs/zh/runtime-modules.md) |

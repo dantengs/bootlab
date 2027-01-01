@@ -1,5 +1,7 @@
 # Quick benchmarks
 
+For real Ising trajectories, independent cold solves and full spectral analysis, see [L2 benchmarks](l2-bench.md).
+
 Run from a source checkout with Python 3.12 or newer. The default seven workloads use the standard library and files in this repository. Choose a fresh output directory on a filesystem with hard links. Omit `--out` to get a unique temporary directory.
 
 ```sh
