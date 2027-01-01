@@ -173,6 +173,7 @@ How bootlab chooses:
 
 | | English | 中文 |
 |---|---|---|
+| Quick benchmarks and analytic checks | [docs/en/quick-bench.md](docs/en/quick-bench.md) | [docs/zh/quick-bench.md](docs/zh/quick-bench.md) |
 | User tutorial: install, probe, site, run, resume, results, regression | [docs/en/tutorial.md](docs/en/tutorial.md) | [docs/zh/tutorial.md](docs/zh/tutorial.md) |
 | Interfaces for developers: every layer, file format and configuration key | [docs/en/interfaces.md](docs/en/interfaces.md) | [docs/zh/interfaces.md](docs/zh/interfaces.md) |
 | bootlab compared with simpleboot and Hyperion | [docs/en/comparison.md](docs/en/comparison.md) | [docs/zh/comparison.md](docs/zh/comparison.md) |
