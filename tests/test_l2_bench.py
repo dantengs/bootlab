@@ -43,6 +43,20 @@ class L2Bench(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ising.verify_cold(row, bad, x)
 
+    def test_descent_survives_near_cancellation(self):
+        step = ["1", "-1", "1e-36"]
+        self.assertFalse(ising.descent(["1."+"0"*34+"1", "1", "-1"], step))
+        self.assertTrue(ising.descent(["1", "1", "-1"], step))
+        self.assertFalse(ising.descent(["1", "1", "0"], step))
+
+    def test_effective_options_must_be_unique_and_match(self):
+        cmd = "-np 4 --precision 320".split()
+        ising.check_options(cmd, precision=320)
+        for bad in [cmd[:-1], cmd + ["--precision=128"], cmd + ["-np", "2"],
+                    ["-np", "2", *cmd[2:]], [*cmd[:-1], "128"]]:
+            with self.assertRaises(ValueError):
+                ising.check_options(bad, precision=320)
+
     def test_resume_requires_all_coordinates_and_discrete_fields(self):
         rows = [dict(step=i, verdict="stepped", solver_mode={"mode": "dual_mu"}, iterations=i+10,
                      reason="stepped", climbed=False, find_minimum=True, navigator="1", primal="2", dual="1",
@@ -63,16 +77,78 @@ class L2Bench(unittest.TestCase):
 
     def test_compact_only_discards_known_work(self):
         root = self.tmp / "bench"
-        keep = ("dual/checkpoint/kept/2/rank", "cold-start/pmp/parts/model",
+        keep = ("dual/checkpoint/kept/2/rank", "cold-start/pmp/parts/model", "cold-start/pmp/json/panel",
                 "analytic/pmp/parts/model", "navigate/out/00002/pmp/request.json", "other/blocks/file")
         discard = ("single/checkpoint/file", "resumed/checkpoint/file", "analytic/sdp/block",
+                   "navigate/out/00001/pmp/json/panel", "cold-dual/pmp/json/panel",
                    "navigate/out/00002/pmp/parts/model", "cold-single/blocks/cache")
         for item in keep + discard:
             (root / item).parent.mkdir(parents=True, exist_ok=True)
             (root / item).write_bytes(b"x")
-        self.assertEqual(bench.compact(root), {"before_bytes": 10, "after_bytes": 5})
+        storage = bench.compact(root)
+        self.assertEqual((storage["before_bytes"], storage["after_bytes"]), (len(keep+discard), len(keep)))
+        self.assertEqual(len(storage["removed"]), len(discard))
         self.assertTrue(all((root / item).is_file() for item in keep))
         self.assertTrue(all(not (root / item).exists() for item in discard))
+
+    def test_late_link_rejected_before_removing_any_checkpoint(self):
+        root = self.tmp / "bench"
+        ck = root / "single/checkpoint"
+        ck.mkdir(parents=True)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        try:
+            (root / "navigate").symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaisesRegex(ValueError, "unexpected link"):
+            bench.compact(root)
+        self.assertTrue(ck.is_dir() and outside.is_dir())
+
+    def test_missing_snapshot_blocks_e2e_publication(self):
+        with patch.object(ising, "snapshot_layout", side_effect=ValueError("missing rank")) as check:
+            with self.assertRaisesRegex(ValueError, "missing rank"):
+                bench.fingerprint(self.tmp)
+            check.assert_called_once_with(self.tmp)
+
+    def test_component_output_cannot_mutate_source(self):
+        with self.assertRaises(SystemExit):
+            bench.main(["--suite", "components", "--out", str(self.tmp / "nested"), "--source", str(self.tmp)])
+        self.assertFalse((self.tmp / "nested").exists())
+
+    def test_cleanup_requires_success_and_unchanged_inputs(self):
+        def finish(root, opts, report, measure):
+            report["component_input_sha256"] = "ok"
+            (root / "single/checkpoint").mkdir(parents=True)
+
+        for mode in ("keep", "changed", "success"):
+            out = self.tmp / mode
+            args = ["--suite", "e2e", "--out", str(out), "--image", "i", "--kernel", "k", "--sdpx", "p", "s"]
+            if mode == "keep":
+                args.append("--keep-work")
+            with patch.object(bench.efm, "check_available"), patch.object(bench, "end_to_end", finish), \
+                    patch.object(bench, "fingerprint", return_value="bad" if mode == "changed" else "ok"):
+                self.assertEqual(bench.main(args), int(mode == "changed"))
+            self.assertEqual((out / "single/checkpoint").exists(), mode != "success")
+
+    def test_cleanup_io_failure_records_only_completed_removals(self):
+        out = self.tmp / "out"
+        args = ["--suite", "e2e", "--out", str(out), "--image", "i", "--kernel", "k", "--sdpx", "p", "s"]
+
+        def finish(root, opts, report, measure):
+            report["component_input_sha256"] = "ok"
+            for folder in ("single/checkpoint", "resumed/checkpoint", "scratch"):
+                (root / folder).mkdir(parents=True)
+
+        with patch.object(bench.efm, "check_available"), patch.object(bench, "end_to_end", finish), \
+                patch.object(bench, "fingerprint", return_value="ok"), \
+                patch.object(bench.shutil, "rmtree", side_effect=[None, OSError("disk error")]):
+            self.assertEqual(bench.main(args), 1)
+        report = ising.read(out / "report.json")
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["storage"]["complete"])
+        self.assertEqual(report["storage"]["removed"], ["single/checkpoint"])
+        self.assertIn("disk error", report["error"])
 
     def test_components_do_not_launch_solvers(self):
         with self.assertRaises(SystemExit):

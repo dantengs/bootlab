@@ -56,8 +56,10 @@ def fingerprint(source):
         for i in range(1, 4):
             files.extend(folder / "steps" / str(i) / name for name in
                          ("out.txt", "dynamical_sdp.cmd", "dynamical_sdp.out"))
-    for name in ("dual/checkpoint/kept/2", "analytic/pmp", "analytic/out"):
-        files.extend(p for p in (source / name).rglob("*") if p.is_file())
+    snapshot, _ = ising.snapshot_layout(source)
+    for folder in (snapshot, source / "analytic/pmp", source / "analytic/out"):
+        require(folder.is_dir() and folder.resolve() == folder, f"invalid component input {folder}")
+        files.extend(p for p in folder.rglob("*") if p.is_file())
     files.append(source / "analytic/efm/minima.json")
     return inputs.digest({p.relative_to(source).as_posix(): inputs.file_sha256(p) for p in files})
 
@@ -83,7 +85,7 @@ def components(source, out, measure):
     measure("components", "efm_fit", l2_efm.analyse_saved, source / "analytic")
 
 
-def compact(out):
+def compact(out, storage=None):
     """Only called after a successful fresh E2E run. Keep the genuine second checkpoint for components."""
     def usage():
         # Count hard-linked files once, by logical size.
@@ -94,18 +96,28 @@ def compact(out):
                 files[stat.st_dev, stat.st_ino] = stat.st_size
         return sum(files.values())
 
-    before = usage()
     paths = [out / name for name in ("single/checkpoint", "resumed/checkpoint", "analytic/sdp",
                                      "analytic/checkpoint", "scratch", "navigate/out/blocks")]
+    paths.append(out / "cold-start/blocks")
     for run in ("cold-start", "cold-single", "cold-dual"):
-        paths.extend(out / run / name for name in ("blocks", "sdp", "checkpoint"))
-    for batch in ("00001", "00002"):
-        paths.extend(out / "navigate/out" / batch / name for name in ("pmp/parts", "blocks"))
+        paths.extend(out / run / name for name in ("sdp", "checkpoint"))
+    for name in ("cold-single", "cold-dual", "navigate/out/00001", "navigate/out/00002"):
+        paths.extend(out / name / item for item in ("pmp/parts", "pmp/json", "blocks"))
+    # Check every candidate, including parents of missing paths, before deleting the first one.
+    targets = []
     for path in paths:
-        if path.is_dir():
-            require(path.resolve() == path and path.is_relative_to(out), f"unexpected link in {path}")
-            shutil.rmtree(path)
-    return {"before_bytes": before, "after_bytes": usage()}
+        require(path.resolve() == path and path.is_relative_to(out), f"unexpected link in {path}")
+        if path.exists():
+            require(path.is_dir() and not path.is_mount(), f"unexpected cleanup target {path}")
+            targets.append(path)
+    if storage is None:
+        storage = {}
+    storage.update(before_bytes=usage(), removed=[])
+    for path in targets:
+        shutil.rmtree(path)
+        storage["removed"].append(path.relative_to(out).as_posix())
+    storage["after_bytes"] = usage()
+    return storage
 
 
 def environment(root, args):
@@ -130,7 +142,7 @@ def environment(root, args):
 
 def end_to_end(out, args, report, measure):
     site, node = environment(out, args)
-    report["conditions"].update(cpus=node.cpus, ranks=ising.RANKS, image_sha256=inputs.file_sha256(site.sif),
+    report["conditions"].update(cpus=node.cpus, cores=node.cores, ranks=ising.RANKS, image_sha256=inputs.file_sha256(site.sif),
                                 kernel_sha256=dual_mu_deploy.SHA256, sdpx_sha256=args.sdpx[1])
 
     def run(name, func, *params):
@@ -139,19 +151,25 @@ def end_to_end(out, args, report, measure):
     (out / "analytic").mkdir()
     run("analytic", l2_efm.run, out / "analytic", site, node)
     arms = ["dual", "single"] if args.dual_first else ["single", "dual"]
-    for name in [*arms, "resumed"]:
-        run(name, ising.run_arm, out, name)
-    rows = {name: ising.trajectory(out / name, name == "dual") for name in arms}
+    rows = {name: run(name, ising.run_arm, out, name)["trajectory"] for name in arms}
+    run("resumed", ising.run_arm, out, "resumed")
     start = run("cold_start", ising.cold, out, site, node, "start", rows["single"][0])
     run("ising_efm", ising.ising_spectrum, out, site, node)
     for name in arms:
         run("cold_" + name, ising.cold, out, site, node, name, rows[name][-1])
-    nav = run("navigator", ising.navigate, out, Path(args.sdpx[0]).resolve(), args.sdpx[1])
-    for name in arms:
-        ising.cross_check(rows[name][0], start, nav)
+
+    def navigator_check():
+        nav = ising.navigate(out, Path(args.sdpx[0]).resolve(), args.sdpx[1])
+        for name in arms:
+            ising.cross_check(rows[name][0], start, nav)
+        return nav
+
+    run("navigator", navigator_check)
+    arm = {name: report["e2e"][name]["wall_ns"] for name in arms}
+    cold = {name: report["e2e"]["cold_"+name]["wall_ns"] for name in arms}
     report["comparison"] = dict(order=arms, target=str(ising.TARGET), first_crossing=3,
-                                arm_with_cold_ns={name: sum(report["e2e"][k]["wall_ns"] for k in (name, "cold_"+name))
-                                                  for name in arms})
+                                arm_ns=arm, cold_ns=cold, arm_with_cold_ns={k: arm[k]+cold[k] for k in arms},
+                                dive_seconds={k: round(sum(r["seconds"]["dive"] for r in rows[k]), 1) for k in arms})
     report["component_input_sha256"] = fingerprint(out)
 
 
@@ -172,6 +190,8 @@ def main(argv=None):
     elif args.source or not (args.image and args.kernel and args.sdpx):
         parser.error("all and e2e need --image, --kernel and --sdpx PROGRAM SHA256, without --source")
     out = args.out.resolve()
+    if args.source and out.is_relative_to(args.source.resolve()):
+        parser.error("component output must be outside the source run")
     out.mkdir(parents=True)
     start = perf_counter_ns()
     report = dict(schema=SCHEMA, suite=args.suite, passed=False, e2e={}, components={},
@@ -215,9 +235,13 @@ def main(argv=None):
             report["component_input_sha256"] = data["component_input_sha256"]
         if args.suite != "e2e":
             components(args.source.resolve() if args.source else out, out, measure)
+        source = args.source.resolve() if args.source else out
+        require(fingerprint(source) == report["component_input_sha256"], "component inputs changed before cleanup")
         if not args.source and not args.keep_work:
-            report["storage"] = compact(out)
-            require(fingerprint(out) == report["component_input_sha256"], "component inputs changed")
+            report["storage"] = {"complete": False}
+            compact(out, report["storage"])
+            require(fingerprint(out) == report["component_input_sha256"], "component inputs changed during cleanup")
+            report["storage"]["complete"] = True
         report["passed"] = True
     except (Exception, SystemExit) as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"

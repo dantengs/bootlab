@@ -98,7 +98,7 @@ def run(root: Path, site, node) -> dict:
     stages["solve"] = perf_counter_ns() - start
     quick.require(code == 0, f"SDPB exit {code}, see {root / 'logs' / 'solve.err'}")
     start = perf_counter_ns()
-    solve = quick.verify_solution(solution)
+    solve = quick.verify_solution(solution, LIMITS)
     stages["verify_solve"] = perf_counter_ns() - start
 
     start = perf_counter_ns()
@@ -107,8 +107,11 @@ def run(root: Path, site, node) -> dict:
 
     start = perf_counter_ns()
     saved = json.loads((dest / "spectrum.json").read_text())
-    quick.require(saved["rows_by_z"] == table["rows_by_z"] and len(saved["blocks"]) == len(CHANNELS)
-                  and "## Zeros" in (dest / "spectrum.md").read_text(), "missing or inconsistent EFM exports")
+    markdown = (dest / "spectrum.md").read_text()
+    quick.require(all(saved[k] == table[k] for k in ("rows", "rows_by_z", "gap", "class", "issues", "thresholds_agree"))
+                  and len(saved["blocks"]) == len(CHANNELS) and "## Zeros" in markdown
+                  and all(markdown.count(f"| {c} | 0 | {delta}.0 |") == 1 for c, (_, delta, _) in EXPECTED.items()),
+                  "missing or inconsistent EFM exports")
     candidates = efm.spectrum_candidates(dest / "minima.json", len(CHANNELS))
     result = verify(candidates, table, saved["meta"]["primal check (-b')"])
     stages["verify_efm"] = perf_counter_ns() - start
@@ -121,6 +124,7 @@ def analyse_saved(root: Path) -> dict:
     efm.check_available()
     pmp_dir, solution = root / "pmp", root / "out"
     start = perf_counter_ns()
+    quick.verify_solution(solution, LIMITS)
     problem, out = efm.read_pmp(pmp_dir), efm.read_out(solution, LIMITS)
     candidates = efm.spectrum_candidates(root / "efm" / "minima.json", len(CHANNELS))
     stages = {"read": perf_counter_ns() - start}

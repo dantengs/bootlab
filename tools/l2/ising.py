@@ -3,14 +3,16 @@ from decimal import Decimal as D
 import json
 from multiprocessing import get_context
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 from time import perf_counter_ns
 
-from tools.quick_bench import ISING, ROOT, require
-from bootlab import cli, dual_mu_deploy, efm, execute, inputs, pmp, regress, skydive, solver_io
+from tools.quick_bench import ISING, ROOT, positive_optimum, require
+from bootlab import cli, dual_mu_deploy, efm, execute, inputs, pmp, point, regress, skydive, solver_io
 from bootlab.checkpoint_store import CheckpointStore, kept_layout, rank_files
+from bootlab.numbers import frac
 from bootlab.solver_modes import DualMu
 
 AXES = ["deltaSig", "deltaEps", "theta"]
@@ -102,6 +104,17 @@ def command(log, *args):
     require(code == 0, f"{args[0]} exit {code}, see {log}")
 
 
+def check_options(cmd, **settings):
+    for flag, value in {"-np": RANKS, **{"--"+k: v for k, v in settings.items()}}.items():
+        require(cmd.count(flag) == 1 and cmd[cmd.index(flag)+1:cmd.index(flag)+2] == [str(value)]
+                and not any(s.startswith(flag+"=") for s in cmd), f"wrong or repeated {flag}")
+
+
+def descent(gradient, step):
+    # Products can nearly cancel at the solver's precision.
+    return sum(frac(a)*frac(b) for a, b in zip(gradient, step, strict=True)) < 0
+
+
 def trajectory(folder, dual):
     problem = inputs.load(folder / "run.toml")
     rows = skydive.read_records(folder, problem=problem, allow_torn=False)
@@ -114,22 +127,30 @@ def trajectory(folder, dual):
                 and row["x"] == x and row["precision"] == BITS and row["procs"] == RANKS
                 and row["iterations"] > count and "iterations_unknown" not in row and "replay" not in row,
                 f"wrong solve or coordinate at step {i}")
-        count = row["iterations"]
         path = folder / "steps" / str(i)
-        cmd = (path / "dynamical_sdp.cmd").read_text().split()
-        loaded = "Loading binary checkpoint from" in (path / "dynamical_sdp.out").read_text()
-        require(loaded == (i > 1) and result["versions"]["dynamical_sdp"] in cmd, "wrong solver or restart")
-        require(("--dualCacheLowGap" in cmd) == dual, "wrong mu mode")
+        cmd = shlex.split((path / "dynamical_sdp.cmd").read_text())
+        stdout = path / "dynamical_sdp.out"
+        log = stdout.read_text()
+        require(("Loading binary checkpoint from" in log) == (i > 1) and "Start timing run" not in log
+                and cmd[cmd.index("--sdpDir")-1] == result["versions"]["dynamical_sdp"], "wrong solver or restart")
+        check_options(cmd, precision=BITS, numExternalParams=len(AXES), centeringRThreshold="1e-20",
+                      dualityGapThreshold="1e-15", primalErrorThreshold="1e-12", dualErrorThreshold="1e-12",
+                      finiteDualityGapTarget="1e-10" if dual else "0", totalIterationCount=count,
+                      dualityGapUpperLimit="1e-3" if dual else ("1e-10" if i == 1 else "0"))
+        require(type(row["iterations"]) is int and solver_io.call_iterations(stdout) == row["iterations"]-count,
+                f"inconsistent iteration count at step {i}")
+        count = row["iterations"]
+        require(any(s.split("=")[0] == "--dualCacheLowGap" for s in cmd) == dual, "wrong mu mode")
         if dual:
+            check_options(cmd, dualCacheLowGap="1e-12")
             require(row["solver_mode"] == DualMu.configured(problem.run["skydive"]).settings()
-                    and row["dual_mu_sha256"] == dual_mu_deploy.SHA256
-                    and cmd[cmd.index("--dualCacheLowGap")+1] == "1e-12"
-                    and cmd[cmd.index("--finiteDualityGapTarget")+1] == "1e-10", "wrong paired targets")
-        raw = solver_io.read_kv(path / "out.txt")
+                    and row["dual_mu_sha256"] == dual_mu_deploy.SHA256, "wrong paired targets")
+        raw = point.parse_output((path / "out.txt").read_text())
         require(all(0 <= D(raw[k]) <= D("1e-12") for k in ("primalError", "dualError")),
                 "finite-gap residual above threshold")
         require(all(raw[key] == row[k] for key, k in (("primalObjective", "primal"), ("dualObjective", "dual"),
                                                        ("dualityGap", "gap"), ("terminateReason", "reason")))
+                and row["reason"] in solver_io.STEPPED
                 and solver_io.objective_gap_consistent(row["primal"], row["dual"], row["gap"])
                 and 0 < D(row["gap"]) < D("1e-8"), "bad finite-gap bracket")
         require((D(row["dual"]) > TARGET if i < 3 else D(row["primal"]) < TARGET),
@@ -138,7 +159,7 @@ def trajectory(folder, dual):
         require(len(g) == len(dx) == 3 and regress.row_lengths(h) == [3]*3
                 and solver_io.finite_values([row["navigator"], *g, *dx, *sum(h, [])])
                 and D(row["dual"]) <= D(row["navigator"]) <= D(row["primal"])
-                and sum(D(a)*D(b) for a, b in zip(g, dx)) < 0, "bad derivatives or non-descent step")
+                and descent(g, dx), "bad derivatives or non-descent step")
         require(all(abs(D(h[j][k])-D(h[k][j])) < D("1e-40") for j in range(3) for k in range(j)),
                 "asymmetric Hessian")
         x = list(skydive.moved(dict(zip(AXES, x)), dx, 1).values())
@@ -155,8 +176,7 @@ def run_arm(root, name):
     process.start()
     process.join()
     require(process.exitcode == (75 if interrupt else 0), f"{name} driver exit {process.exitcode}")
-    require((folder / "checkpoint/block_timings").read_text() == BLOCK_TIMINGS
-            and "Start timing run" not in (folder / "steps/1/dynamical_sdp.out").read_text(),
+    require((folder / "checkpoint/block_timings").read_text() == BLOCK_TIMINGS,
             "block assignment was not fixed at startup")
     extra = {}
     if interrupt:
@@ -174,7 +194,7 @@ def run_arm(root, name):
     if interrupt:
         extra.update(compare(trajectory(root / "dual", True), rows))
     return dict(iterations=rows[-1]["iterations"], evaluated_x=rows[-1]["x"], proposed_x=read(folder / "result.json")["x"],
-                trajectory=[{k: r[k] for k in ("x", "navigator", "gradient", "gap", "iterations", "seconds")}
+                trajectory=[{k: r[k] for k in ("step", "x", "navigator", "gradient", "primal", "dual", "gap", "iterations", "seconds")}
                             for r in rows], **extra)
 
 
@@ -210,10 +230,17 @@ def cold(root, site, node, label, row):
     sdps, _ = execute.build_sdps(site, node, {"c": manifest}, d / "sdp", COLD["precision"], d / "logs", 1, RANKS)
     stages["sdp"] = perf_counter_ns()-t
     t = perf_counter_ns()
+    (d / "checkpoint").mkdir()
+    (d / "checkpoint/block_timings").write_text(BLOCK_TIMINGS)
     code = execute.run_sdpb(site, node, site.sdpb, RANKS, sdps["c"], d / "out", d / "checkpoint",
                             solver_io.sdpb_args(COLD), d / "logs/solve")
     require(code == 0, f"cold SDPB exit {code}, see {d / 'logs/solve.err'}")
-    solution = efm.read_out(d / "out", COLD)
+    check_options(shlex.split((d / "logs/solve.cmd").read_text()), **COLD)
+    log = (d / "logs/solve.out").read_text()
+    require("Loading binary checkpoint from" not in log and "Start timing run" not in log
+            and (d / "checkpoint/block_timings").read_text() == BLOCK_TIMINGS, "not a fixed-layout cold solve")
+    solution = positive_optimum(d / "out", COLD)
+    require(solver_io.read_matrix(d / "out/y.txt")[:2] == (29, 1), "wrong Ising dual vector")
     point = json.loads(request.read_text(), parse_float=str)["points"][0]["coords"]
     verify_cold(row, solution, point)
     stages["solve_check"] = perf_counter_ns()-t
@@ -227,10 +254,18 @@ def ising_spectrum(root, site, node):
     p = inputs.load(d / "run.toml")
     table = efm.run(site, node, d / "pmp/c", d / "out", d / "efm", p.model, dict(zip(AXES, START)), solver=COLD)
     saved = read(d / "efm/spectrum.json")
-    require(table["class"] == "incomplete" and len(table["rows"]) == 12 and table["thresholds_agree"]
+    expected = {"rep2-": [1, 3, 5], "rep2+": [0, 2], "rep1+": [0, 0, 2, 2, 4, 4, 4]}
+    require(table["class"] == "incomplete" and len(table["rows"]) == 12 and table["thresholds_agree"] is True
+            and set(table["rows_by_z"]) == set(efm.Z_DEFAULT) and saved["rows_by_z"] == table["rows_by_z"]
             and len(saved["blocks"]) == 10 and saved["rows"] == table["rows"]
             and table["issues"] == [f"block {i}: unexplained primal support" for i in range(3, 9)],
             "unexpected Ising spectrum diagnosis, inspect spectrum.json")
+    for rows in table["rows_by_z"].values():
+        require(len(rows) == 12 and all(sorted(r["spin"] for r in rows if r["channel"] == c) == spins
+                                        for c, spins in expected.items())
+                and all(r["rank"] == 1 and D(r["delta"]).is_finite()
+                        and solver_io.finite_values(sum(r["M"], []) + sum(r["lambda"], [])) for r in rows),
+                "invalid Ising spectrum rows")
     return {k: table[k] for k in ("class", "gap", "issues", "thresholds_agree")} | {"zeros": len(table["rows"])}
 
 
@@ -251,13 +286,26 @@ def navigate(root, program, sha):
     checked, = result["verified"]
     n = result["request"]["model"]["numerics"]
     require(result["status"] == "numerically_verified" and result["mode"] == "point"
+            and result["threads"] == RANKS and result["request"]["model"]["program_sha256"] == sha
             and not result["verification_only"] and result["axes"] == AXES and checked["side"] == "outside"
             and [D(checked["point"][k]) for k in AXES] == list(map(D, START))
             and (n["lambda"], n["solver_precision"], n["block_precision"]) == (5, 512, 512)
             and result["history_sha256"] == inputs.file_sha256(out / "history.jsonl")
             and [(h["cold"], len(h["samples"])) for h in history] == [(False, 1), (True, 13)],
             "incomplete Navigator verification")
-    attempts = [a for h in history for s in h["samples"] for a in s["evidence"]["attempts"]]
+    samples = [s for h in history for s in h["samples"]]
+    center = dict(zip(AXES, map(D, START)))
+    expected = [center, center]
+    for scale in (1, 2):
+        for axis, step in zip(AXES, ("1e-9", "1e-8", "1e-8")):
+            for sign in (1, -1):
+                expected.append({**center, axis: center[axis] + sign*D(step)/scale})
+    for sample, coords in zip(samples, expected, strict=True):
+        evidence = sample["evidence"]
+        require({k: D(v) for k, v in sample["point"].items()} == coords
+                and sample["status"] == "Solved" and evidence["accepted"] is True
+                and evidence["attempts"][-1]["accepted"] is True, "wrong Navigator point or unaccepted solve")
+    attempts = [a for s in samples for a in s["evidence"]["attempts"]]
     return dict(value=checked["value"], noise=checked["noise"], gradient=checked["gradient"], side=checked["side"],
                 solves=14, attempts=len(attempts), iterations=sum(a["iterations"] for a in attempts),
                 scaled_gradient_error=checked["scaled_gradient_error"])
@@ -270,11 +318,21 @@ def cross_check(first, cold_start, nav):
             "Skydive and independent cold differences disagree")
 
 
-def checkpoint(source, work):
-    """Measure restoration on a private copy, never the source run."""
+def snapshot_layout(source):
     snapshot = CheckpointStore(source / "dual/checkpoint").record_path(2)
     lay = kept_layout(snapshot)
-    require((lay["precision"], lay["ppn"]) == (BITS, RANKS), "unexpected checkpoint layout")
+    solve = read(snapshot / "solve.json")
+    record = skydive.read_records(source / "dual", allow_torn=False)[1]
+    require(solve["generation"] == lay["generation"] and record["step"] == 2
+            and solve["record_sha256"] == skydive.record_digest(record), "snapshot does not match dual step 2")
+    require((lay["precision"], lay["ppn"], len(lay["nodes"])) == (BITS, RANKS, 1)
+            and (snapshot / "block_timings").read_text() == BLOCK_TIMINGS, "unexpected checkpoint layout")
+    return snapshot, lay
+
+
+def checkpoint(source, work):
+    """Measure restoration on a private copy, never the source run."""
+    snapshot, lay = snapshot_layout(source)
     store = CheckpointStore(work / "checkpoint")
     copy = store.record_path(2)
     shutil.copytree(snapshot, copy)

@@ -23,6 +23,7 @@ from bootlab import report, scan, skydive_state, skydive_step, solver_io, trajec
 from bootlab.checkpoint_store import CheckpointStore, convert_rank_file, limbs
 from bootlab.replay_backend import ReplayBackend, recorded_request
 from bootlab.runtime_process import local_env
+from bootlab.runtime_site import physical_cpus
 from bootlab.solver_contract import Capabilities
 from bootlab.solver_modes import DualMu
 
@@ -205,11 +206,16 @@ def polynomial():
             "PositiveMatrixWithPrefactorArray": [block(["3", "-2", "1"], "-1"), block(["7", "-4", "1"], "1")]}
 
 
-def verify_solution(out):
+def positive_optimum(out, limits):
     raw = point.parse_output((out / "out.txt").read_text())
     require(raw["terminateReason"] == solver_io.PRIMAL_DUAL_OPTIMAL, "solver did not reach optimality")
-    verdict, reason = point.assess(raw, LIMITS, "sign")
+    verdict, reason = point.assess(raw, limits, "sign")
     require(verdict == "excluded", f"positive optimum not resolved: {reason}")
+    return raw
+
+
+def verify_solution(out, limits=LIMITS):
+    raw = positive_optimum(out, limits)
     rows, cols, values = solver_io.read_matrix(out / "y.txt")
     require((rows, cols) == (2, 1), "invalid dual vector shape")
     with localcontext() as ctx:
@@ -300,10 +306,15 @@ def conditions(args, out):
     for folder in (ISING, FIX / "runs/builtin-demo", ROOT / "examples/o2-sdpx"):
         files.extend(folder.glob("*.toml"))
         files.append(folder / "model.json")
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    cpus = len(affinity) if affinity else os.cpu_count()
+    try:
+        cores = len(physical_cpus(affinity)) if affinity else None
+    except OSError:
+        cores = None
     if args.sdpx:
-        require(cpus is not None and cpus >= 3, "allocate three CPUs for the SDPX stencil")
-    return dict(suite_sha256=digest(files), host=platform.node(), machine=platform.machine(),
+        require((cores or cpus or 0) >= 3, "allocate three cores for the SDPX stencil")
+    return dict(suite_sha256=digest(files), host=platform.node(), machine=platform.machine(), cores=cores,
                 python=platform.python_version(), cpus=cpus, optimize=sys.flags.optimize,
                 device=out.stat().st_dev, repeat=args.repeat, image_sha256=inputs.file_sha256(args.image) if args.image else None,
                 sdpx_sha256=args.sdpx[1] if args.sdpx else None)
@@ -316,20 +327,27 @@ def summarize(samples):
 
 
 def compare(current, baseline):
-    require(baseline["format"] == current["format"] and baseline["passed"] is True and current["passed"],
+    require(baseline["format"] == current["format"] == "bootlab-quick/1"
+            and baseline["passed"] is True and current["passed"] is True,
             "need two successful reports of the same format")
     require(current["conditions"] == baseline["conditions"], "benchmark conditions differ")
     n = current["conditions"]["repeat"]
-    require(n >= 3 and current["cases"].keys() == baseline["cases"].keys(), "need same tasks and >=3 repeats")
+    require(type(n) is int and n >= 3 and current["cases"].keys() == baseline["cases"].keys() >= CASES.keys(),
+            "need same tasks and >=3 repeats")
     ratios = {}
     for key, case in current["cases"].items():
         previous = baseline["cases"][key]
+        fields = case["samples"][0]["result"].keys()
+        stages = {"sdpb": {"pmp2sdp", "sdpb", "resume", "spectrum"}, "sdpx": {"generate", "convert"}}.get(key, set())
         for entry in (previous, case):
-            if key in CASES:
-                require(entry["warmup"]["passed"] is True, f"invalid warmup: {key}")
-            times = entry["samples"]
-            require(len(times) == n and all(s["passed"] is True and type(s["wall_ns"]) is int and s["wall_ns"] > 0
-                                            for s in times), f"invalid samples: {key}")
+            require(len(entry["samples"]) == n and ("warmup" in entry) == (key in CASES), f"invalid samples: {key}")
+            samples = ([entry["warmup"]] if key in CASES else []) + entry["samples"]
+            for s in samples:
+                times = s.get("stages_ns", {})
+                require(s["passed"] is True and type(s["wall_ns"]) is int and s["wall_ns"] > 0
+                        and fields and isinstance(s.get("result"), dict) and s["result"].keys() == fields
+                        and times.keys() == stages and all(type(t) is int and t > 0 for t in times.values())
+                        and sum(times.values()) <= s["wall_ns"], f"invalid sample: {key}")
         ratios[key] = summarize(previous["samples"])["median_ns"] / summarize(case["samples"])["median_ns"]
     return ratios
 

@@ -39,6 +39,11 @@ class QuickBenchmark(unittest.TestCase):
         baseline["conditions"]["suite_sha256"] = "different"
         with self.assertRaises(ValueError):
             quick.compare(data, baseline)
+        for update in (dict(result={}), dict(wall_ns=True), dict(stages_ns={"unplanned": 1})):
+            baseline = deepcopy(data)
+            baseline["cases"]["requests"]["samples"][0].update(update)
+            with self.assertRaises(ValueError):
+                quick.compare(data, baseline)
         with self.assertRaises(FileExistsError):
             quick.main(["--out", str(out)])
 
@@ -65,6 +70,13 @@ class QuickBenchmark(unittest.TestCase):
         y.write_text("2 1\n2.5\n-0.5\n")
         write()
         quick.verify_solution(self.tmp)
+        out.write_text("dualError = 0.75;\n"+out.read_text())
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            quick.verify_solution(self.tmp)
+        write(primalError="1e-32")
+        quick.verify_solution(self.tmp)
+        with self.assertRaises(ValueError):
+            quick.verify_solution(self.tmp, dict(quick.LIMITS, primalErrorThreshold="1e-36"))
         for updates in (dict(primalError="1e-20"), dict(dualError="1e-20"),
                         dict(primalObjective="4", dualObjective="4"), dict(dualityGap="nan")):
             write(**updates)
